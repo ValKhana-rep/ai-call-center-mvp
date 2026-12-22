@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,8 @@ DIGEST_RE = re.compile(r"[^\s@]+:[^\s@]+@sha256:[0-9a-f]{64}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+FETCH_WAITS_SECONDS: tuple[int, ...] = (5, 15, 45)
+FETCH_ATTEMPTS = len(FETCH_WAITS_SECONDS) + 1
 
 
 class PinError(Exception):
@@ -173,23 +176,31 @@ def select(data: dict[str, Any], only: list[str] | None) -> list[dict[str, Any]]
     return [s for s in sources if s["name"] in only]
 
 
+def _fetch_with_retry(name: str, repo: Path, url: str, sha: str) -> None:
+    """Retry only the network fetch, so a transient GitHub refusal does not fail the whole run."""
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            _git("-C", str(repo), "fetch", "-q", "--depth", "1", "--no-tags", url, sha)
+            return
+        except subprocess.CalledProcessError as exc:
+            if attempt == FETCH_ATTEMPTS:
+                raise
+            wait = FETCH_WAITS_SECONDS[attempt - 1]
+            print(
+                f"{name}: fetch attempt {attempt} of {FETCH_ATTEMPTS} failed "
+                f"(exit {exc.returncode}); next wait {wait} s",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
+
+
 def fetch(data: dict[str, Any], dest: Path, only: list[str] | None = None) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for src in select(data, only):
         repo = dest / src["name"]
         _require(not repo.exists(), f"{repo} already exists; refusing to reuse an unverified tree")
         _git("init", "-q", str(repo))
-        _git(
-            "-C",
-            str(repo),
-            "fetch",
-            "-q",
-            "--depth",
-            "1",
-            "--no-tags",
-            src["url"],
-            src["commit_sha"],
-        )
+        _fetch_with_retry(src["name"], repo, src["url"], src["commit_sha"])
         _git(
             "-C",
             str(repo),
