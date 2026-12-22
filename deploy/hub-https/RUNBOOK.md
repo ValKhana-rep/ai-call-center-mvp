@@ -183,9 +183,9 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
 
 1. Create the working copy from the snapshot, with mode 644 so the container can read it:
    ```bash
-   mkdir -p -m 700 "$HOME/acc-hub-https/nginx"
-   cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template"
-   chmod 644 "$HOME/acc-hub-https/nginx/frappe.conf.template"
+   mkdir -p -m 700 "$HOME/acc-hub-https/nginx" &&
+     cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template" &&
+     chmod 644 "$HOME/acc-hub-https/nginx/frappe.conf.template"
    ```
 2. Edit that working copy. In **every** `location` block that contains `proxy_pass`, the block must contain exactly these lines (replace any `$proxy_add_x_forwarded_for` line with the first one; keep every other line and every other `$` variable as the template has them):
    ```nginx
@@ -346,7 +346,16 @@ bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.rollbac
 - The report compare prints `same` or `different`. `different` means the rollback report does not match the before report. Stop.
 - The dump compare prints `same` or `differ`, then the two sha256 hashes. It never prints the dump contents. A missing or empty dump exits 2 (no verdict), which is a stop, not a pass.
 
-**If the dump compare prints `differ`:** keep the rollback open and do not declare it complete. Keep `nginx-effective.before.conf`, the fresh rollback dump and the baseline env, and do not delete or overwrite them. Recapture with the same invocation and environment (the same operator `HOME`, the same `FRAPPE_COMPOSE`, the same `SNAP_DIR`), using only the R3 capture line and the compare line that follows it. Inspect the two protected dumps locally on the Hub, and never paste them into chat, an issue or a change record. If a recapture still prints `differ`, escalate the persistent mismatch to the owner. The byte-exact gate does not change: rollback is complete only when the dump compare prints `same`.
+**If the dump compare prints `differ`:** keep the rollback open and do not declare it complete. Before any recapture, preserve the first rollback dump under a separate name, and recapture only if that copy succeeded:
+
+```bash
+[ ! -e "$SNAP_DIR/nginx-effective.rollback.first.conf" ] || { echo "first rollback dump already saved; not overwriting" >&2; false; } &&
+  cp -p "$SNAP_DIR/nginx-effective.rollback.conf" "$SNAP_DIR/nginx-effective.rollback.first.conf" &&
+  bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.rollback.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
+  bash deploy/hub-https/check.sh --compare-dumps "$SNAP_DIR/nginx-effective.before.conf" "$SNAP_DIR/nginx-effective.rollback.conf"
+```
+
+Keep `nginx-effective.before.conf`, `nginx-effective.rollback.first.conf` and the baseline env, and do not delete or overwrite them. If this block runs a second time, its guard refuses the copy and stops before the recapture, so the first dump is kept. The recapture uses the same invocation and environment (the same operator `HOME`, the same `FRAPPE_COMPOSE`, the same `SNAP_DIR`), with only the R3 capture line and the compare line that follows it. Inspect the protected dumps locally on the Hub, and never paste them into chat, an issue or a change record. If a recapture still prints `differ`, escalate the persistent mismatch to the owner. The byte-exact gate does not change: rollback is complete only when the dump compare prints `same`.
 
 The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
 
