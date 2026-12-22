@@ -7,6 +7,7 @@ the shard planner's own discovery, so these tests use the same rules as CI.
 """
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -151,8 +152,10 @@ TEST_CLASS = "TestExample"
 
 
 def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    git_path = shutil.which("git")
+    assert git_path is not None, "git must be on PATH to run these tests"
+    result = subprocess.run(  # noqa: S603 - argv list, no shell
+        [git_path, "-C", str(repo), *args], check=True, capture_output=True, text=True
     )
     return result.stdout.strip()
 
