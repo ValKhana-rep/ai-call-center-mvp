@@ -64,6 +64,10 @@ BUILD_ARGS=(
   "--build-arg=WKHTMLTOPDF_SHA256_AMD64=$(pin image.wkhtmltopdf_sha256_amd64)"
   "--build-arg=WKHTMLTOPDF_SHA256_ARM64=$(pin image.wkhtmltopdf_sha256_arm64)"
   "--build-arg=BENCH_VERSION=$(pin bench.version)"
+  "--build-arg=NLTK_DATA_COMMIT=$(pin image.nltk_data_commit)"
+  "--build-arg=NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG=$(pin image.nltk_data_sha256_averaged_perceptron_tagger_eng)"
+  "--build-arg=NLTK_SHA256_PUNKT_TAB=$(pin image.nltk_data_sha256_punkt_tab)"
+  "--build-arg=NLTK_SHA256_BROWN=$(pin image.nltk_data_sha256_brown)"
 )
 
 echo "=== Building ${IMAGE_TAG} ==="
@@ -106,6 +110,8 @@ FLOW_VERSION="0.1.30"
 flow_v="$(docker run --rm --entrypoint /home/frappe/frappe-bench/env/bin/python "${IMAGE_TAG}" -c 'import importlib.metadata as m; print(m.version("frappe-flow"))')"
 echo "frappe-flow ${flow_v}"
 [[ "${flow_v}" == "${FLOW_VERSION}" ]] || { echo "Error: frappe-flow ${flow_v} != ${FLOW_VERSION}" >&2; exit 1; }
+# Offline proof: `ps` exists, and the NLTK data helpdesk checks loads with --network none (P-104, P-121, P-131).
+bash "${SCRIPT_DIR}/check-image-offline.sh" "${IMAGE_TAG}"
 
 version_out="$(docker run --rm --entrypoint bench "${IMAGE_TAG}" version)"
 echo "${version_out}"
