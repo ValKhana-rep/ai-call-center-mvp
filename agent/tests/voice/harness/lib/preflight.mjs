@@ -22,6 +22,7 @@ export const REPORT_SCHEMA = "acc-ah-preflight/1";
 // Fixed model IDs of the 2026-12-18 owner choice (TESTING-PLAN-v2 section 2 and the closing note).
 export const TTS_MODEL_ID = "fish-audio/s3-pro:free";
 export const STT_MODEL_ID = "openai/whisper-large-v3-turbo"; // paid; TTS and brain stay :free
+export const STT_UNMETERED_NOTE = "STT cost is estimated here only; the ledger and admission caps do not meter it";
 // STT_MODEL_ID as listed live by the public OpenRouter model API, fetched 2026-12-22. Endpoint prices per audio second:
 // DeepInfra US$0.00000333, Groq and PrimeIntellect US$0.0000111111. The request does not pin an endpoint, so the plan
 // uses the highest (US$0.000667 per minute).
@@ -411,7 +412,11 @@ export function buildReport(rows, probe = null) {
 }
 
 export function formatReport(report) {
-  const lines = report.rows.map((r) => `${r.id.padEnd(5)} ${r.status.padEnd(4)} ${r.detail}`);
+  const lines = report.rows.flatMap((r) => {
+    const line = `${r.id.padEnd(5)} ${r.status.padEnd(4)} ${r.detail}`;
+    // Shown under the budget plan row whatever its status, so a reader never takes the caps to cover STT spend.
+    return r.id === "B-06" ? [line, `      ${STT_UNMETERED_NOTE}`] : [line];
+  });
   lines.push(report.dispatch_allowed
     ? "DISPATCH ALLOWED: every blocking row passes"
     : `DISPATCH BLOCKED: failing rows: ${report.blocking_ids.join(", ") || "none"}${report.coverage_complete ? "" : "; coverage incomplete"}`);

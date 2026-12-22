@@ -14,7 +14,7 @@ import {
   P_ROWS, BRAIN_MODEL_ID, REQUIRED_ENV_NAMES, ENV_FILE_NAMES, WORKER_LOG_NAMES, P10_MEDIA_MIN,
   runPreflight, buildReport, formatReport, checkCaps, checkDispatches, checkModelAllowList,
   checkNoPaidFallback, checkKeyNames, checkP10, checkEvidenceRow, evaluateP10Scores, validateEvidencePath,
-  checkBudgetPlan, checkLedger, checkSttWarning, STT_MODEL_ID,
+  checkBudgetPlan, checkLedger, checkSttWarning, STT_MODEL_ID, STT_UNMETERED_NOTE,
 } from "../lib/preflight.mjs";
 import {
   encodePcm16Wav, parsePcm16Wav, audioStats, classifyAudio, buildProbeSignal, runMediaProbe,
@@ -266,6 +266,18 @@ test("B-06: the plan estimate adds the paid caller STT cost per call (minutes x 
   assert.equal(row.status, "PASS", row.detail);
   assert.match(row.detail, /plan estimate US\$0\.324 /); // 0.276 Gemini + 0.04 shared + 0.008 STT
   assert.match(row.detail, /caller STT US\$0\.008 \(12 min x US\$0\.000667\/min, openai\/whisper-large-v3-turbo\)/);
+});
+
+test("the rendered report says STT spend is not metered, under B-06, whether the budget row passes or fails", () => {
+  assert.equal(STT_UNMETERED_NOTE, "STT cost is estimated here only; the ledger and admission caps do not meter it");
+  const d = dir();
+  for (const budget of [budgetOf(2), null]) {
+    const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), env: okEnv(d, healthyLedger(d)), budget });
+    const lines = formatReport(report).split("\n");
+    const at = lines.findIndex((l) => l.startsWith("B-06"));
+    assert.ok(at >= 0, formatReport(report));
+    assert.equal(lines[at + 1].trim(), STT_UNMETERED_NOTE);
+  }
 });
 
 test("B-03: the paid STT pin must be exact; TTS and brain stay :free", () => {
