@@ -32,7 +32,7 @@ class AICallTranscript(ProtectedDocument):
 		# Delegates to the base refusal so every refused share is recorded for the durable audit (P9).
 		super().validate_share(docshare)
 
-	def before_print(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002 - Frappe calls this for every print
+	def before_print(self, *args: Any, **kwargs: Any) -> None:
 		"""Empties both body fields (chat_context and segments) on the in-memory document only.
 		No print path renders the transcript text: the default format is metadata-only, and a
 		custom format never sees the body of this document."""

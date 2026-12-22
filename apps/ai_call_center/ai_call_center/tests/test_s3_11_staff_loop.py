@@ -21,7 +21,7 @@ import frappe
 from frappe.desk.form import assign_to
 
 from ai_call_center import ticket_rules, ticket_setup
-from ai_call_center.api import ticket  # noqa: F401  registers the ticket tools
+from ai_call_center.api import ticket
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
