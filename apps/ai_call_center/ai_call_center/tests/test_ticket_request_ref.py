@@ -22,9 +22,9 @@ from typing import Any
 import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import now_datetime
+from helpdesk.helpdesk.doctype.hd_ticket.api import new as helpdesk_new
 
 from ai_call_center.ticket_request_ref import REF_FIELD, guest_scoped_value
-from helpdesk.helpdesk.doctype.hd_ticket.api import new as helpdesk_new
 
 
 def _unique_ref() -> str:

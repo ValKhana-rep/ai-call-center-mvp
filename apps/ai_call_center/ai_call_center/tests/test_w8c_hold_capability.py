@@ -25,7 +25,8 @@ import jwt
 from frappe.installer import update_site_config
 from frappe.utils import cint
 
-from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract, sessions
+from ai_call_center import boundary, handoff, hold_capability, sessions
+from ai_call_center import hold_capability_contract as contract
 from ai_call_center.boundary import AI_AUTOMATION
 from ai_call_center.tests.support import bind_csrf_token, http, unique
 from ai_call_center.tests.test_handoff01_server import HandoffTestCase

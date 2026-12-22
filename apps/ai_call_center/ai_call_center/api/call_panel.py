@@ -33,7 +33,8 @@ from typing import Any
 import frappe
 from frappe.rate_limiter import rate_limit
 
-from ai_call_center import handoff, hold_capability, hold_capability_contract as contract, sessions
+from ai_call_center import handoff, hold_capability, sessions
+from ai_call_center import hold_capability_contract as contract
 from ai_call_center.boundary import (
 	Conflict,
 	Forbidden,
@@ -41,13 +42,13 @@ from ai_call_center.boundary import (
 	NotFound,
 	PolicyRefused,
 	RateLimited,
+	_commit_audit,
 	ai_method,
 	current_request,
 	integer,
 	log_action,
 	text,
 )
-from ai_call_center.boundary import _commit_audit
 
 TICKET = "HD Ticket"
 GRANT = "AI Handoff Grant"

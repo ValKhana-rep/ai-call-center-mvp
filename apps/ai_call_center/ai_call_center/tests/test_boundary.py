@@ -30,9 +30,9 @@ from ai_call_center.api import (  # operations: registers get_operation
 	ticket,
 )
 from ai_call_center.api import booking as booking_api  # registers the BOOK-03 methods
-from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
 from ai_call_center.api import call_notify as call_notify_api  # registers the S1-9 notification methods
 from ai_call_center.api import call_panel as call_panel_api  # registers the W8c and S1-9 methods
+from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
 from ai_call_center.api import customer as customer_api  # registers the SEC-02f methods
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
 from ai_call_center.api import management as management_api  # registers the NOD-02c methods

@@ -251,7 +251,7 @@ def log_call(
 CALL_LOG_DIRECTIONS: dict[str, str] = {"inbound": "Incoming"}
 CALL_LOG_END_STATUSES: dict[str, str] = {"Completed": "Completed", "Failed": "Failed"}
 
-from ai_call_center.api import call_logs  # noqa: E402
+from ai_call_center.api import call_logs
 
 
 @ai_method(

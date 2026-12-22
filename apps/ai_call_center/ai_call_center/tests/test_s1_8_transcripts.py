@@ -581,7 +581,7 @@ class TestTranscriptPrint(TranscriptTestCase):
 	def test_second_copy_canary_t2c(self) -> None:
 		other = self.stored_with(CANARY_OTHER)
 		mine = self.stored_with("ordinary words")
-		fmt = self.custom_format('{%% set other = frappe.get_doc("%s", "%s") %%}{{ other.segments }}' % (DOCTYPE, other))
+		fmt = self.custom_format(f'{{% set other = frappe.get_doc("{DOCTYPE}", "{other}") %}}{{{{ other.segments }}}}')
 		self.addCleanup(self.remove_format, fmt)
 		agent = self.residue.user("ag5", ["Agent"]).user  # no ticket write: a non-reader of `other`
 		frappe.db.rollback()
