@@ -1654,25 +1654,6 @@ def _owned(call: Call, challenge: FakeChallenge | None) -> FakeSessionState | No
     return state if state is not None and state.owner == call.principal.user else None
 
 
-def _read_verification_token(call: Call) -> Result:
-    """Trusted runtime that started the challenge's session; the code once (S2)."""
-    site = call.site
-    challenge = site.challenges.get(call.fields["challenge_id"])
-    state = _owned(call, challenge)
-    if (
-        challenge is None
-        or state is None
-        or challenge.outcome != "pending"
-        or site.now >= challenge.expires_at
-        or _session_expired(site, state)
-    ):
-        raise Refusal("not_found")  # no_message
-    code = site.outbox.pop(challenge.challenge_id, None)
-    if not code:
-        raise Refusal("not_found")
-    return Result("ok", {"challenge_id": challenge.challenge_id, "verification_token": code})
-
-
 def _completion_session(call: Call) -> str:
     """``lock_for_completion``: unknown challenge and another principal's session are identical."""
     challenge = call.site.challenges.get(call.fields["challenge_id"])
@@ -2020,13 +2001,6 @@ METHODS: dict[str, FakeMethod] = {
         {"contact_ref": text(1, 140)},
         _verify_customer,
     ),
-    "ai_call_center.api.verification.read_verification_token": FakeMethod(
-        "POST",
-        (AI_TRUSTED_RUNTIME,),
-        {"challenge_id": text(1, 140)},
-        _read_verification_token,
-        session=UNBOUND,  # no X-AI-Session; a header is ignored
-    ),
     "ai_call_center.api.verification.complete_verification": FakeMethod(
         "POST",
         (AI_TRUSTED_RUNTIME,),
@@ -2219,6 +2193,11 @@ class FakeSite:
 
     def add_contact(self, reference: str, contact: str) -> None:
         self.contacts[normalize_contact_ref(reference)] = contact
+
+    def take_inbox_code(self) -> str:
+        """What a person reads in the test inbox (BL-01): the newest challenge's code, once
+        (empty for an unknown contact or a code already read). The runtime has no way to read it."""
+        return self.outbox.pop(next(reversed(self.challenges)), "")
 
     def next_code(self) -> str:
         """Synthetic 6-digit codes (the server uses `secrets`); distinct, so leak tests can look

@@ -8,8 +8,9 @@ Status: **proven** by the lane test `agent/lane/test_ah04_lane.py`
 One call from a caller to the spa, with the real HTTP transport to the Frappe site:
 
 1. Start the call session (`runtime.start()`).
-2. The caller gives the seeded contact's email. `verify_customer` runs and the trusted runtime
-   enters the `verified` state.
+2. The caller gives the seeded contact's email. `verify_customer` runs, the lane's inbox person reads
+   the code from the simulated test inbox, and the lane types it, so the trusted runtime
+   enters the `verified` state. See `caller-verification.md`.
 3. `find_slots` for the service `sunrise-sound-bath`, on a weekday two calendar days ahead in the
    business time zone (`America/Jamaica`). A weekend date moves to Monday. The date is picked from
    the current time when the test starts.
@@ -31,6 +32,8 @@ These are the verdict check ids, as the test asserts them.
 | `seed.time_zone` | System Settings `time_zone` is `America/Jamaica`. |
 | `session.started` | `runtime.start()` returns true. |
 | `verify.entered` | The trusted runtime enters the state `verified`. |
+| `inbox.admin_refused` | `verification.list_test_messages` answers Administrator with HTTP 403. |
+| `inbox.ai_refused` | `verification.list_test_messages` answers the AI receptionist with HTTP 403. |
 | `find.slot_found` | `find_slots` returns at least one slot. |
 | `find.timezone` | The `find_slots` data reports `America/Jamaica`. |
 | `propose.committed` | `propose_booking` returns status `committed`. |
@@ -47,7 +50,7 @@ A count of 2 on `appointment.count` is how a retry that committed twice would sh
 
 ## Verdict
 
-PASS needs all 15 checks above present and `ok`. The first failed check ID is kept as
+PASS needs all 17 checks above present and `ok`. The first failed check ID is kept as
 `first_failure`. `incomplete` appears only when checks are missing and no failure was recorded. See `SKILL.md` for the verdict format.
 
 ## Not covered here

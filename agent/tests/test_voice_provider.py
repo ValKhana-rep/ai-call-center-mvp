@@ -443,8 +443,8 @@ async def test_nothing_secret_reaches_the_gemini_model_its_tool_surface_the_logs
         functions = tool_ctx.function_tools
         seen.append(await functions["search_kb"](query="opening hours"))
         seen.append(await functions["verify_customer"](contact_ref=CALLER_EMAIL))
-        # The code travels only on the runtime path (the caller's device), never to the model.
-        assert await harness_enters(agent) == "verified"
+        # The code is typed by the caller and travels only on the runtime path, never to the model.
+        assert await harness_enters(site, agent) == "verified"
         seen.append(await functions["check_verification"]())
         seen.append(await functions["get_my_profile"]())
         await call.runtime.close()

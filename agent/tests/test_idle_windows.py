@@ -4,8 +4,8 @@
 Server evidence: `sessions._expiry_reason` (idle: `now - last_activity_at >= idle` ->
 `ai_session_idle`, 401 `session_expired`), `sessions.validate_session` (every binding touches
 `last_activity_at`), `verification.verification_is_current` (idle measured from the session's
-last activity), `verification.completion_recheck` / `reissue_verified_credential` /
-`read_delivered_code` (unbound paths: no touch before the check).
+last activity), `verification.completion_recheck` / `reissue_verified_credential` (unbound paths:
+no touch before the check).
 """
 
 from __future__ import annotations
@@ -22,19 +22,15 @@ KB_PARAMS = {"query": "parking"}
 PROPOSE_PARAMS = {"action": "book", "slot_id": "slot-20261202-1400-sunrise-sound-bath"}
 
 
-async def verify_with_key(call: Call, key: str) -> str:
+async def verify_with_key(site: FakeSite, call: Call, key: str) -> str:
     """Verify the caller through the trusted runtime with a known completion key; returns the
     challenge ID. The rotated credential is adopted by the shared session context."""
     started = await call.client.call("verification.verify_customer", {"contact_ref": CALLER_EMAIL})
     challenge_id = started.data["challenge_id"]
-    read = await call.trusted.call(
-        "verification.read_verification_token", {"challenge_id": challenge_id}
-    )
-    code = read.data["verification_token"]
-    assert isinstance(code, Secret)
+    code = site.challenges[challenge_id].code  # what the caller reads in the inbox and types
     done = await call.trusted.call(
         "verification.complete_verification",
-        {"challenge_id": challenge_id, "verification_token": code.reveal()},
+        {"challenge_id": challenge_id, "verification_token": code},
         idempotency_key=key,
     )
     assert done.status == "committed"
@@ -82,10 +78,6 @@ async def test_idle_session_is_refused_on_every_session_path(
         code = site.challenges[challenge_id].code
         site.now += timedelta(minutes=15)
         # Unbound trusted-runtime paths evaluate the idle window too.
-        read = await call.trusted.call(
-            "verification.read_verification_token", {"challenge_id": challenge_id}
-        )
-        assert (read.http_status, read.code) == (404, "not_found")  # `no_message`
         done = await call.trusted.call(
             "verification.complete_verification",
             {"challenge_id": challenge_id, "verification_token": code},
@@ -124,7 +116,7 @@ async def test_idle_verification_is_refused_with_the_default_windows(
     seed_contacts(site)
     seed_booking(site)
     async with open_call(site, credential, trusted_credential) as call:
-        await verify_with_key(call, "k-complete")
+        await verify_with_key(site, call, "k-complete")
         site.now += timedelta(minutes=14)
         assert (await call.client.call("booking.propose_booking", PROPOSE_PARAMS)).succeeded
         site.now += timedelta(minutes=15)
@@ -142,7 +134,7 @@ async def test_idle_verification_refuses_the_unbound_credential_reissue(
     seed_contacts(site)
     site.verification_idle = timedelta(minutes=5)
     async with open_call(site, credential, trusted_credential) as call:
-        challenge_id = await verify_with_key(call, "k-complete")
+        challenge_id = await verify_with_key(site, call, "k-complete")
         code = site.challenges[challenge_id].code
         params = {"challenge_id": challenge_id, "verification_token": code}
         site.now += timedelta(minutes=4)
@@ -173,7 +165,7 @@ async def test_a_bound_call_after_the_verification_idle_gap_is_refused_anonymous
     seed_booking(site)
     site.verification_idle = timedelta(minutes=5)
     async with open_call(site, credential, trusted_credential) as call:
-        await verify_with_key(call, "k-complete")
+        await verify_with_key(site, call, "k-complete")
         site.now += timedelta(minutes=10)
         refused = await call.client.call("booking.propose_booking", PROPOSE_PARAMS)
         assert (refused.http_status, refused.code) == (403, "policy_refused")

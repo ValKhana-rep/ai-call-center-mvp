@@ -627,11 +627,6 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": None,
 					"events": (),
 				},
-				"ai_call_center.api.verification.read_verification_token": {
-					"keyed": False,
-					"kind": None,
-					"events": (),
-				},
 				"ai_call_center.api.verification.list_test_messages": {
 					"keyed": False,
 					"kind": None,
