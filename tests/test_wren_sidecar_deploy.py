@@ -231,8 +231,7 @@ def _service_networks(path: Path) -> dict[str, list[str]]:
             bodies[name].append(line)
     return {
         service: [
-            item.strip().removeprefix("- ")
-            for item in _block_lines("\n".join(body), "networks")
+            item.strip().removeprefix("- ") for item in _block_lines("\n".join(body), "networks")
         ]
         for service, body in bodies.items()
     }
