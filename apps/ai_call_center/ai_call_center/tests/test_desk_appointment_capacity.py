@@ -8,9 +8,9 @@ and still succeed. ``booking_guard.appointment_validate`` checks AI principals a
 Every write under test goes through the real ``frappe.desk.form.save.savedocs`` route, run in-process on its
 own connection, with the document shaped as the Desk sends it (:meth:`new_form`, :meth:`desk_doc`).
 
-Expected on current main: cases 1, 2, 3, 8 and 9 are BUG PROOFS and must FAIL because the capacity check does
-not refuse (the save succeeds). They are not ``expectedFailure``. Cases 4 to 7 pin behaviour that passes on
-main and must keep passing.
+Expected on current main: cases 1, 2, 3, 8, 9, 10 and 12 are BUG PROOFS and must FAIL because the capacity check does
+not refuse (the save succeeds). They are not ``expectedFailure``. Cases 4 to 7, 11, 13 and 14 pin behaviour that
+passes on main and must keep passing.
 
 The AI treatment is written inside ``booking_guard.ai_booking_write()`` with a 90-minute ``ai_service_code``,
 as ``booking.insert_appointment`` does. Times are on the first future working day whose availability covers
@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import contextvars
 import datetime
+import json
 import threading
 from typing import Any
+from unittest.mock import patch
 
 import frappe
 from frappe.desk.form.save import savedocs
 from frappe.utils import add_days, cint, getdate, to_timedelta
+from frappe.utils.data import get_system_timezone
 
 from ai_call_center import booking_guard, service_catalogue
-from ai_call_center.tests.support import SITE
+from ai_call_center.tests.support import SITE, Response, http
 from ai_call_center.tests.test_book03_capacity import (
 	CAPACITY_ERROR,
 	POOL,
@@ -42,6 +45,7 @@ from ai_call_center.tests.test_book03_capacity import (
 	in_connection,
 	insert_action,
 	is_capacity_error,
+	is_snapshot_conflict,
 	isolation_settings,
 	run_action,
 	set_pool,
@@ -49,6 +53,7 @@ from ai_call_center.tests.test_book03_capacity import (
 )
 
 AI_CODE = "salt-and-cedar-ritual"  # a 90-minute treatment in service_catalogue
+PORTAL_ROUTE = "/api/method/erpnext.www.book_appointment.index.create_appointment"  # native web booking, Guest
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
@@ -77,6 +82,13 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		super().setUp()
 		minutes = service_catalogue.service(AI_CODE).minutes
 		self.assertEqual(minutes, 90, "the scenarios need a 90-minute treatment")
+		duration = cint(frappe.db.get_single_value(SETTINGS, "appointment_duration"))
+		self.assertLess(
+			duration,
+			60,
+			"the native appointment_duration must stay under 60 minutes, so ERPNext's start-time count cannot see "
+			"a 10:00 treatment from an 11:00 save; a refusal at 11:00 then comes only from the new check",
+		)
 		self.day = working_day()
 		self.staff = self.residue.user("book03-desk", ["Sales User"], keys=False)
 
@@ -121,7 +133,11 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 
 		``as_dict()`` leaves ``_assign`` out, and ERPNext's ``Appointment.on_update`` reads ``self._assign``
 		unconditionally for a saved row, so without the key ``savedocs`` raises ``AttributeError`` before any
-		capacity outcome can be observed. The stored value is carried so these cases test capacity only."""
+		capacity outcome can be observed. The stored value is carried so these cases test capacity only.
+
+		The ``_assign`` carry is a workaround for ERPNext 16.63.0 (the pin in ``deploy/pins.json``). Upstream
+		commit 46313d13 ("fix(crm): read appointment assignees from the database on save", in v16.64.0) removes
+		the need for it. The ERPNext 16.64.0 pin-bump PR, or whichever PR merges second, removes this carry."""
 		frappe.db.rollback()
 		doc = frappe.get_doc("Appointment", name)
 		return {**doc.as_dict(), "_assign": doc.get("_assign")}
@@ -223,15 +239,27 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		self.assertEqual(frappe.db.get_value("Appointment", name, "status"), "Closed")
 
 	def test_8_desk_save_waiting_on_the_capacity_lock_is_refused_after_the_ai_commit(self) -> None:
-		"""BUG PROOF (must fail on main). Capacity 1, two real connections. A (the AI path) takes the native
-		capacity lock, inserts a 90-minute treatment at 10:00 and holds its transaction. B, a staff savedocs at
-		11:00, waits on that lock. After A commits, B must be refused with the capacity error. On main B is
-		saved.
+		"""BUG PROOF (must fail on main). Capacity 1, two real connections (see :meth:`race_against_ai_commit`).
+		After the AI treatment commits, the waiting staff savedocs at 11:00 must be refused with the capacity
+		error. On main it is saved.
 
-		B runs with ``innodb_snapshot_isolation`` OFF, as the host stack does: under ON (the CI server default) a
-		waiter that read before A committed can end in MariaDB 1020 instead of reaching a capacity outcome."""
+		OFF is set explicitly so the waiting save deterministically reaches the capacity check. Case 10 covers
+		ON, the server default."""
+		results = self.race_against_ai_commit("OFF")
+		self.assert_allowed(results["ai"])
+		self.assert_refused(results["desk"])
+		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
+		self.assertEqual(len(booked(self.at(10))), 1)
+
+	def race_against_ai_commit(self, isolation: str) -> dict[str, Outcome]:
+		"""Capacity 1, two real connections. A (the AI path) takes the native capacity lock, inserts a 90-minute
+		treatment at 10:00 and holds its transaction. B, a staff savedocs at 11:00, waits on that lock. Once A
+		commits, the outcomes are returned under ``ai`` and ``desk``. B sets ``innodb_snapshot_isolation`` to
+		``isolation`` when the server supports it."""
 		from erpnext.crm.doctype.appointment.appointment import lock_booking_capacity
 
+		if isolation not in ("OFF", "ON"):
+			raise ValueError(isolation)
 		set_pool(POOL[:1])
 		payload = frappe.as_json(self.new_form(11, 0, "staff-race"))
 		ai_values = self.ai_values(10, "ai-race")
@@ -267,7 +295,7 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 
 		def desk_write() -> None:
 			if isolation_settings()[0]:
-				frappe.db.sql("SET SESSION innodb_snapshot_isolation = OFF")
+				frappe.db.sql(f"SET SESSION innodb_snapshot_isolation = {isolation}")
 			saving.set()
 			savedocs(payload, "Save")
 
@@ -289,10 +317,7 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 			if desk.ident is not None:
 				desk.join(60)
 		self.assertFalse(ai.is_alive() or desk.is_alive(), "a race thread did not finish")
-		self.assert_allowed(results["ai"])
-		self.assert_refused(results["desk"])
-		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
-		self.assertEqual(len(booked(self.at(10))), 1)
+		return results
 
 	def test_9_administrator_save_inside_ai_treatment_is_refused(self) -> None:
 		"""BUG PROOF (must fail on main). Capacity 1. Non-AI writers get the same check: ``Administrator`` saving
@@ -301,3 +326,93 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		self.ai_treatment(10)
 		self.assert_refused(self.desk_save(self.new_form(11, 0, "admin-new-11"), user="Administrator"))
 		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
+
+	def test_10_desk_save_waiting_on_the_capacity_lock_under_snapshot_isolation_on(self) -> None:
+		"""BUG PROOF (must fail on main). The race of case 8 with ``innodb_snapshot_isolation`` ON, the server
+		default. Under ON a waiter that read before the AI commit can end in MariaDB 1020 (``QueryDeadlockError``)
+		instead of reaching the capacity check, so either outcome is accepted: the capacity error, or 1020 (which
+		is never mapped to the capacity message). On main the save succeeds, which fails the case. In both
+		accepted outcomes no staff row is written and the AI treatment remains."""
+		if not isolation_settings()[0]:
+			self.skipTest("innodb_snapshot_isolation is not supported on this server")
+		results = self.race_against_ai_commit("ON")
+		self.assert_allowed(results["ai"])
+		ok, value = results["desk"]
+		if ok:
+			self.fail("capacity check did not refuse: savedocs saved a row that overlaps the AI treatment")
+		if not (is_capacity_error(value) or is_snapshot_conflict(value)):
+			message = f"savedocs raised neither {CAPACITY_ERROR!r} nor MariaDB 1020: {value!r}"
+			raise AssertionError(message) from value
+		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
+		self.assertEqual(len(booked(self.at(10))), 1, "the AI treatment remains")
+
+	def test_11_close_and_move_in_one_save_is_allowed(self) -> None:
+		"""Passes on main. Capacity 1. A staff row at 12:00 is moved to 11:00 and closed in ONE savedocs, while an AI
+		treatment runs 10:00 to 11:30. A Closed row holds no capacity, so the save must succeed and persist both
+		changes."""
+		set_pool(POOL[:1])
+		name = self.staff_insert(12, 0, "staff-close-move")
+		self.ai_treatment(10)
+		form = self.desk_doc(name)
+		form["scheduled_time"] = str(self.at(11))
+		form["status"] = "Closed"
+		self.assert_allowed(self.desk_save(form))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value("Appointment", name, "scheduled_time"), self.at(11))
+		self.assertEqual(frappe.db.get_value("Appointment", name, "status"), "Closed")
+
+	def portal_book(self, hour: int, minute: int, label: str) -> tuple[Response, Any]:
+		"""POST the native web booking route, anonymously (Guest, no cookies), with the portal switched on for this
+		test only. ERPNext's ``create_appointment`` inserts the Appointment as ``Unverified`` and sends a
+		confirmation e-mail; that e-mail is patched here so the Email Queue check in ``tearDown`` holds."""
+		frappe.db.set_single_value(SETTINGS, "enable_appointment_portal", 1)
+		frappe.db.commit()
+		frappe.clear_document_cache(SETTINGS, SETTINGS)
+		self.addCleanup(self.disable_portal)
+		slot = self.at(hour, minute)
+		payload = {
+			"date": slot.date().isoformat(),
+			"time": slot.time().isoformat(),
+			"tz": get_system_timezone(),
+			"contact": json.dumps({"name": f"{TAG} {label}", "email": "alex.rivera@example.test"}),
+		}
+		with patch.object(frappe, "sendmail") as sendmail:
+			response = http("POST", PORTAL_ROUTE, data=payload)
+		return response, sendmail
+
+	def disable_portal(self) -> None:
+		frappe.db.rollback()
+		frappe.db.set_single_value(SETTINGS, "enable_appointment_portal", 0)
+		frappe.db.commit()
+		frappe.clear_document_cache(SETTINGS, SETTINGS)
+
+	def test_12_portal_web_booking_inside_ai_treatment_is_refused(self) -> None:
+		"""BUG PROOF (must fail on main). Capacity 1. AI 90-minute treatment at 10:00 (ends 11:30). A web booking at
+		11:00 through the native portal route (Guest) must be refused with the capacity error, and no row written.
+		On main ERPNext's native count (start times, 30-minute duration) misses the 10:00 treatment, so it saves."""
+		set_pool(POOL[:1])
+		self.ai_treatment(10)
+		response, _ = self.portal_book(11, 0, "portal-refused")
+		self.assertNotEqual(response.status, 200, "the portal booking inside the treatment must not succeed")
+		self.assertIn(CAPACITY_ERROR, str(response.body))
+		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
+
+	def test_13_portal_web_booking_at_treatment_end_is_accepted(self) -> None:
+		"""Passes on main. Capacity 1. AI treatment 10:00 to 11:30 (end-exclusive). A web booking at 11:30 through the
+		native portal route is accepted as an Unverified appointment."""
+		set_pool(POOL[:1])
+		self.ai_treatment(10)
+		response, sendmail = self.portal_book(11, 30, "portal-at-end")
+		self.assertEqual(response.status, 200, response.body)
+		rows = booked(self.at(11, 30))
+		self.assertEqual(len(rows), 1, "the accepted portal booking is written once")
+		self.assertEqual(rows[0].status, "Unverified")
+		self.assertEqual(sendmail.call_count, 1, "the native confirmation e-mail is the one e-mail attempted")
+
+	def test_14_empty_pool_staff_save_inside_ai_treatment_is_allowed(self) -> None:
+		"""Passes on main. An empty agent list means unlimited capacity, as natively, so a staff save at 11:00 inside
+		the AI treatment is not refused by the new check."""
+		set_pool([])
+		self.ai_treatment(10)
+		self.assert_allowed(self.desk_save(self.new_form(11, 0, "staff-empty-pool")))
+		self.assertEqual(len(booked(self.at(11))), 1)
