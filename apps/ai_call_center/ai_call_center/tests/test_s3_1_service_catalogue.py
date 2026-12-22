@@ -339,6 +339,16 @@ class TestRequestBlock(BookingToolsTestCase):
 		self.assertEqual(sorrel.status, 200, sorrel.body)
 		self.addCleanup(self.remove_ticket, sorrel.message["data"]["ticket_id"])
 
+	def test_cascade_accepts_its_closing_minute_and_refuses_the_next(self) -> None:
+		day = next(self.slots).date()
+		session = self.verified_session()
+		last = self.create(session, self.body(self.dining(day, hour=22, minute=30)))
+		self.assertEqual(last.status, 200, last.body)
+		self.addCleanup(self.remove_ticket, last.message["data"]["ticket_id"])
+		late = self.create(session, self.body(self.dining(day, hour=22, minute=31)))
+		self.assertEqual(late.status, 400, late.body)
+		self.assertIn("outside_outlet_hours", str(late.body))
+
 	def test_invalid_dining_blocks_are_400(self) -> None:
 		day = next(self.slots).date()
 		session = self.verified_session()
