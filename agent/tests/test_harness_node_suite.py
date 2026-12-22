@@ -7,6 +7,7 @@ npm is missing this test FAILS with a clear message; it never skips silently.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -49,7 +50,21 @@ def _failures(text: str) -> str:
     return "\n".join(out[:FAILURE_LINES])
 
 
-def _run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+def _tap_env() -> dict[str, str]:
+    """The environment for `npm test` with the tap reporter (Node 23+ defaults to spec on a pipe).
+
+    The reporter goes through NODE_OPTIONS, not after `npm test`: Node reads every argument after
+    the first positional as a test file glob. Any reporter already set is replaced, not doubled.
+    """
+    env = dict(os.environ)
+    kept = [t for t in env.get("NODE_OPTIONS", "").split() if not t.startswith("--test-reporter")]
+    env["NODE_OPTIONS"] = " ".join([*kept, "--test-reporter=tap"])
+    return env
+
+
+def _run(
+    argv: list[str], timeout: int, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - fixed argv with a resolved executable, no shell
         argv,
         cwd=HARNESS,
@@ -57,6 +72,7 @@ def _run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
 
 
@@ -81,7 +97,7 @@ def test_harness_node_suite_passes() -> None:
         )
 
     try:
-        result = _run([npm, "test"], TEST_TIMEOUT_S)
+        result = _run([npm, "test"], TEST_TIMEOUT_S, _tap_env())
     except subprocess.TimeoutExpired:
         pytest.fail(f"npm test in {HARNESS} timed out after {TEST_TIMEOUT_S}s")
     assert result.returncode == 0, (
