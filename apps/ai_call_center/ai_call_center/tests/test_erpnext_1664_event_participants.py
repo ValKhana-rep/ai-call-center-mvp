@@ -108,7 +108,9 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 		self.assertEqual(frappe.db.get_value("User", portal.user, "user_type"), "Website User")
 		return portal
 
-	def fetch(self, portal: Principal, route: str, path: str, query: dict[str, str] | None = None) -> Response:
+	def fetch(
+		self, portal: Principal, route: str, path: str, query: dict[str, str] | None = None
+	) -> Response:
 		headers = {"Accept": "application/json", **portal.auth, **self.residue.correlation("ep")}
 		response = http("GET", path, headers=headers, query=query)
 		self.assertEqual(response.status, 200, f"{route}: the customer's read is allowed: {response.body}")
