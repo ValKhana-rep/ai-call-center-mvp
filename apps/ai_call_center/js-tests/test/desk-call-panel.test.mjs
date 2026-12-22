@@ -302,6 +302,7 @@ function setup(overrides = {}) {
     fetchCalls.push({ url, init });
     if (String(url).endsWith(ROOM_TOKEN_PATH)) {
       if (workerReplies.hangToken) return new Promise(() => {});
+      if (workerReplies.tokenGate) await workerReplies.tokenGate;
       const reply = workerReplies.room;
       return { ok: reply.result === "ok", status: reply.result === "ok" ? 200 : 409, json: async () => reply };
     }
@@ -511,6 +512,62 @@ test("Leave before admission: while the room token is pending, Leave releases th
   assert.equal(ctx.panel.grantHeld, false);
   assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false);
   assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+});
+
+// Every room made after this rejects disconnect() and never emits Disconnected.
+function rejectDisconnect(ctx) {
+  ctx.LK.Room = class extends FakeRoom {
+    async disconnect() {
+      this.calls.push(["disconnect"]);
+      throw new Error("synthetic disconnect failure");
+    }
+  };
+}
+
+test("Leave while disconnect() rejects: the grant is released exactly once and Join is offered again", async () => {
+  let sendToken;
+  const tokenGate = new Promise((resolve) => (sendToken = resolve));
+  const ctx = setup({ workerReplies: { tokenGate } });
+  rejectDisconnect(ctx);
+  const root = await mountWithView(ctx);
+  const joining = byTestId(root, "acc-call-join").click();
+  await flush();
+  await byTestId(root, "acc-call-leave").click();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  // the late token reply ends the cancelled attempt, which disconnects (and rejects) again
+  sendToken();
+  await joining;
+  await flush();
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1, "released exactly once");
+  assert.equal(ctx.panel.grantHeld, false);
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false);
+  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+  assert.equal(byTestId(root, "acc-call-error").hidden, true);
+  assert.equal(byTestId(root, "acc-call-leave").hidden, true);
+  assert.equal(byTestId(root, "acc-call-join").hidden, false);
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
+});
+
+test("a failed join with a rejecting disconnect() releases the grant and Join works again", async () => {
+  const ctx = setup({ workerReplies: { room: { result: "refused" } } });
+  rejectDisconnect(ctx);
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  await flush();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  assert.match(byTestId(root, "acc-call-error").text(), /join failed: .*audio server refused/);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(ctx.panel.grantHeld, false);
+  assert.equal(byTestId(root, "acc-call-join").hidden, false);
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
+  ctx.workerReplies.room = { result: "ok", room_token: "ROOM-TOKEN-SYN" };
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(callsTo(ctx, M.GRANT).length, 2);
+  assert.equal(FakeRoom.instances.length, 2, "the second join uses a new room");
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), true);
+  assert.equal(ctx.panel.grantHeld, true);
+  assert.equal(byTestId(root, "acc-call-error").hidden, true);
 });
 
 // ---- tests: hold, resume and the capability (desk-methods §2, hold-capability §2-§4) ----------------------

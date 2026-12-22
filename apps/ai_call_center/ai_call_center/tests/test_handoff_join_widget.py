@@ -11,7 +11,6 @@ Proves, over Frappe's real WSGI application like ``test_handoff01_server.py``:
   another user's grant nor a newer grant of the same user in another tab;
 * the grant's lifetime is five minutes and it is the same single-use grant the worker's room token is
   minted from (the worker side is covered by ``agent/tests/test_handoff_endpoint.py``);
-* the join page gets nothing for a non-staff caller and nothing for a ticket without a pending call.
 
 Not run in this session: this module needs a Frappe bench (``bench --site <site> run-tests``); it runs in
 hosted CI or on the staging stack. Nothing here is claimed as passed until it runs there.
@@ -195,35 +194,6 @@ class EscalationNoticeTests(HandoffTestCase):
 		for value in (True, 1, "1", "true", " TRUE "):
 			with patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}):
 				self.assertTrue(nod_mcp.flag_enabled(handoff.HANDOFF_ENABLED_CONF), repr(value))
-
-	def test_the_join_page_csp_allows_only_self_the_pinned_script_and_the_two_servers(self) -> None:
-		config = {"endpoint": "http://10.0.0.5:8081/room", "livekit_url": "wss://lk.example.test"}
-		csp = handoff.join_csp(config)
-		self.assertIn("default-src 'none'", csp)
-		self.assertIn(f"script-src 'self' {handoff.LIVEKIT_CLIENT_SRC}", csp)
-		self.assertIn(
-			"connect-src 'self' http://10.0.0.5:8081 wss://lk.example.test https://lk.example.test", csp
-		)
-		self.assertIn("object-src 'none'", csp)
-		self.assertIn("base-uri 'self'", csp)
-		self.assertNotIn("unsafe-eval", csp)
-		self.assertNotIn("*", csp)
-		self.assertIn("connect-src 'self'; object-src", handoff.join_csp(None))
-
-	def test_join_config_needs_an_http_endpoint_and_a_wss_livekit_url(self) -> None:
-		ok = {
-			handoff.HANDOFF_ENDPOINT_CONF: "http://127.0.0.1:8787",
-			handoff.LIVEKIT_URL_CONF: "wss://example.livekit.test",
-		}
-		with patch.dict(frappe.conf, ok):
-			self.assertEqual(
-				handoff.join_config(),
-				{"endpoint": ok[handoff.HANDOFF_ENDPOINT_CONF], "livekit_url": ok[handoff.LIVEKIT_URL_CONF]},
-			)
-		with patch.dict(frappe.conf, {**ok, handoff.LIVEKIT_URL_CONF: "http://insecure.example"}):
-			self.assertIsNone(handoff.join_config())
-		with patch.dict(frappe.conf, {**ok, handoff.HANDOFF_ENDPOINT_CONF: "ftp://nope"}):
-			self.assertIsNone(handoff.join_config())
 
 
 class AtomicClaimTests(HandoffTestCase):
@@ -416,23 +386,3 @@ class TokenScopeTests(HandoffTestCase):
 		checked = self.validate(grant["handoff_token"], session)
 		self.assertEqual(checked.message["data"]["staff_user"], self.agent.user)
 		self.assertEqual(checked.message["data"]["ticket_id"], ticket)
-
-
-class JoinViewTests(HandoffTestCase):
-	def tearDown(self) -> None:
-		frappe.set_user("Administrator")
-		super().tearDown()
-
-	def test_the_join_view_is_empty_for_a_non_staff_user_and_for_no_pending_call(self) -> None:
-		session = self.new_session()
-		ticket = self.escalate(session)
-		manager = self.residue.user("mgr3", ["System Manager"])  # created before the session user changes
-		frappe.set_user(self.agent.user)
-		view = handoff.join_view(ticket)
-		self.assertIsNotNone(view)
-		self.assertEqual(view["ticket_id"], ticket)
-		self.assertNotIn("handoff_token", view)
-		frappe.set_user(manager.user)
-		self.assertIsNone(handoff.join_view(ticket))
-		frappe.set_user(self.agent.user)
-		self.assertIsNone(handoff.join_view(unique("no-such-ticket")))

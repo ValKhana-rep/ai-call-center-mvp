@@ -3,7 +3,7 @@
 // It renders NO page of its own: hd_ticket_join.js (doctype_js) mounts the element.
 //
 // Native reuse: the Room, microphone, timer, level meters, hold state and teardown come from the shared
-// call core (window.AccCall). The grant release and the pagehide keepalive follow public/js/staff_join.js.
+// call core (window.AccCall). The grant release and the pagehide keepalive follow the call core's teardown rules.
 //
 // Rules this file keeps:
 // - Hold, phase and state come ONLY from room metadata (through the call core and the metadata document

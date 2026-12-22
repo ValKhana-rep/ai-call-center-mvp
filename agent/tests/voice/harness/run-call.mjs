@@ -239,8 +239,8 @@ async function main(args) {
   }
 
   // S1-3: after every input check above and before any folder, clock sample, reservation or token. A live
-  // call token comes only from the worker call-token endpoint (guest_token.py); the lk-CLI mint is offline. A live ui: wren
-  // run is allowed here: the site asks that endpoint and the harness mints no LiveKit token.
+  // call token comes only from the worker call-token endpoint (guest_token.py). S2-10: only a ui: wren run is
+  // allowed here (the site asks that endpoint and the harness mints no LiveKit token); the legacy page is retired.
   const tokenRefusal = liveTokenRefusal(args, { wren });
   if (tokenRefusal) throw new Error(tokenRefusal);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");

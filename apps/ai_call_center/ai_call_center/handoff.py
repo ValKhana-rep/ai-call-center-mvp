@@ -26,11 +26,11 @@ from __future__ import annotations
 import hashlib
 import secrets
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import frappe
 from frappe.model.document import Document
-from frappe.utils import add_to_date, get_datetime, get_url, now_datetime
+from frappe.utils import add_to_date, get_datetime, now_datetime
 
 from ai_call_center import boundary, journal, nod_mcp, sessions, ticket_guard
 from ai_call_center.api.ticket import CLOSED_CATEGORY
@@ -78,7 +78,6 @@ GRANT_SUPERSEDED = "grant_superseded"  # validate/complete: the grant's escalati
 CALL_ESCALATION_EVENT = "acc_call_escalation"
 CALL_STATE_EVENT = "acc_call_state"  # notifications.md §5: a content-free doc-room ping to an open ticket form
 HANDOFF_ENABLED_CONF = "ai_call_center_handoff_enabled"  # site config: the browser handoff is on
-HANDOFF_ENDPOINT_CONF = "ai_call_center_handoff_endpoint"  # worker room-token endpoint (http(s), private)
 LIVEKIT_URL_CONF = "ai_call_center_livekit_url"  # the LiveKit server URL the join page connects to (wss)
 NOTICE_TEXT = "A caller is waiting for a human. Open the ticket to join the call."  # fixed, caller-independent
 
@@ -705,73 +704,3 @@ def notify_escalation(*, ticket: str, session_id: str, call_key: str, n: int) ->
 			insert_notice(user, ticket, key)
 	return recipients
 
-
-def join_config() -> dict[str, str] | None:
-	"""Non-secret join-page settings from site config, or ``None`` when either is missing or malformed.
-	The endpoint must be an http(s) address (private or loopback in practice; the worker has no TLS) and
-	the LiveKit URL must be ``wss://``."""
-	endpoint = str(frappe.conf.get(HANDOFF_ENDPOINT_CONF) or "").strip()
-	livekit = str(frappe.conf.get(LIVEKIT_URL_CONF) or "").strip()
-	if not endpoint.startswith(("http://", "https://")) or not livekit.startswith("wss://"):
-		return None
-	return {"endpoint": endpoint, "livekit_url": livekit}
-
-
-LIVEKIT_CLIENT_SRC = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
-
-
-def _origin(url: str) -> str:
-	parts = urlsplit(url)
-	return f"{parts.scheme}://{parts.netloc}"
-
-
-def join_csp(config: dict[str, str] | None) -> str:
-	"""Content-Security-Policy for the join page: this site, the one pinned LiveKit client script, and
-	connections only to this site, the worker endpoint and the LiveKit server (``wss://`` and its ``https://``
-	validate/signal twin). No plugins, no foreign base, no form posts. The inline JSON state block is data
-	(``type="application/json"``), not script, so ``script-src`` need not allow it."""
-	connect = ["'self'"]
-	if config:
-		livekit = _origin(config["livekit_url"])
-		connect += [_origin(config["endpoint"]), livekit, "https://" + livekit[len("wss://") :]]
-	return "; ".join(
-		[
-			"default-src 'none'",
-			f"script-src 'self' {LIVEKIT_CLIENT_SRC}",
-			"style-src 'self' 'unsafe-inline'",
-			"img-src 'self' data:",
-			"media-src 'self' blob:",
-			"worker-src 'self' blob:",
-			"connect-src " + " ".join(connect),
-			"object-src 'none'",
-			"base-uri 'self'",
-			"form-action 'none'",
-		]
-	)
-
-
-def join_view(ticket: str) -> dict[str, Any] | None:
-	"""What the join page shows for ``ticket``: read-only ticket context through the caller's OWN
-	permissions (native ``read`` on the ticket and, for the customer, on ``HD Customer``). ``None`` for every
-	case the caller may not see (not staff, not permitted, no pending call): one identical answer."""
-	user = frappe.session.user
-	if not user or user == "Guest" or staff_refusal(user, fresh=False) or not ticket_permitted(user, ticket):
-		return None
-	pending = pending_handoff(ticket)
-	if pending is None or pending[2] not in LIVE_TRANSFER_TYPES:
-		return None
-	doc = frappe.get_doc(TICKET, ticket)
-	doc.check_permission("read")
-	customer = None
-	if doc.get("customer") and frappe.has_permission("HD Customer", "read", doc=doc.customer, user=user):
-		customer = frappe.db.get_value("HD Customer", doc.customer, "customer_name") or doc.customer
-	return {
-		"ticket_id": ticket,
-		"subject": str(doc.subject or ""),
-		"status": str(doc.status or ""),
-		"priority": str(doc.priority or ""),
-		"team": str(doc.agent_group or ""),
-		"customer": str(customer or ""),
-		"helpdesk_url": get_url(f"/helpdesk/tickets/{quote(ticket, safe='')}"),
-		"display_name": display_name(user),
-	}
