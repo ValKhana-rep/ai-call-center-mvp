@@ -129,8 +129,10 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   after the listing is kept; a ticket that cannot be locked at once is skipped, logged by exception class only, and
   caught by the next run; the job commits once per ticket cleared. A deadlock or "record has changed" (MariaDB 1213 or
   1020, Frappe `QueryDeadlockError`) rolls back the whole transaction and stops the run without failing the job: the
-  tickets already cleared stay cleared, and the rest are caught by the next run. The run then writes one count-only
-  `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared`) for the tickets it cleared.
+  tickets already cleared stay cleared, and the rest are caught by the next run. For each ticket cleared, the erasure
+  and one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared` = 1, no
+  ticket name, no value) are written in ONE transaction and committed together: a row exists exactly when its ticket
+  was erased, and a rolled-back ticket has neither.
   The log lines are written at WARNING level and carry the exception class only.
 
 | Check | Where | Test |

@@ -53,7 +53,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		super().setUp()
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
-		self.addCleanup(self.drop_event_deliveries)  # registered last, so it runs first
+		self.addCleanup(self.clean_side_effects)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
 		self.started_at = now_datetime()
@@ -429,6 +429,13 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertFalse(self.empty(second))
 		self.assertFalse(self.empty(third))
 		self.assertEqual(cleared_by_run, 1)
+		self.assertEqual(
+			frappe.db.count(
+				"AI Action Log",
+				{"action": callback_details.PURGE_ACTION, "creation": [">=", self.started_at]},
+			),
+			1,  # the first ticket's erasure and its row were committed together; the second's were rolled back
+		)
 		self.assertGreaterEqual(callback_details.purge(), 2)  # the next run clears the rest
 		self.assertTrue(self.empty(second))
 		self.assertTrue(self.empty(third))
@@ -598,24 +605,27 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		frappe.db.commit()
 		self.assertTrue(self.empty(missed))
 
-	def test_run_writes_one_count_only_audit_row(self) -> None:
+	def test_each_cleared_ticket_writes_its_count_only_audit_row_in_the_same_commit(self) -> None:
 		session = self.new_session()
-		ticket = self.escalate(session)
-		self._saved(ticket, days_ago=31)
+		first, second = self.escalate(session), self.escalate(session)
+		self._saved(first, days_ago=31)
+		self._saved(second, days_ago=31)
 		count = callback_details.purge()
 		frappe.db.commit()
+		self.assertGreaterEqual(count, 2)
 		rows = frappe.get_all(
 			"AI Action Log",
 			filters={"action": callback_details.PURGE_ACTION, "creation": [">=", self.started_at]},
 			fields=["details", "target_name", "target_doctype"],
 			order_by="creation asc",
 		)
-		self.assertTrue(rows)
-		latest = json.loads(rows[-1].details)
-		self.assertEqual(set(latest), {"tickets_cleared"})  # counts only
-		self.assertGreaterEqual(latest["tickets_cleared"], count)
-		self.assertIsNone(rows[-1].target_name)
-		self.assertIsNone(rows[-1].target_doctype)
+		self.assertEqual(len(rows), count)  # one row per ticket cleared, no more
+		for row in rows:
+			self.assertEqual(json.loads(row.details), {"tickets_cleared": 1})  # counts only
+			self.assertIsNone(row.target_name)  # no ticket name
+			self.assertIsNone(row.target_doctype)
+		self.assertTrue(self.empty(first))
+		self.assertTrue(self.empty(second))
 
 	def test_run_with_nothing_to_clear_writes_no_row(self) -> None:
 		with patch.object(callback_details, "_expired_names", return_value=[]):

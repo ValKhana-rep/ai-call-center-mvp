@@ -16,7 +16,7 @@ the ticket is resolved, whichever is first. "Resolved" means the ticket's ``stat
 ``api.ticket.CLOSED_CATEGORY``). Its time is ``resolution_date`` (Helpdesk's field), or ``modified`` when
 that is empty. The job selects by these conditions, not by the day it runs, so a missed run is caught by
 the next one. A reopened ticket does not get its values back: ``set_callback_details`` refuses a ticket
-with a committed save. One count-only ``AI Action Log`` row is written per run that clears a ticket.
+with a committed save. Each ticket cleared gets one count-only ``AI Action Log`` row, in the same commit as the erasure.
 """
 
 from __future__ import annotations
@@ -169,12 +169,15 @@ def purge() -> int:
 	"""Daily job (hooks.py ``scheduler_events``): empty the three fields of every ticket past its limit.
 
 	Follows ``management.sweep_proposals``: a fresh transaction per ticket, the expiry re-checked under the ticket's
-	row lock (``NOWAIT``), one commit per ticket cleared. A plain field update (``update_modified=False``): no
-	``doc.save``, so no Version row and no notification. A ticket that cannot be locked at once, or fails for another
-	reason, is rolled back alone, logged by exception class only, and caught by the next run. A deadlock or a
-	"record has changed" error (MariaDB 1213 or 1020, both ``QueryDeadlockError``) rolls the whole transaction back,
-	so the run stops there: the tickets already cleared stay cleared, and the job does not fail. The run writes one
-	count-only audit row for the tickets it cleared. Returns that count."""
+	row lock (``NOWAIT``). For each ticket cleared, the erasure and its audit row are written in ONE transaction and
+	committed together, so the audit row exists exactly when the values were erased. The audit row is count-only: its
+	details are ``{"tickets_cleared": 1}`` and it names no ticket and no value. A plain field update
+	(``update_modified=False``): no ``doc.save``, so no Version row and no notification.
+
+	A ticket that cannot be locked at once, or fails for another reason, is rolled back alone, logged by exception
+	class only, and caught by the next run. A deadlock or "record has changed" error (MariaDB 1213 or 1020, both
+	``QueryDeadlockError``) rolls the whole transaction back, so the run stops there: the tickets already cleared stay
+	cleared, with their audit rows, and the job does not fail. Returns the number of tickets cleared."""
 	now = now_datetime()
 	cleared = 0
 	for name in _expired_names(now):
@@ -184,9 +187,16 @@ def purge() -> int:
 				frappe.db.rollback()  # reopened, or changed, since the listing: kept
 				continue
 			frappe.db.set_value(TICKET, name, {field: None for field in FIELDS}, update_modified=False)
+			boundary.log_action(
+				action=PURGE_ACTION,
+				result_code="ok",
+				outcome="success",
+				reason=PURGE_REASON,
+				details={"tickets_cleared": 1},
+			)
 			frappe.db.commit()
 		except frappe.QueryDeadlockError as exc:
-			frappe.db.rollback()  # MariaDB has rolled back the whole transaction: no savepoint survives it
+			frappe.db.rollback()  # MariaDB has rolled back the whole transaction: this ticket and its row are undone
 			_purge_logger().warning({"event": "callback_details_purge_stopped", "error": type(exc).__name__})
 			break
 		except Exception as exc:
@@ -194,13 +204,4 @@ def purge() -> int:
 			_purge_logger().warning({"event": "callback_details_purge_skipped", "error": type(exc).__name__})
 			continue
 		cleared += 1
-	if cleared:
-		boundary.log_action(
-			action=PURGE_ACTION,
-			result_code="ok",
-			outcome="success",
-			reason=PURGE_REASON,
-			details={"tickets_cleared": cleared},
-		)
-		frappe.db.commit()
 	return cleared

@@ -101,7 +101,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		super().setUp()
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
-		self.addCleanup(self.drop_event_deliveries)  # registered last, so it runs first
+		self.addCleanup(self.clean_side_effects)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
 		self.started_at = now_datetime()
@@ -224,8 +224,10 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 
 	def test_system_manager_without_an_agent_record_sees_no_row_and_no_value(self) -> None:
 		"""Helpdesk v16.3.0 is_agent() is false for a System Manager with no HD Agent record. The desk form load and the
-		document route are refused (403); the list, value, report and export routes answer 200 with no matching row.
-		Neither the ticket's name nor any value is in any of the texts."""
+		document route are refused (403). Frappe's own refusal text for the document route names the ticket, because the
+		caller supplied its name, so that route is checked for the values only. Every route is checked for the canary:
+		the list, value, report and export routes answer 200 with no matching row, and the ticket's name is in none of
+		their texts."""
 		ticket = self.saved_by_runtime(label="smnoagent")
 		principal = self.residue.user(unique("smplain"), ["System Manager"])
 		paths = read_paths(principal, ticket)
@@ -239,7 +241,8 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		for label, response in paths.items():
 			text = body_text(response)
 			canary_free(text, f"System Manager without HD Agent {label}")
-			self.assertNotIn(ticket, text, label)
+			if label != "document":  # Frappe's 403 text for this route names the ticket the caller asked for
+				self.assertNotIn(ticket, text, label)
 
 	# --- writes, per staff role (condition 3) ----------------------------------------------------------
 

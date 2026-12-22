@@ -162,7 +162,8 @@ class CallbackDetailsFixtures:
 
 	def drop_event_deliveries(self) -> None:
 		"""Removes the AI Event Delivery rows (and their audit rows) that staff actions on these tickets emit, as
-		test_s3_11_staff_loop.py does. Registered as a cleanup, so it runs before the ticket residue is removed."""
+		test_s3_11_staff_loop.py does."""
+		frappe.db.rollback()  # the fresh snapshot TicketResidue.cleanup starts with
 		tickets = tuple(str(name) for name in self.tickets.tickets) or ("",)
 		events = tuple(
 			frappe.get_all(
@@ -176,4 +177,57 @@ class CallbackDetailsFixtures:
 			("AI Event Delivery", events),
 		)
 		frappe.db.sql("DELETE FROM `tabAI Event Delivery` WHERE name IN %s", (events,))
+		frappe.db.commit()
+
+	def clean_side_effects(self) -> None:
+		"""Every row the S1-4c G1 tests write that the existing residue cleanups do not remove, so the merge-queue
+		residue check (scripts/ci_frappe_site_checks.py ``check_residue``) and the tests' own tables are clean.
+
+		Registered AFTER ``TicketResidue.cleanup``, so it runs BEFORE it (LIFO) while the ticket names are still known.
+		Every delete is limited to what this test created: this run's start time, or these tickets, or the test's own
+		users. The tests run one at a time, so a start time is a safe lower bound."""
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		self.drop_event_deliveries()
+		since = self.started_at
+		tickets = tuple(str(name) for name in self.tickets.tickets) or ("",)
+		todos = tuple(
+			frappe.get_all(
+				"ToDo", filters={"reference_type": TICKET, "reference_name": ["in", tickets]}, pluck="name"
+			)
+		) or ("",)
+		frappe.db.sql("DELETE FROM `tabVersion` WHERE ref_doctype = 'ToDo' AND docname IN %s", (todos,))
+		frappe.db.sql("DELETE FROM `tabToDo` WHERE name IN %s", (todos,))
+		# purge's audit rows carry no correlation id and no target, and run as Administrator: nothing else removes them
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE action = %s AND creation >= %s",
+			(callback_details.PURGE_ACTION, since),
+		)
+		# delete_ticket (Frappe delete_doc) writes the Deleted Document copy of each ticket it removed
+		frappe.db.sql(
+			"DELETE FROM `tabDeleted Document` WHERE deleted_doctype = %s AND deleted_name IN %s",
+			(TICKET, tickets),
+		)
+		frappe.db.sql(
+			"DELETE FROM `tabActivity Log` WHERE reference_doctype = %s AND reference_name IN %s",
+			(TICKET, tickets),
+		)
+		# the search index rows of the tickets (update_global_search + sync_global_search in the search test)
+		frappe.db.sql("DELETE FROM `__global_search` WHERE doctype = %s AND name IN %s", (TICKET, tickets))
+		# the merge reply e-mails the source's customers: the queue row and its recipients
+		queues = tuple(frappe.get_all("Email Queue", filters={"creation": [">=", since]}, pluck="name")) or (
+			"",
+		)
+		frappe.db.sql("DELETE FROM `tabEmail Queue Recipient` WHERE parent IN %s", (queues,))
+		frappe.db.sql("DELETE FROM `tabEmail Queue` WHERE name IN %s", (queues,))
+		# assignment notices (Notification Log) for the tickets and their ToDos created by this test
+		frappe.db.sql(
+			"DELETE FROM `tabNotification Log` WHERE creation >= %s AND document_type IN (%s, 'ToDo')",
+			(since, TICKET),
+		)
+		# version rows of the tickets (staff saves, merges, deletes)
+		frappe.db.sql(
+			"DELETE FROM `tabVersion` WHERE ref_doctype = %s AND docname IN %s",
+			(TICKET, tickets),
+		)
 		frappe.db.commit()
