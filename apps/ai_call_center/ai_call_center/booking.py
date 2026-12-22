@@ -313,7 +313,7 @@ def busy_agents(start: datetime.datetime, end: datetime.datetime, *, exclude: st
 	"""Users assigned to an open appointment that overlaps ``[start, end)``. A locking read, as the capacity
 	check's: the caller's save holds the capacity lock and must see the latest committed assignments."""
 	rows = _open_rows(start, end, exclude=exclude, for_update=True)
-	return {agent for row, _start, _end in rows for agent in frappe.parse_json(row.get("_assign") or "[]")}
+	return {agent for row, _start, _end in rows for agent in frappe.parse_json(row.get("_assign") or "[]") or []}
 
 
 def peak(
