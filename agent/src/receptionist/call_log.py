@@ -6,15 +6,17 @@
   HTTP. Up to three logical attempts, all with the key ``start-<call_key>``, on an uncertain or
   retryable answer.
 - :meth:`CallLogWriter.end` runs in the finalization before ``end_session`` (the
-  ``frappe.call_log_end`` effect). It raises :class:`CallLogNotConfirmed` on an uncertain or
-  retryable answer so the finalizer retries it with the same key and the same body; a definite
-  refusal or a terminal session answer returns. The outcome and the summary are frozen on the
-  runtime first, so ``end_session`` reports the same outcome.
+  ``frappe.call_log_end`` effect) and at shutdown. Before it freezes the summary it runs the
+  ``flag_evidence`` hook (an unconfirmed handoff completion is flagged there). It raises
+  :class:`CallLogNotConfirmed` on an uncertain or retryable answer so the finalizer retries it with
+  the same key and the same body. A ``policy_refused`` answer drops the ticket, and then the
+  receiver, once each (at most two extra sends), audited by name. The end time is the transcript's
+  instant of the transition into ``ended``; the clock is only a fallback.
 - :meth:`CallLogWriter.end_at_shutdown` makes one attempt if the end is still pending.
 
-Nothing here ends, holds or delays the call. Every failure is audited by name and logged by class
-name only. The call log never carries a caller's text, a contact or a secret: the summary is the
-runtime's fixed structured text, and the receiver is only a staff user of a committed handoff.
+Nothing here ends, holds or delays the call or ``end_session``: a failure of the summary or of the
+flag never reaches the caller, and a log that cannot be confirmed is audited by name. The call log
+never carries a caller's text, a contact or a secret.
 """
 
 from __future__ import annotations
@@ -39,6 +41,9 @@ MAX_START_ATTEMPTS: Final = 3
 START_RETRY_S: Final = 1.0  # a pause before the next logical start attempt
 START_WAIT_S: Final = 3.0  # how long the end waits for a start still in flight
 COMPLETED_REASONS: Final = frozenset({"guest_hangup", "staff_hangup", "max_duration"})
+# The optional fields a policy refusal may drop, in order (the ticket first, then the receiver).
+DROPPABLE_FIELDS: Final = ("ticket_id", "staff_user")
+DROP_AUDIT: Final = {"ticket_id": "call_log.ticket_dropped", "staff_user": "call_log.staff_dropped"}
 
 
 class CallLogNotConfirmed(RuntimeError):
@@ -56,6 +61,14 @@ def _no_reason() -> str | None:
     return None
 
 
+def _no_time() -> datetime | None:
+    return None
+
+
+def _no_flag() -> None:
+    return None
+
+
 class CallLogWriter:
     """The call log of one call: started at connect, ended once at the true end."""
 
@@ -69,6 +82,8 @@ class CallLogWriter:
         audit: Callable[[str], None] = _no_audit,
         end_reason: Callable[[], str | None] = _no_reason,
         staff_user: Callable[[], str | None] = _no_reason,
+        ended_at: Callable[[], datetime | None] = _no_time,
+        flag_evidence: Callable[[], None] = _no_flag,
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
@@ -78,10 +93,13 @@ class CallLogWriter:
         self._audit = audit
         self._end_reason = end_reason
         self._staff_user = staff_user
+        self._ended_at = ended_at  # the transcript's instant of the transition into ended
+        self._flag_evidence = flag_evidence
         self._connected_at: datetime | None = None  # set once by start()
         self._start_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._params: dict[str, Any] | None = None  # built once: every retry sends it
+        self._drops: list[str] = []  # the optional fields a refusal may still drop
         self._state = "pending"  # pending | ended | refused | lost | skipped
 
     @property
@@ -137,6 +155,7 @@ class CallLogWriter:
             if self._state != "pending":
                 return
             if not self._may_end():
+                self._skip()
                 return
             await self._send(disconnected=disconnected)
 
@@ -144,7 +163,10 @@ class CallLogWriter:
         """One attempt if the end is still pending. Never raises."""
         try:
             async with self._lock:
-                if self._state != "pending" or not self._may_end():
+                if self._state != "pending":
+                    return
+                if not self._may_end():
+                    self._skip()
                     return
                 await self._send(disconnected=disconnected)
         except CallLogNotConfirmed:
@@ -159,26 +181,43 @@ class CallLogWriter:
         # No end without a connect, and none once the session is ended (the server would refuse).
         return self._connected_at is not None and self._runtime.state == "active"
 
+    def _skip(self) -> None:
+        # Connected, but the session is already gone: nothing can be written, nothing is retried.
+        if self._connected_at is not None:
+            self._state = "skipped"
+            self._audit("call_log.end_skipped")
+
     async def _send(self, *, disconnected: bool) -> None:
         await self._await_start()
         if self._params is None:
-            self._params = self._build(disconnected=disconnected)
+            try:
+                self._params = self._build(disconnected=disconnected)
+            except Exception as exc:  # the body is built from fixed fields: a bug, not a retry
+                logger.warning("call log body not built (%s)", type(exc).__name__)
+                self._state = "lost"
+                self._audit("call_log.end_lost")
+                return
+            self._drops = [field for field in DROPPABLE_FIELDS if field in self._params]
+        outcome = await self._attempt()
+        while outcome.code == "policy_refused" and self._drops:
+            # The refusal wrote nothing, so the same key carries the end without the next field.
+            field = self._drops.pop(0)
+            self._params = {k: v for k, v in self._params.items() if k != field}
+            self._audit(DROP_AUDIT[field])
+            outcome = await self._attempt()
+        self._settle(outcome)
+
+    async def _attempt(self) -> CallOutcome:
         try:
-            outcome = await self._trusted.call(
-                END_METHOD, self._params, idempotency_key=self._end_key, max_attempts=1
+            return await self._trusted.call(
+                END_METHOD, dict(self._params or {}), idempotency_key=self._end_key, max_attempts=1
             )
-            if outcome.code == "policy_refused" and "ticket_id" in self._params:
-                # ticket_out_of_scope (an earlier session's ticket): the refusal wrote nothing, so
-                # the same key carries the end without the ticket. Kept for every later retry.
-                self._params = {k: v for k, v in self._params.items() if k != "ticket_id"}
-                self._audit("call_log.ticket_dropped")
-                outcome = await self._trusted.call(
-                    END_METHOD, self._params, idempotency_key=self._end_key, max_attempts=1
-                )
         except Exception as exc:
             self._audit("call_log.end_retry")
             logger.warning("call log end failed (%s)", type(exc).__name__)
             raise CallLogNotConfirmed() from exc
+
+    def _settle(self, outcome: CallOutcome) -> None:
         if outcome.succeeded:
             self._state = "ended"
             self._audit("call_log.ended")
@@ -194,12 +233,13 @@ class CallLogWriter:
         self._audit("call_log.end_refused")
 
     def _build(self, *, disconnected: bool) -> dict[str, Any]:
-        frozen = self._runtime.freeze_outcome(disconnected=disconnected)
+        self._flag()  # before the summary is frozen: an unconfirmed completion is flagged first
+        frozen = self._runtime.freeze_outcome(disconnected=disconnected)  # never raises
         reason = self._end_reason()
         connected = self._connected_at
-        if connected is None:  # _may_end checked it; a build before connect is a bug
-            raise CallLogNotConfirmed()
-        ended = max(self._clock(), connected)
+        if connected is None:  # _may_end checked it
+            raise RuntimeError("call log body built before connect")
+        ended = max(self._ended_at() or self._clock(), connected)
         params: dict[str, Any] = {
             "started_at": connected.isoformat(),
             "ended_at": ended.isoformat(),
@@ -214,3 +254,10 @@ class CallLogWriter:
         if staff:
             params["staff_user"] = staff
         return params
+
+    def _flag(self) -> None:
+        try:
+            self._flag_evidence()
+        except Exception as exc:  # the flag never stops the log or end_session
+            logger.warning("handoff evidence not flagged (%s)", type(exc).__name__)
+            self._audit("call_log.evidence_failed")

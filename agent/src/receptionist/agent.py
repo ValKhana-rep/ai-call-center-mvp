@@ -917,6 +917,10 @@ async def receptionist_session(ctx: JobContext) -> None:
         audit=_audit_line,
         end_reason=lambda: supervisor_ref.machine.ctx.end_reason,
         staff_user=lambda: handoff.completed_staff_user if handoff is not None else None,
+        # The transcript's instant of the transition into ended: the same end time as its own.
+        ended_at=lambda: transcript.ended_at,
+        # An unconfirmed completion is flagged in the summary before the summary is frozen.
+        flag_evidence=lambda: handoff.finalize_evidence() if handoff is not None else None,
     )
     handoff: HandoffRuntime | None = None
     endpoint: HandoffRegistration | None = None

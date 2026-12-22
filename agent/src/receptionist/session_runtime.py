@@ -287,6 +287,9 @@ def _ended_by(*, disconnected: bool, transferred: bool) -> str:
     return "caller disconnect" if disconnected else "call close"
 
 
+# The call summary used when the structured text cannot be built (never a caller's words).
+SUMMARY_FALLBACK: Final = "AI receptionist call (structured summary unavailable)."
+
 HANDOFF_UNCONFIRMED_TEXT: Final = (
     "Handoff unconfirmed: a completion was sent but its result was not confirmed."
 )
@@ -393,15 +396,25 @@ class SessionRuntime:
 
     def freeze_outcome(self, *, disconnected: bool) -> FrozenOutcome:
         """The outcome and the call-log summary, fixed at the first call: the call log's end and
-        ``end_session`` report the same outcome even when evidence arrives in between."""
+        ``end_session`` report the same outcome even when evidence arrives in between. Never
+        raises: a summary that cannot be built is replaced by the fixed :data:`SUMMARY_FALLBACK`,
+        and an outcome that cannot be derived is ``unknown``."""
         if self._frozen is None:
-            outcome = self.evidence.outcome(disconnected=disconnected)
-            summary = self.evidence.summary(
-                outcome,
-                disconnected=disconnected,
-                verified=self._trusted.session.ever_verified,
-                voice=self._voice,
-            )
+            try:
+                outcome = self.evidence.outcome(disconnected=disconnected)
+            except Exception as exc:
+                logger.warning("call outcome not derived (%s)", type(exc).__name__)
+                outcome = "unknown"
+            try:
+                summary = self.evidence.summary(
+                    outcome,
+                    disconnected=disconnected,
+                    verified=self._trusted.session.ever_verified,
+                    voice=self._voice,
+                )
+            except Exception as exc:
+                logger.warning("call summary not built (%s)", type(exc).__name__)
+                summary = SUMMARY_FALLBACK
             self._frozen = FrozenOutcome(outcome, summary)
         return self._frozen
 
@@ -416,10 +429,10 @@ class SessionRuntime:
         would refuse both calls (401 ``session_expired``)."""
         if self.final_outcome is not None:
             return self.final_outcome
-        outcome = self.freeze_outcome(disconnected=disconnected).outcome
-        self.final_outcome = outcome
         session = self._trusted.session
         try:
+            outcome = self.freeze_outcome(disconnected=disconnected).outcome
+            self.final_outcome = outcome
             if self._state == "active" and not session.ended:
                 await self._trusted.call(END_METHOD, {"outcome": outcome})
         finally:

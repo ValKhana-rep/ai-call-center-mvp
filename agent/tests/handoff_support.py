@@ -211,6 +211,7 @@ async def handoff_call(
             call_key=ref,
             clock=lambda: site.now,
             staff_user=lambda: handoff.completed_staff_user,
+            flag_evidence=lambda: handoff.finalize_evidence(),
         )
         await connect_log(call)
         room, minter = FakeRoom(), FakeMinter()
