@@ -129,18 +129,14 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 
 	def desk_doc(self, name: str) -> dict[str, Any]:
 		"""An existing document as the Desk posts it: the full ``as_dict()`` of a fresh read (with ``modified``
-		for ``check_if_latest``), plus ``_assign``.
+		for ``check_if_latest``).
 
-		``as_dict()`` leaves ``_assign`` out, and ERPNext's ``Appointment.on_update`` reads ``self._assign``
-		unconditionally for a saved row, so without the key ``savedocs`` raises ``AttributeError`` before any
-		capacity outcome can be observed. The stored value is carried so these cases test capacity only.
-
-		The ``_assign`` carry is a workaround for ERPNext 16.63.0 (the pin in ``deploy/pins.json``). Upstream
-		commit 46313d13 ("fix(crm): read appointment assignees from the database on save", in v16.64.0) removes
-		the need for it. The ERPNext 16.64.0 pin-bump PR, or whichever PR merges second, removes this carry."""
+		No ``_assign`` is carried. ERPNext 16.64.0 (the pin in ``deploy/pins.json``) makes that unnecessary: its
+		``Appointment.on_update`` reads the assignees from the database (upstream commit 46313d13, "read appointment
+		assignees from the database on save"), so a plain ``as_dict()`` saves without ``AttributeError``."""
 		frappe.db.rollback()
 		doc = frappe.get_doc("Appointment", name)
-		return {**doc.as_dict(), "_assign": doc.get("_assign")}
+		return doc.as_dict()
 
 	def new_form(self, hour: int, minute: int, label: str) -> dict[str, Any]:
 		"""A new document as the Desk posts it: ``new_doc`` defaults, ``__islocal`` and a ``new-...`` name."""

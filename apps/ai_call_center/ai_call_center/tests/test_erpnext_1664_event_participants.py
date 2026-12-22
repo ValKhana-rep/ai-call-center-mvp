@@ -7,6 +7,10 @@ tests write down what that customer now sees of the staff agent. A failure here 
 The booking goes through the published AI booking tool. The customer is a Website User linked to the booking's Customer
 through a Contact (the L-21 setup). Every read is real HTTP with that user's API key.
 
+Scope: the Desk ``savedocs`` cases live in ``test_erpnext_appointment_desk_save.py`` and call the savedocs handler
+in-process. They do not cover the HTTP request layer. This module's Desk read (``getdoc``) is HTTP, but no test here
+calls ``savedocs``.
+
 Recorded per participant row: the Employee row carries ``reference_doctype`` and ``reference_docname`` (the Employee ID)
 and no e-mail (no Contact is linked to the Employee). Both rows also carry the standard row fields (``owner`` and
 ``modified_by`` name the user that wrote the row). The agent's user ID, e-mail and the Employee's name do not appear.
@@ -166,9 +170,23 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 				{"reference_type": "Appointment", "reference_name": name, "allocated_to": self.agent.user},
 			)
 		)
-		self.assertTrue(
-			frappe.db.exists("Communication", {"reference_doctype": EVENT, "reference_name": event})
+		event_comms = frappe.get_all(
+			"Communication", filters={"reference_doctype": EVENT, "reference_name": event}, pluck="name"
 		)
+		self.assertTrue(event_comms, "the Event has a Communication")
+		# ERPNext 16.64.0 Employee has allow_events_in_timeline=1, so frappe's Event.sync_communication creates
+		# a second Communication whose Communication Link is the Employee (add_link on Communication).
+		employee_comms = frappe.get_all(
+			"Communication Link",
+			filters={
+				"parenttype": "Communication",
+				"parent": ("in", event_comms),
+				"link_doctype": EMPLOYEE,
+				"link_name": self.employee,
+			},
+			pluck="parent",
+		)
+		self.assertEqual(len(employee_comms), 1, "exactly one Communication links the Employee to the Event")
 		rows = frappe.get_all(
 			PARTICIPANTS,
 			filters={"parent": event, "parenttype": EVENT},

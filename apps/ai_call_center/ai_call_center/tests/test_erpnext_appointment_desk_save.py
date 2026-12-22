@@ -13,6 +13,9 @@ event (the AI booking path, ``booking.insert_appointment``, goes through the sam
 through the real ``frappe.desk.form.save.savedocs`` route as a staff user, on its own connection, with the
 document shaped as the Desk posts it: ``as_dict()`` of a fresh read plus the change, without ``_assign``.
 Capacity is 2 and every slot used is free, so no capacity refusal can occur.
+
+The Desk tests call the savedocs handler in-process (``savedocs(payload, "Save")``), not over HTTP, so they do not
+cover the HTTP request layer.
 """
 
 from __future__ import annotations
