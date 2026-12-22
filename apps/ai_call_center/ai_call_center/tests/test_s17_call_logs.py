@@ -34,7 +34,7 @@ from ai_call_center.flow_transport import (
 )
 from ai_call_center.sessions import AI_TRUSTED_RUNTIME
 from ai_call_center.tests.support import http, unique
-from ai_call_center.tests.test_call01_log_call import CALL_ID_PREFIX, CALL_LOG, CallTestCase, SUMMARY_TEXT
+from ai_call_center.tests.test_call01_log_call import CALL_ID_PREFIX, CALL_LOG, SUMMARY_TEXT, CallTestCase
 from ai_call_center.tests.test_upstream_method_guard import as_user, identity_filter_over
 
 CRM_CALL_LOG = call_logs.CRM_CALL_LOG

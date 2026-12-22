@@ -32,7 +32,7 @@ REF_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{3,63}$")
 
 def guest_scoped_value(user: str, ref: str) -> str:
 	"""The stored value for ``ref`` created by ``user``: a 64-character hex digest, not the reference."""
-	return hashlib.sha256(f"{user}\x1f{ref}".encode("utf-8")).hexdigest()
+	return hashlib.sha256(f"{user}\x1f{ref}".encode()).hexdigest()
 
 
 def normalise_ref(value: object) -> str | None:

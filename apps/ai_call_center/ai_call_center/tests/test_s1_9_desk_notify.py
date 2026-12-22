@@ -29,7 +29,7 @@ from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary, handoff, journal, nod_mcp, ticket_rules, ticket_setup
-from ai_call_center.api import calls, call_panel
+from ai_call_center.api import call_panel, calls
 from ai_call_center.tests.kb_tkt2_support import email_queue_count
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
 from ai_call_center.tests.support import http, unique

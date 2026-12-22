@@ -58,7 +58,7 @@ def _is_exact_datetime(item: Any) -> bool:
 	if not isinstance(item, str) or not _EXACT_DATETIME.fullmatch(item):
 		return False
 	try:
-		datetime.datetime.strptime(item[:19], "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007 (a check of the form, no time zone)
+		datetime.datetime.strptime(item[:19], "%Y-%m-%d %H:%M:%S")
 	except ValueError:
 		return False
 	return True
