@@ -17,7 +17,7 @@ import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { snapshotProblem, snapshotFileProblem, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, isSessionEndCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, unlinkSync, renameSync } from "node:fs";
 import { assertBookingWindow } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
@@ -2090,4 +2090,29 @@ test("call end: the call log end alone is not enough; the session end record is 
   assert.equal(sessionFirst.committed, false);
   sessionFirst.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
   assert.equal(sessionFirst.committed, true);
+});
+
+// S1-4c PR C review R2-1: the worker's own records. session.end_session is unkeyed, so the server
+// answers `ok` (boundary.py: an unkeyed body that returns is Outcome("ok")); keyed writes answer
+// `committed` (the real calls.log_call and session.start_session lines). Both lines below are real
+// fixture lines (worker-benign-call-logs.txt:61-62); the refused and failed variants are those same
+// lines with only the status changed.
+test("R2-1: the real session.end_session record (status ok) is the session end; a refused or failed one is not", () => {
+  const lines = readFileSync(join(HERE, "fixtures", "worker-benign-call-logs.txt"), "utf8").split(/\r?\n/);
+  const realLogRecord = lines.find((l) => l.includes('"ai_method": "calls.log_call"'));
+  const realSessionEnd = lines.find((l) => l.includes('"ai_method": "session.end_session"'));
+  assert.ok(realLogRecord && realSessionEnd, "the fixture holds both real records");
+  assert.equal(isSessionEndCommittedLine(realSessionEnd), true);
+  assert.equal(isSessionEndCommittedLine(realSessionEnd.replace('"status": "ok"', '"status": "rejected"')), false);
+  assert.equal(isSessionEndCommittedLine(realSessionEnd.replace('"status": "ok"', '"status": "failed"')), false);
+  // The keyed call-log write answers committed (the same envelope path as the real calls.log_call).
+  const endCallLog = realLogRecord.replace('"ai_method": "calls.log_call"', '"ai_method": "calls.end_call_log"');
+  assert.equal(isCallLogCommittedLine(endCallLog), true);
+  // The watcher needs both records of the bound room; the real session end alone is not enough.
+  const w = createCallLogWatcher(() => {});
+  w.bindRoom("acc-p1-c3-20261208t000000z");
+  w.record(endCallLog);
+  assert.equal(w.committed, false);
+  w.record(realSessionEnd);
+  assert.equal(w.committed, true);
 });
