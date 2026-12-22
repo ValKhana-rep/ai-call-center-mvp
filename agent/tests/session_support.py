@@ -46,6 +46,13 @@ class Call:
     writer: CallLogWriter
 
 
+async def connect_log(call: Call) -> None:
+    """The call log's start at connect, awaited here so the start request is not left in flight
+    (a scripted failure in a test then hits the request under test, not the start)."""
+    call.writer.start()
+    await call.writer._await_start()  # the test helper waits for the tracked start task
+
+
 async def finish(call: Call, *, disconnected: bool = False) -> SessionOutcome:
     """The call's true end, as the finalization runs it: the call log end, then end_session."""
     await call.writer.end(disconnected=disconnected)

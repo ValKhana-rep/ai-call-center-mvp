@@ -18,7 +18,7 @@ from receptionist.handoff import HandoffRuntime, WarmTickets, server_order
 from receptionist.secrets import Secret
 from tests.conftest import BASE_URL, ROOM_TOKEN_MARKER
 from tests.contract_fake import FakeSite
-from tests.session_support import Call, open_call
+from tests.session_support import Call, connect_log, finish, open_call
 
 STAFF_USER = "sam.synthetic@example.test"
 OTHER_STAFF = "robin.synthetic@example.test"
@@ -38,7 +38,8 @@ VALIDATE = "/api/method/ai_call_center.api.handoff.validate"
 COMPLETE = "/api/method/ai_call_center.api.handoff.complete"
 ESCALATE = "/api/method/ai_call_center.api.ticket.escalate"
 END = "/api/method/ai_call_center.api.session.end_session"
-LOG = "/api/method/ai_call_center.api.calls.log_call"
+START_LOG = "/api/method/ai_call_center.api.calls.start_call_log"
+END_LOG = "/api/method/ai_call_center.api.calls.end_call_log"
 
 MICROPHONE = rtc.TrackSource.SOURCE_MICROPHONE
 AUDIO = rtc.TrackKind.KIND_AUDIO
@@ -198,9 +199,11 @@ async def handoff_call(
 ) -> AsyncIterator[Harness]:
     """One started call with a :class:`HandoffRuntime` watching a fake room. ``on_transferred``
     stands for :func:`receptionist.handoff.finish_handover`'s cleanup: it closes the session
-    runtime once (``log_call`` then ``end_session``)."""
+    runtime once through :func:`finish` (the call log end, then ``end_session``). The call log is
+    started at connect, as the worker does on ``call.connected``."""
     add_staff(site, STAFF_USER, OTHER_STAFF)
     async with open_call(site, credential, trusted_credential, ref=ref) as call:
+        await connect_log(call)
         room, minter = FakeRoom(), FakeMinter()
         notes: list[str] = []
         removed: list[str] = []
@@ -214,7 +217,7 @@ async def handoff_call(
             transfers.append("transferred")
             timeline.append(("transfer",))
             if close_on_transfer:
-                await call.runtime.close()
+                await finish(call)
             done.set()
 
         async def remove(identity: str) -> None:

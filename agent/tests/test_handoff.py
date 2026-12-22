@@ -49,12 +49,13 @@ from tests.handoff_support import (
     AUDIO,
     COMPLETE,
     END,
+    END_LOG,
     HOLD,
     LIST_PENDING,
-    LOG,
     OTHER_STAFF,
     REQUEST_GRANT,
     ROOM_NAME,
+    START_LOG,
     STAFF_USER,
     VALIDATE,
     FakeMinter,
@@ -69,7 +70,7 @@ from tests.handoff_support import (
     staff_headers,
     staff_post,
 )
-from tests.session_support import open_call
+from tests.session_support import connect_log, finish, open_call
 
 TRUSTED_AUTH = f"token {TRUSTED_KEY}:{TRUSTED_SECRET}"
 
@@ -128,18 +129,19 @@ async def test_validated_staff_with_live_audio_completes_the_handoff_exactly_onc
         (grant_row,) = site.grants.values()
         assert complete.headers["idempotency-key"] == completion_key(grant_row.grant_id)
         assert grant_row.status == "consumed" and grant_row.participant == STAFF_USER
-        # The end-of-call path ran once, `log_call` first, with the committed evidence.
-        assert count(site, LOG) == 1 and count(site, END) == 1
-        order = [r.path for r in site.requests if r.path in (LOG, END)]
-        assert order == [LOG, END]
+        assert count(site, START_LOG) == 1  # started at connect
+        # The end-of-call path ran once, the call log end first, with the committed evidence.
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
+        order = [r.path for r in site.requests if r.path in (END_LOG, END)]
+        assert order == [END_LOG, END]
         (log,) = site.call_logs.values()
         assert log.outcome == "escalated" and log.ticket_id == ticket
         assert "Handoff: transferred." in log.summary
         assert "Ended by: completed human handoff." in log.summary
         assert STAFF_USER not in log.summary and token not in log.summary
         # The room's own shutdown callback closes again: nothing is sent twice.
-        await h.call.runtime.close(disconnected=True)
-        assert count(site, LOG) == 1 and count(site, END) == 1
+        await finish(h.call, disconnected=True)
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
         assert h.notes == []  # the model is told nothing: a fixed line is spoken instead
 
 
@@ -210,7 +212,7 @@ async def test_a_consumed_grant_and_an_ended_session_are_refused(
         assert count(site, VALIDATE) == calls
     async with handoff_call(site, credential, trusted_credential, ref="room-synthetic-0003") as e:
         _ticket, token = await ready(e, site)
-        await e.call.runtime.close()
+        await finish(e.call)
         calls = count(site, VALIDATE)
         assert await e.handoff.present(token) is None
         assert count(site, VALIDATE) == calls and e.minter.minted == []
@@ -385,14 +387,14 @@ async def test_a_refused_completion_removes_the_human_and_claims_nothing(
         # reported as a transfer, and the grant is not retried.
         assert h.call.runtime.state == "active"
         assert not h.call.runtime.evidence.human_took_over
-        assert count(site, LOG) == 0 and count(site, END) == 0
+        assert count(site, END_LOG) == 0 and count(site, END) == 0
         await h.settle()
         assert count(site, COMPLETE) == 1
         # The normal end of the call, once, reports the real handoff status (not transferred).
-        await h.call.runtime.close()
+        await finish(h.call)
         (log,) = site.call_logs.values()
         assert "Handoff: requested." in log.summary and "transferred" not in log.summary
-        assert count(site, LOG) == 1 and count(site, END) == 1
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
 
 
 async def test_the_participant_identity_is_checked_by_the_server(
@@ -545,6 +547,7 @@ async def test_no_token_credential_or_identity_reaches_the_model_logs_or_call_lo
         ),
     ]
     async with open_call(site, credential, trusted_credential, ref=ROOM_NAME) as call:
+        await connect_log(call)
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)
         async with AgentSession[None](llm=FakeLLM(fake_responses=script)) as session:
 
@@ -556,7 +559,7 @@ async def test_no_token_credential_or_identity_reaches_the_model_logs_or_call_lo
 
             async def on_transferred() -> None:
                 transfers.append(1)
-                await call.runtime.close()
+                await finish(call)
 
             async def remove(_identity: str) -> None:
                 return None
@@ -608,7 +611,7 @@ async def test_no_token_credential_or_identity_reaches_the_model_logs_or_call_lo
     assert [c.name for c in calls] == ["escalate"]
     assert site.transfers == 1
     (log,) = site.call_logs.values()
-    logged = [json.dumps(r.params) for r in site.requests if r.path == LOG]
+    logged = [json.dumps(r.params) for r in site.requests if r.path == END_LOG]
     texts = [
         dumped,
         *(c.arguments for c in calls),
@@ -652,11 +655,11 @@ def test_the_instructions_never_let_the_model_claim_a_handoff() -> None:
         assert "has joined" not in status.replace("anyone has joined", "")
 
 
-# --- cleanup: log_call then end_session, exactly once, on every termination path ---------------
+# --- cleanup: call log end then end_session, exactly once, on every termination path ---------------
 
 
 @pytest.mark.parametrize("path", ["normal", "disconnect", "handoff", "handoff-then-disconnect"])
-async def test_log_call_then_end_session_run_exactly_once_on_every_path(
+async def test_call_log_end_then_end_session_run_exactly_once_on_every_path(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential, path: str
 ) -> None:
     async with handoff_call(
@@ -664,18 +667,18 @@ async def test_log_call_then_end_session_run_exactly_once_on_every_path(
     ) as h:
         ticket, token = await ready(h, site)
         if path == "normal":
-            await h.call.runtime.close()
+            await finish(h.call)
         elif path == "disconnect":
-            await h.call.runtime.close(disconnected=True)
+            await finish(h.call, disconnected=True)
         else:
             assert await h.handoff.present(token) is not None
             h.room.join(STAFF_USER, live_mic())
             await done(h)
             if path == "handoff-then-disconnect":
-                await h.call.runtime.close(disconnected=True)
-        await h.call.runtime.close()
-        assert count(site, LOG) == 1 and count(site, END) == 1
-        assert [r.path for r in site.requests if r.path in (LOG, END)] == [LOG, END]
+                await finish(h.call, disconnected=True)
+        await finish(h.call)
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
+        assert [r.path for r in site.requests if r.path in (END_LOG, END)] == [END_LOG, END]
         (log,) = site.call_logs.values()
         assert log.outcome == "escalated" and log.ticket_id == ticket
         assert ("transferred" in log.summary) == path.startswith("handoff")
@@ -692,8 +695,8 @@ async def test_a_server_expired_session_sends_nothing_and_refuses_the_handoff(
         site.now += timedelta(minutes=61)
         assert await h.handoff.present(token) is None
         assert h.call.client.session.ended  # the server's expiry ended the runtime's context
-        await h.call.runtime.close(disconnected=True)
-        assert count(site, LOG) == 0 and count(site, END) == 0 and site.transfers == 0
+        await finish(h.call, disconnected=True)
+        assert count(site, END_LOG) == 0 and count(site, END) == 0 and site.transfers == 0
 
 
 class FakeInput:
@@ -749,6 +752,8 @@ async def test_finish_handover_silences_the_ai_then_ends_the_call_once_and_leave
             session.order.append("leave")
             left.append(1)
 
+        # The finalizer ends the call log before end_session; finish_handover only ends the session.
+        await h.call.writer.end(disconnected=False)
         await finish_handover(session, h.call.runtime, leave=leave)
         # The AI stops listening first, then (when it can) says the one fixed line, then closes;
         # the session runtime ends the call and the worker leaves the room last.
@@ -761,9 +766,9 @@ async def test_finish_handover_silences_the_ai_then_ends_the_call_once_and_leave
                 (HANDOVER_LINE, {"allow_interruptions": False, "add_to_chat_ctx": False})
             ]
         assert left == [1] and h.call.runtime.state == "ended"
-        assert count(site, LOG) == 1 and count(site, END) == 1
-        await h.call.runtime.close(disconnected=True)  # the room's shutdown callback
-        assert count(site, LOG) == 1 and count(site, END) == 1
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
+        await finish(h.call, disconnected=True)  # the room's shutdown callback
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
 
 
 # --- the room token: library evidence ----------------------------------------------------------
