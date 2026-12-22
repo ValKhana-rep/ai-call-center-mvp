@@ -180,10 +180,13 @@ def _refuse(message: str) -> None:
 
 
 def _refuse_conflict(conflict: frozenset[str]) -> None:
+	"""Refuse when the conflict set holds a desk role (``DESK_ROLES``: staff, manager or the ``AI Test Inbox`` role)."""
 	import frappe
 
 	if conflict:
 		frappe.throw(
-			"An AI principal cannot also hold a staff role ({}).".format(", ".join(sorted(conflict))),
+			"An AI principal cannot also hold a staff role or the AI Test Inbox role ({}).".format(
+				", ".join(sorted(conflict))
+			),
 			frappe.PermissionError,
 		)
