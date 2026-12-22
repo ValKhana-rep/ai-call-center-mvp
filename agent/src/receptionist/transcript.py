@@ -94,8 +94,16 @@ _TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-\u2026\u2013\u2014\"'\u2018\u2019\u201c\u
 _DIGIT: Final = re.compile(r"[0-9]")
 # The characters a card or a digit run may have between its digits.
 _RUN_GAP: Final = re.compile(r"[\s().-]*")
-# When matches overlap, the kind that ranks highest is kept.
-_KIND_RANK: Final[dict[str, int]] = {"code": 3, "card": 2, "number": 1}
+# When matches overlap, the kind that ranks highest is kept (the order ``redact_text`` runs in).
+_KIND_RANK: Final[dict[str, int]] = {
+    "code": 7,
+    "email": 6,
+    "secret": 5,
+    "token": 4,
+    "booking": 3,
+    "card": 2,
+    "number": 1,
+}
 # The rules of the cross-turn pass (the issued codes are matched in the joined text as well).
 _CROSS_RULES: Final = frozenset({"code", "card", "number"})
 
@@ -120,6 +128,11 @@ def luhn_valid(digits: str) -> bool:
                 value -= 9
         total += value
     return total % 10 == 0
+
+
+def _is_card(run: str) -> bool:
+    digits = re.sub(r"\D", "", run)
+    return 13 <= len(digits) <= 19 and luhn_valid(digits)
 
 
 def _code_pattern(value: str) -> re.Pattern[str]:
@@ -208,8 +221,7 @@ def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
 
     def card(value: str) -> str:
         def replace(match: re.Match[str]) -> str:
-            digits = re.sub(r"\D", "", match.group(0))
-            if not 13 <= len(digits) <= 19 or not luhn_valid(digits):
+            if not _is_card(match.group(0)):
                 return match.group(0)
             counts["card"] = counts.get("card", 0) + 1
             return PLACEHOLDER.format(kind="card")
@@ -262,6 +274,33 @@ def _card_windows(joined: str, joins: list[int]) -> list[tuple[int, int]]:
     return windows
 
 
+def _turn_matches(text: str, codes: IssuedCodes) -> list[tuple[int, int, str]]:
+    """What the per-turn rules mask in one original turn, as (start, end, kind)."""
+    spans: list[tuple[int, int, str]] = []
+    rules = [("code", pattern) for pattern in codes.patterns()]
+    rules += [("email", EMAIL), ("token", TOKEN), ("booking", BOOKING_REF)]
+    rules += [("number", NUMBER), ("number", SPOKEN_RUN)]
+    for kind, pattern in rules:
+        spans.extend((m.start(), m.end(), kind) for m in pattern.finditer(text))
+    spans.extend(
+        (m.start(), m.end(), "card") for m in CARD_RUN.finditer(text) if _is_card(m.group(0))
+    )
+    spans.extend(
+        (m.start(3), m.end(), "secret")  # the keyword and separator are kept
+        for m in SECRET.finditer(text)
+        if _secret_replacement(m) != m.group(0)
+    )
+    # Overlapping matches are one: a range that cuts into any of them takes all of them.
+    merged: list[tuple[int, int, str]] = []
+    for lo, hi, kind in sorted(spans):
+        if merged and lo < merged[-1][1]:
+            start, end, top = merged[-1]
+            merged[-1] = (start, max(end, hi), max(top, kind, key=_KIND_RANK.__getitem__))
+        else:
+            merged.append((lo, hi, kind))
+    return merged
+
+
 def _view_matches(
     texts: list[str],
     view: list[int],
@@ -299,10 +338,14 @@ def _view_matches(
     matches: list[tuple[str, list[tuple[int, int, int]]]] = []
     for span_start, span_end, kind in spans:
         ranges: list[tuple[int, int, int]] = []
-        for turn, body, lead, start in zip(view, bodies, leads, starts, strict=True):
+        # The first body that can overlap the span, found by its start offset.
+        index = bisect.bisect_right(starts, span_start) - 1
+        while index < len(starts) and starts[index] < span_end:
+            body, lead, start = bodies[index], leads[index], starts[index]
             lo, hi = max(span_start, start), min(span_end, start + len(body))
             if lo < hi:
-                ranges.append((turn, lead + lo - start, lead + hi - start))
+                ranges.append((view[index], lead + lo - start, lead + hi - start))
+            index += 1
         matches.append((kind, ranges))
     return matches
 
@@ -317,11 +360,26 @@ def redact_across(
 
     Every view (a list of turn positions) is matched with the ``rules`` ("code", "card", "number":
     the issued codes, the Luhn-valid cards, the digit and spoken digit runs) on the original texts,
-    before anything is masked. In each turn the overlapping and adjacent ranges of all matches are
-    merged and replaced once. Matches that share a merged range are one run: it is counted once,
-    with the kind that ranks highest. Pure.
+    before anything is masked. A range that overlaps a per-turn match of the original turn
+    (``_turn_matches``) is extended to that whole match. In each turn the overlapping and adjacent
+    ranges of all matches are merged and replaced once. Matches that share a merged range are one
+    run: it is counted once, with the kind that ranks highest. Pure.
     """
     matches = [match for view in views for match in _view_matches(texts, view, codes, rules)]
+    ranges: list[list[tuple[int, int, int]]] = [[] for _ in texts]
+    for index, (_, parts) in enumerate(matches):
+        for turn, lo, hi in parts:
+            ranges[turn].append((lo, hi, index))
+    # A range that cuts into a per-turn match takes the whole match: otherwise the rest of an
+    # e-mail, secret or token no longer matches its rule and stays readable.
+    for turn, text in enumerate(texts):
+        cross = [(lo, hi) for lo, hi, _ in ranges[turn]]
+        if not cross:
+            continue
+        for start, end, kind in _turn_matches(text, codes):
+            if any(lo < end and start < hi for lo, hi in cross):
+                ranges[turn].append((start, end, len(matches)))
+                matches.append((kind, []))
     parent = list(range(len(matches)))
 
     def root(index: int) -> int:
@@ -330,10 +388,6 @@ def redact_across(
             index = parent[index]
         return index
 
-    ranges: list[list[tuple[int, int, int]]] = [[] for _ in texts]
-    for index, (_, parts) in enumerate(matches):
-        for turn, lo, hi in parts:
-            ranges[turn].append((lo, hi, index))
     blocks: list[list[tuple[int, int, int]]] = []  # (start, end, a match) per turn
     for found in ranges:
         merged: list[tuple[int, int, int]] = []
