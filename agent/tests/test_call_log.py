@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2
@@ -1125,3 +1125,58 @@ async def test_a_start_still_in_flight_at_the_end_is_repaired_by_the_end(
     (end,) = requests_to(site, END_LOG)
     assert end.params["started_at"] == log.started_at.isoformat()
     assert ("calls.start_call_log", "call_already_logged") in site.denials
+
+
+# --- restored guarantees (S1-4c PR C review R2-P3) -----------------------------------------------
+
+
+def verify_session(call: Call, site: FakeSite, contact: str = "CONT-SYN-0001") -> None:
+    """Mark the runtime's session verified on the fake (as `complete_verification` would)."""
+    state = site.session_by_name(call.runtime.session_id or "")
+    assert state is not None
+    state.contact, state.verified, state.state = contact, True, "verified"
+    state.verification_expires_at = site.now + timedelta(minutes=30)
+    # The tool layer checks verification against the wall clock (tools.escalate).
+    call.client.session.set(
+        call.client.session.token, verified_until=datetime.now(UTC) + timedelta(minutes=30)
+    )
+
+
+async def test_a_verified_contact_stays_on_the_log_when_the_ticket_is_dropped(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    # A real escalation of an earlier session's ticket on a verified session: the end drops the
+    # ticket (out of scope) and the Contact of the verified session stays on the call log.
+    site.tickets.append(
+        FakeTicket("HD-00001", "faq", "i", "s", "Low", "CONT-SYN-0001", session="AIS-EARLIER")
+    )
+    async with open_call(site, credential, trusted_credential) as call:
+        verify_session(call, site)
+        result = json.loads(
+            await escalate(call.client, KeyLedger(), "callback", "About my ticket", "HD-00001")
+        )
+        assert result["status"] == "committed"
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    first, second = requests_to(site, END_LOG)
+    assert first.params["ticket_id"] == "HD-00001" and "ticket_id" not in second.params
+    (log,) = site.call_logs.values()
+    assert log.ticket_id is None and log.contact == "CONT-SYN-0001"
+    assert ("calls.end_call_log", "ticket_out_of_scope") in site.denials
+
+
+async def test_an_invalid_direction_is_refused_for_the_start(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential, start=False) as call:
+        for direction in ("sideways", "outbound", ""):
+            outcome = await call.trusted.call(
+                START_LOG_METHOD,
+                {"direction": direction, "started_at": site.now.isoformat()},
+                idempotency_key=f"start-{REF}",
+                max_attempts=1,
+            )
+            assert (outcome.http_status, outcome.code) == (400, "invalid_request")
+    assert site.call_logs == {}
