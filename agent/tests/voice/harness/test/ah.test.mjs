@@ -5,8 +5,8 @@ import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdi
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHmac, randomBytes } from "node:crypto";
-import { loadScenario } from "../lib/scenario.mjs";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { loadScenario, assertLiveWavs } from "../lib/scenario.mjs";
 import { checkAhBinding, hasMidClausePauseClip } from "../lib/ah-scenario.mjs";
 import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, parseTokenReply } from "../lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey, RUN_RE } from "../lib/admission.mjs";
@@ -267,3 +267,47 @@ describe("pure panel helpers", () => {
   });
 });
 
+
+// The live WAV gate (scenario.mjs assertLiveWavs) runs before any live call. Each refusal is asserted on the
+// function itself; the fixture is a real ui: wren scenario (AH-01) with a temp WAV folder and its manifest.json.
+describe("live WAV gate (assertLiveWavs)", () => {
+  const AH01_WAVS = [
+    "ah_anchor_opening.wav", "ah01_amenities.wav", "ah01_rates.wav",
+    "ah01_availability_pause.wav", "ah01_decline.wav", "ah_common_goodbye.wav",
+  ];
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  // Writes one WAV per AH-01 clip and a manifest for them; `placeholder` names the one clip flagged as a placeholder.
+  function liveFixture({ placeholder = null } = {}) {
+    const dir = tmp();
+    const wavs = AH01_WAVS.map((file) => {
+      const bytes = Buffer.from(`RIFF-live-${file}`);
+      writeFileSync(join(dir, file), bytes);
+      return { file, sha256: sha(bytes), placeholder: file === placeholder };
+    });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ synthetic: true, wavs }));
+    return { dir, wavs, doc: loadScenario(join(SCENARIOS_DIR, "ah01.yaml"), dir) };
+  }
+
+  test("accepts a scenario whose WAVs are non-placeholder and match their pinned sha256", () => {
+    const { dir, doc } = liveFixture();
+    assert.doesNotThrow(() => assertLiveWavs(doc, dir));
+  });
+
+  test("refuses a speak step whose WAV is flagged as a placeholder", () => {
+    const { dir, doc } = liveFixture({ placeholder: "ah01_rates.wav" });
+    assert.throws(() => assertLiveWavs(doc, dir), /ah01_rates\.wav is a placeholder/);
+  });
+
+  test("refuses a speak step whose WAV no longer matches its pinned sha256", () => {
+    const { dir, doc } = liveFixture();
+    writeFileSync(join(dir, "ah01_decline.wav"), Buffer.from("RIFF-edited-after-manifest"));
+    assert.throws(() => assertLiveWavs(doc, dir), /ah01_decline\.wav does not match its pinned sha256/);
+  });
+
+  test("refuses a speak step whose WAV has no entry in the manifest", () => {
+    const { dir, wavs, doc } = liveFixture();
+    const kept = wavs.filter((w) => w.file !== "ah01_rates.wav");
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ synthetic: true, wavs: kept }));
+    assert.throws(() => assertLiveWavs(doc, dir), /ah01_rates\.wav is not in the manifest/);
+  });
+});

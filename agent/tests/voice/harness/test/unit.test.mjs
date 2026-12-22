@@ -15,18 +15,15 @@ import { debugRefusal } from "../lib/guard.mjs";
 import { gateBeforeMint } from "../lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
-import { loadScenario } from "../lib/scenario.mjs";
-import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
+import { snapshotProblem, snapshotFileProblem, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
 import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
-import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
+import { appendFileSync, unlinkSync, renameSync } from "node:fs";
 import { assertBookingWindow } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
-import { createHash } from "node:crypto";
 import { closeBrowserForCoverage, createRemoteAudioSaver } from "../lib/teardown.mjs";
 import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, waitNextMs, MARKER_EVENT_KINDS, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
-import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HARNESS = join(HERE, "..");
@@ -2068,4 +2065,10 @@ test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its 
   assert.match(out.stdout, /halt file: .*\.halt\.extra-2222 unreadable/);
   assert.match(out.stdout, /halt files present: 3/);
   assert.match(out.stdout, /current halt: none/);
+});
+
+test("run-call wiring: the reserve callback fails closed for a campaign with no reservation path", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /if \(campaignId === AH_CAMPAIGN\.id\) \{/);
+  assert.match(src, /return reservation\.calls;\n\s*\}\n\s*\/\/ Fail closed[^\n]*\n\s*throw new Error\(`campaign \$\{campaignId\} has no reservation path; no call reserved \(fail closed\)`\);/);
 });

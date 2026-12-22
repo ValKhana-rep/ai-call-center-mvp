@@ -3,7 +3,7 @@
 **S2-10 / S2-10b: the legacy caller page and its scenarios are retired.** `agent/demo/caller.html` no longer exists.
 The harness accepts only `ui: wren` scenarios (AH-01..AH-08). The SAPI WAV set, `wavs/gen_wavs.ps1`,
 `wavs/run-params-call2.json`, `SCENARIOS-4-8.md` and `scenarios/call1.yaml`-`call8.yaml` (including `call7b`) are
-deleted. `wavs/gen_wavs.mjs` stays: it renders the AH clips into an evidence folder outside the repository.
+deleted. `../wavs/gen_wavs.mjs` stays: it renders the AH clips into an evidence folder outside the repository.
 
 The description below is the legacy page's, kept for history. It used to drive the page in Chromium with fixed WAV utterances, so the real
 receptionist can be exercised without a person speaking. Synthetic data only. Prep only in this
@@ -36,10 +36,10 @@ it runs no worker, tests or builds.
 | Pages | `run-call.mjs`, `lib/ah-steps.mjs` | The Wren page (and the Desk page for staff steps) only. No static server: the legacy caller page and `lib/server.mjs` were removed in S2-10b. |
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
-| Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
+| Turn-taking | `lib/ah-steps.mjs`, `lib/panels.mjs` | Before each utterance, waits until the agent state reads `listening` for 800 ms (`agentStateOf`, read through the panel monitor). The page's own code is not changed. |
 | Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; the harness runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
-| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
-| Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
+| Call cap | `lib/campaigns.mjs` (`AH_CAMPAIGN`, `AH_SPEND`) + `lib/counter.mjs` (`reserveAhCall`, `finalizeAhReservation`, `settleAhRun`) | **One ledger** for the acc-ah-protocol campaign: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** JSON file with `campaign: "acc-ah-protocol"` and `cap: 34`. The harness reads it and never creates it. A missing file, another campaign, another cap, or a `calls` count that differs from `history.length` is refused. Budget: 32 protocol calls (AH-01 canary included) plus 2 re-runs, 34 dispatches in total with failed stops counted; rounds 1 to 3 take at most 8 calls each. A reservation is written under the ledger lock (`.lock`, removed in `finally`) with a unique `reservation_id` and status `IN_PROGRESS`, before any token is minted, and is costed at its worst case (see "acc-ah-protocol ledger" below). An `IN_PROGRESS` entry blocks every other reservation until `finalizeAhReservation` or `settleAhRun` names that id and sets its status. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes `<ledger>.halt`, which refuses reservations until the owner removes it. A reservation beyond the budget is refused. The evidence records only `counter_ledger_used: true|false`; the ledger path is never written into the bundle. The legacy `reserveCall` (campaign `acc-voice-phase1`, cap 8, call 1 recorded first) serves the archived ledger only; no AH run uses it. |
+| Token | `lib/mint.mjs`, `lib/call-token-route.mjs` | `lib/mint.mjs` holds the `lk token create --join --room --identity --valid-for 15m --token-only` helper. For `ui: wren` the browser POST to the site call-token route is intercepted and the harness adds its admission. The token is never printed or written. |
 | Network | `run-call.mjs` | Only the Wren and Desk origins, the LiveKit host in live mode, and `ACC_ALLOWED_ORIGINS`. Everything else is aborted and counted by host. |
 | Deadline | `run-call.mjs` | Hard limit per call: the scenario's `max_seconds` (360-600 s for AH scenarios); the browser is closed 10 s after the limit. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
@@ -55,14 +55,14 @@ Not done, on purpose:
   fallback, 2026-12-08).
 - **No agent transcript.** The worker keeps none (`record` policy in `agent/README.md`). The
   harness records what it played and the agent's state. Speech content is judged from the audio.
-- **No LiveKit or Gemini call in prep.** `--offline` never mints, connects or reserves a call.
+- **No LiveKit or Gemini call from the offline run.** `--offline` never mints, connects or reserves a call.
 
 ## Scenarios and WAV folder (AH protocol contract)
 
 The only scenarios are `scenarios/ah01.yaml` … `ah08.yaml` (`ui: wren`, campaign `acc-ah-protocol`). Every `speak`
 and `speak_over` clip must be listed in the `manifest.json` of the WAV folder in use and be present in that folder.
-The committed `wavs/manifest.json` has no entries and the repository ships no WAV. The AH clips are rendered by
-`wavs/gen_wavs.mjs --render --out-dir <absolute evidence folder>`, which writes its own `manifest.json` there.
+The committed `../wavs/manifest.json` has no entries and the repository ships no WAV. The AH clips are rendered by
+`../wavs/gen_wavs.mjs --render --out-dir <absolute evidence folder>`, which writes its own `manifest.json` there.
 
 - **Offline checks** name that folder explicitly: `node run-call.mjs --check-only --scenario scenarios/ah01.yaml --wav-dir <abs folder>`
   and `node run-call.mjs --fake-room --scenario scenarios/ah01.yaml --wav-dir <abs folder> --run-root <abs>`.
@@ -76,7 +76,7 @@ The committed `wavs/manifest.json` has no entries and the repository ships no WA
 
 | Input | Form | Meaning |
 |---|---|---|
-| `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** campaign ledger (the one that already records call 1). The only ledger. |
+| `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** acc-ah-protocol ledger (`campaign: "acc-ah-protocol"`, `cap: 34`). The only ledger an AH run reads or writes. |
 | `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py hub-snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
@@ -97,17 +97,12 @@ load that file into `process.env`, where the browser would inherit it.
 4. Free-tier availability and billing settings confirmed (owner).
 5. Read-back credentials available to the snapshot program through `request_secret` (not in a file
    kept in the repository), and `ACC_RECEPTIONIST_USER` set to the receptionist's Frappe user.
-6. **The campaign ledger is carried forward, not recreated.** Call 1 has already run and is recorded in
-   the single campaign ledger (`history[0]` is the `call1` reservation). Use that file as
-   `ACC_VOICE_CALL_COUNTER`; do not create a zeroed ledger. A second workstation must point at the
-   same file, never at a copy: two copies can each reserve call 2, and the cap would stop meaning
-   anything. The owner may add `"campaign": "acc-voice-phase1"` to the file; the harness accepts its
-   absence while `history[0]` is `call1`, and refuses any other campaign value.
+6. **The acc-ah-protocol ledger exists and is the one in use.** `ACC_VOICE_CALL_COUNTER` names that file (campaign `acc-ah-protocol`, cap 34, no `.halt` marker, no `IN_PROGRESS` entry). A second workstation must point at the same file, never at a copy: two copies can each reserve the same protocol call, and the budget would stop meaning anything. The archived `acc-voice-phase1` ledger is not used by AH runs.
 7. `ACC_VOICE_BASELINE` names the Q14 baseline snapshot for this run, and the pre-run snapshot matches it.
 
 ## Render the AH clips (evidence folder)
 
-`wavs/gen_wavs.mjs --render --out-dir <absolute folder outside the repository>` renders the AH anchor clips and
+`../wavs/gen_wavs.mjs --render --out-dir <absolute folder outside the repository>` renders the AH anchor clips and
 writes their `manifest.json` there. The retired SAPI step-9 regeneration (`gen_wavs.ps1`, `run-params-call2.json`)
 is removed; nothing in this folder is regenerated by hand.
 
@@ -116,19 +111,13 @@ is removed; nothing in this folder is regenerated by hand.
 The worker's log file for `ACC_WORKER_LOG` (fresh for each run, on the Hub) is set up as in "Worker log on the Hub" below.
 
 
-From the `agent` folder on the Hub (worker host), with the repository venv:
-
-```bash
-uv sync --locked
-export PYTHONPATH=src
-uv run python -m receptionist.agent dev      # registers as agent name ai-receptionist
-```
+Start the worker on the Hub from the `agent` folder as described in `agent/README.md`. The harness does not start it.
 
 - The worker is dispatched explicitly: every room needs the `--agent ai-receptionist` token
   (the harness mints it that way).
 - The worker reads `agent/.env.local`. Names needed are in `agent/.env.example`.
 - **Fixed handoff port:** `HANDOFF_ENDPOINT_PORT` in `agent/.env.local` (name present; value not
-  recorded here). Calls 1–3 do not use the staff handoff, so the endpoint is not needed for Phase 1.
+  recorded here).
   `HANDOFF_STAFF_ORIGIN` is checked by `check-origin.mjs` (MATCH against `http://127.0.0.1:5173`).
 
 ## Commands
@@ -137,7 +126,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```bash
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 288 hermetic tests
+npm test                                                   # hermetic suite: no browser, network or key
 node ordering-dry-run.mjs test/fixtures/ah-quiet.yaml     # synthetic capture, no browser, no network (X-10); the scenario argument is required
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -150,7 +139,7 @@ export ACC_VOICE_CALL_COUNTER="<abs path to the existing campaign ledger>"
 export ACC_VOICE_BASELINE="<abs path to the Q14 baseline snapshot>"
 export ACC_VOICE_PRERUN_SNAPSHOT="<abs path to the pre-run snapshot written on the Hub>"
 export ACC_WORKER_LOG="<abs path to the worker log>"
-node run-call.mjs --scenario scenarios/ah01.yaml --keys-file <abs> --run-root <abs>   # live: refused until the AH wav/live decision (see Scenarios)
+node run-call.mjs --scenario scenarios/ah01.yaml --keys-file <abs> --run-root <abs>   # live: needs the AH guard environment (see AH protocol); not run in prep
 ```
 
 ## Worker log on the Hub (a fresh file per run)
@@ -161,7 +150,7 @@ terminal session, before the harness (TODO: Hub setup decides the session tool, 
 
 ```bash
 export PYTHONUTF8=1                                       # the log is UTF-8, which the harness decodes
-LOG="<abs path to the Hub log folder>/worker-call2-20261209-090000.log"   # a new name for every run; never reuse one
+LOG="<abs path to the Hub log folder>/worker-acc-ah-protocol-r1-20261222-090000.log"   # a new name for every run; never reuse one
 mkdir -p "$(dirname "$LOG")"
 touch "$LOG"                                              # the file must exist before the harness starts
 cd "<abs path to the agent folder on the Hub>"
@@ -172,8 +161,8 @@ uv run python -m receptionist.agent dev >> "$LOG" 2>&1    # keep this session op
 In the harness shell set `export ACC_WORKER_LOG="$LOG"` (the same file). The harness tails the file from its
 current end, so lines written before the run never count. Do not reuse a log from an earlier run.
 
-**Stopping the worker:** the worker writes the TP Call Log (`calls.log_call`) at job shutdown (~20 s after
-the caller disconnects). After hangup, the harness tails `ACC_WORKER_LOG` for up to 90 s waiting for that
+**Stopping the worker:** the worker writes the TP Call Log (`calls.log_call`) at job shutdown, after the LiveKit room
+empties (the room departure timeout; typically about 20 s). After hangup, the harness tails `ACC_WORKER_LOG` for up to 90 s (`CALL_LOG_WAIT_MS`), bounded by the call deadline, waiting for that
 committed write and prints `"call log written; safe to stop the worker"` (or `"call log NOT seen; do not
 stop the worker yet"`). **Stop the worker only after `"call log written; safe to stop the worker"` is
 printed.**
@@ -191,122 +180,70 @@ printed.**
 
 ## Tests
 
-`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/suite-list.test.mjs`
-(288 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation, 4 suite-list). `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is not in that list. Add every new test file (for example the S2-8 offline AH run) to the script. The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
-purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
-alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
-format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
-the baseline file, the baseline gate order, the DEBUG and NODE_DEBUG refusals at each entry point,
-the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader, the
-placeholder flag and the run_params binding of the regenerated step 9 WAV, the stop rules (realistic SDK lines,
-the worker `stop_reason` field, provider fixtures, local-line exclusions, benign negatives, case, the full-text
-scan), the one rule registry (every rule persists FAILED-STOP, refuses the next reservation and exits 2), the
-in-progress reservation and finalize-by-id, the halt marker, the settle rule (DONE only with log coverage), the
-operator exit codes (the ledger failure takes precedence over the leak refusal), the worker log tail (history
-ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
-larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
-report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
-freshness. The campaign and portable files cover the acc-ah-protocol ledger, the dispatch gates and the docker log
-reader's record model (one record per line per stream, stream tails as final records, no merging across streams or
-polls, commit evidence only from a poll that exits 0). No network, browser or site is used.
+`npm test` runs every file listed in the `test` script of `package.json`. The list is explicit (no glob).
+`test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is missing from the list, so a new test file must be added to the script.
 
-## Ordering proof (council X-10)
+| File | Covers |
+|---|---|
+| `test/unit.test.mjs` | Harness logic: dotenv and redaction, the legacy call counter (cap 8 and upgrade), snapshot and baseline gates, token claims, stop rules and the stop watcher, the X-10 clock and marker helpers, the booking window (`assertBookingWindow`), and the `run-call.mjs` wiring checks. The live WAV gate is tested in `test/ah.test.mjs` |
+| `test/ah.test.mjs` | The `ui: wren` scenario format (AH-01..AH-08, `validateWrenScenario`), the clip table and composed clips, the round manifest, admission and call-token minting, the panel helpers, and the live WAV gate (`assertLiveWavs` in `lib/scenario.mjs`: placeholder, pinned sha256 and manifest refusals) |
+| `test/campaign.test.mjs` | The acc-ah-protocol ledger (34 dispatches, US$6.50 / US$7.50, 300 minutes), dispatch gates, the spend reserve and settlement, the archived acc-voice-phase1 ledger, the shutdown and log monitors, redaction, and the usage line |
+| `test/portable.test.mjs` | Hub portability: `ACC_CHROME_PATH`, POSIX permission step, `ACC_ALLOWED_ORIGINS`, the file walker, and the container log reader (`docker logs`, read in memory, no file written) |
+| `test/gen-wavs.test.mjs` | The AH clip renderer in `../wavs/gen_wavs.mjs` (mocked fetch): the TTS and STT allow-lists, the zero-cost check, the pcm and wav formats, the throttle and bounded retries, and the render-once evidence manifest |
+| `test/fake-room.test.mjs` | The offline fake-room run against the fake site |
+| `test/journeys.test.mjs` | The web-journey suite (S3-8), with fakes only |
+| `test/guest-live-refusal.test.mjs` | The live token guard (`liveTokenRefusal` in `lib/guard.mjs`): refused unless the wren flag is exactly `true`, because the site's call-token endpoint mints the token; the legacy caller page is gone |
+| `test/context.test.mjs` | The recovery context check (`lib/context.mjs`) |
+| `test/preflight.test.mjs` | The preflight kit: media probe and control, evidence rows, model allow-list |
+| `test/suite-list.test.mjs` | The guard that every `test/*.test.mjs` file is listed in the `test` script |
 
-The mid-call record snapshots for calls 2 and 3 cannot run from the harness (records are read only on the
-Hub, by `hub-snapshot`). Council decision X-10 (option a) replaces them with a post-call proof on the Hub. The
-harness adds the evidence; the Hub checks it.
+## Ordering proof (council X-10): what exists now
 
-**Harness (this folder, `lib/timing.mjs`):**
+The ordering proof was built for the retired call 2 to 8 scenarios. The AH scenarios (AH-01 to AH-08) use none of
+its step ids or gap rule, so the proof is not exercised end to end for AH runs at present; see backlog.
+
+**Harness capture (`lib/timing.mjs`, written by `run-call.mjs` as `ordering-capture.json` in the run folder):**
 
 - Every event carries `epoch_ms` (harness UTC) and `step_id` (the scenario step that wrote it).
 - Two clock samples: `start` (before the reservation) and `end` (after hangup). Each is one HEAD request to
-  `ACC_SITE_CLOCK_URL`. The `Date` header is whole seconds, so the server time is taken as the centre of
-  that second; the sample records the raw header, the round trip (RTT) and the offset.
-- **Tolerance T = 3 s** (inside the register's 2–5 s band). It sets the largest allowed start-to-end drift,
-  the largest allowed RTT, and the margin inside which a harness-against-server ordering is
-  INCONCLUSIVE.
-- **The spoken "yes" to confirm click gap is at least 3 × T = 9 s.** The call-2 scenario sets
-  `min_gap_from: step9_spoken_yes_no_click` on the click, and the click waits until 9 s have passed.
-  The checker re-checks the gap from the event log.
-- `ordering-capture.json` is written into the sealed bundle: the schema, T, the gap, the clock verdict
-  (`OK`, `MISSING`, `UNRELIABLE` or `DRIFT`), and the markers: `run_start`, `step9_prompt`, `yes_end`,
-  `confirm_click`, `after_step13`, `after_step19`, `hangup`, `run_end`. A live run whose clock is not `OK`
-  fails its own verdict.
-- `ordering-dry-run.mjs` writes a capture from a synthetic timeline with no browser, no network, no
-  token and no ledger. It imports no Playwright and never calls `fetch`.
+  `ACC_SITE_CLOCK_URL`; only the `Date` header is read. The header is whole seconds, so the server time is taken as the
+  centre of that second. The sample records the raw header, the round trip (RTT) and the offset. A start sample with no
+  Date header, or with an RTT over 1 s, is refused before the reservation.
+- **Tolerance T = 3 s** (`TOLERANCE_S`, inside the register's 2–5 s band). It sets the largest allowed start-to-end drift
+  and RTT, and the margin inside which a harness-against-server ordering is INCONCLUSIVE.
+- `MIN_GAP_MS` is 3 × T = 9 s, the gap between the spoken yes and the confirm click. **It is not enforced by the
+  current harness:** `min_gap_from` is read only by `ordering-dry-run.mjs`, and no AH scenario sets it, so
+  `run-call.mjs` does not hold a click for the gap in a live run. The dry run does not exercise the 9 s gap at present;
+  see backlog.
+- The markers are found by step id and event kind: `run_start`, `step9_prompt`, `yes_end`, `confirm_click`,
+  `after_step13`, `after_step19`, `hangup`, `run_end`. The yes, step 13 and step 19 markers are keyed to step ids of the
+  retired scenarios and stay null for AH runs.
+- The clock verdict is `OK`, `MISSING`, `UNRELIABLE` or `DRIFT`. A live run whose clock is not `OK` fails its own verdict.
 
-**Hub (`scripts/acceptance/acc_voice_records.py`, read-only; it writes only its own JSON files):**
+**Dry run (`ordering-dry-run.mjs <scenario.yaml>`).** Walks the scenario with made-up durations and a made-up site clock
+1.2 s ahead, and writes `out-offline/ordering-dry-run/<id>/ordering-capture.json`. It uses no browser, network, token,
+ledger or key. It checks the capture shape and the clock verdict only, not the 9 s gap (see above).
 
-0. The run id is `ACC_VOICE_RUN_ID` (required in live mode, checked before any reservation). Both snapshots and
-   `check-call` take the same `--run-id`. A capture or snapshot bound to another run fails.
-1. `hub-snapshot --label pre-run --run-id <id> --site <site> --container <backend> --out
-   <run>/record-snapshots/pre-run.json` before the call (section 2.2 of RECORD-CHECKS-AND-CLEANUP.md). The harness
-   refuses it unless it is fresh, matches the baseline and is bound to this run.
-2. `hub-snapshot --label post-hangup ... --out <run>/record-snapshots/post-hangup.json` after hangup, once the worker
-   process has exited and the site is quiet: the timeline. Each
-   snapshot is one consistent, read-only database read of the records (names, times, links), the Deleted Document
-   tombstones (never their `data`) and the series counters, stamped with the database clock. No record is read over
-   HTTP and no read-back key is used.
-3. `check-call --run-dir <run> --call call2|call3|call4|call5|call6|call7|call7b|call8 --run-id <id> --expect ...`. The one entry point for calls 2–8:
-   the ordering proof, the record count/modification and attribution rules and the counter check, from those two files only.
-   It writes `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an
-   attributed name and does not count.
-4. `ordering --run-dir <run> --call call2|call3|call4|call5|call6|call7|call7b|call8 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs synthetic cases for calls 2–8 through `check-call --dry-run` (pass
-   and every fail mode). Each must give its expected status and exit code.
+**Hub side (`scripts/acceptance/acc_voice_records.py`, read-only).** `check-call` and `ordering` accept `--call` from
+call2 to call8 only, so they apply to the retired legacy scenarios and cannot check an AH call. Their rules are in
+RECORD-CHECKS-AND-CLEANUP.md section 2.3. The AH protocol's Hub checks are `ah-snapshot` (pre-run before the call,
+post-hangup after the finalize window) and `ah-check` (one call against its two snapshots), section 2.5 of the same file.
+A live run's `ACC_VOICE_RUN_ID` is checked before any reservation.
 
-**Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
-evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
-missing or unparseable fails. A round trip above 1 s fails (the harness refuses such a start sample before the
-reservation). The drift between the two samples must be at most T. For each comparison the band is
-`max(T, worst uncertainty + drift)`, with the worst sample's uncertainty (500 ms Date granularity plus RTT/2), never an
-average. A harness-against-server ordering inside the band is INCONCLUSIVE, which fails.
-
-**Rules.** The **server anchor** is the one `AI Confirmation` row in the window with status `confirmed` or `consumed`
-and `confirmed_at` set. It must be `consumed` by an `AI Operation` of the same session that targets the Appointment in
-the window. Server times are compared exactly with each other (same clock; a same-second tie is allowed). Harness times
-are offset-corrected and must clear the band to count.
-
-- Capture and snapshots: live capture (a dry run only with `--dry-run`); scenario equals the call; markers exist and
-  strictly increase (call 2: run start, yes, Confirm click, step 13, hangup, run end; call 3: run start, step 19,
-  hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run `taken_at` is at or before
-  the window start (run start less the band), and the post-hangup `started_at` (read before the transaction) is at or after the hangup plus the band.
-- Call 2: the gap is at least 9 s; exactly one anchor, with no harness-clock fallback (no anchor, or an unstamped
-  confirmed or consumed row placed in the window by its creation, `consumed_at` or modification, FAILS, even beside a
-  valid anchor); the anchor is consumed, has a consumed time and is consumed by an
-  operation of the same non-empty session that targets this Appointment; the anchor is after the spoken yes by more than the
-  band; the anchor is not before the Confirm click beyond the band; step 13 is after the anchor; exactly one
-  Appointment, one Event (linked by `calendar_event`) and one TP Call Log are created in the window; none is created
-  before the anchor; `confirmed_at` ≤ `consumed_at` ≤ the Appointment creation, and `consumed_at` is not before the window.
-- Call 3: no Appointment, Event, AI Confirmation, AI Handoff Grant, HD Ticket or AI Verification Challenge is created in
-  the window (so none before step 19);
-  exactly one TP Call Log in the window.
-- Both: no AI Confirmation other than the anchor is consumed in the window (call 3 has no anchor; a row marked
-  `consumed` with no `consumed_at` and modified in the window counts); every pre-run row of a counted doctype is still
-  present; no Deleted Document for a counted doctype is new since the pre-run snapshot; the rows new since the pre-run snapshot are exactly the
-  rows created in the window, HD Ticket included; malformed creation, `confirmed_at` or `consumed_at` times fail (the report is still
-  written).
-
-**FAIL, not INCONCLUSIVE:** a harness-against-server result inside the band is INCONCLUSIVE and counts as FAIL.
+**Clock (recomputed by the legacy Hub checker).** It rebuilds each sample's offset and uncertainty from `t_send_ms`,
+`t_recv_ms` and `date_header`, and never reads the harness's `offset_ms`. The band for each comparison is
+`max(T, worst uncertainty + drift)`, where the uncertainty is 500 ms of Date granularity plus RTT/2. A comparison inside
+the band is INCONCLUSIVE, which fails.
 
 **Limits (stated, not hidden):**
 
-- There is no harness-only path for call 2 (round 4). A booking written in the Confirm request lands within a second of
-  the click, so it cannot prove the order; without the `AI Confirmation.confirmed_at` server anchor the call FAILS, even
-  when the booking lands more than T after the click.
-- The proof shows the order of server-side writes. It does not show what the agent said or that the on-screen
-  Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
-- A permanent delete without a Deleted Document row is detected for series-backed doctypes (Appointment, HD Ticket,
-  Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), with counters read in the same
-  `hub-snapshot` transaction as the records. **Known residual (round 4, not closed):** a permanent `delete_doc`, of a row created after the pre-run read, of the NEWEST HD Ticket or Event
-  rewinds the counter (Frappe reverts it) and passes the check; the mitigation (AI principals hold no delete right) is a
-  claim to verify, and a human delete in the window is not covered. The check is NOT applied to hash, field and
-  autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log): those rely on the
-  Deleted Document row alone (residual).
-- L4: the Hub must confirm that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge proxy, before
-  any live call.
-- Clock samples use the site's `Date` header (whole seconds). Their uncertainty (up to about half a second
-  plus RTT/2) is recorded in each sample and is inside T.
+- The proof shows the order of server-side writes. It does not show what the agent said or that a button was pressed;
+  the audio and screenshots keep those.
+- L4: the Hub must confirm that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge proxy, before any
+  live run.
+- Each clock sample carries about half a second of Date uncertainty plus RTT/2, recorded in the sample and inside T.
+- The residual for permanent deletes is in RECORD-CHECKS-AND-CLEANUP.md section 2.4.
+
 
 ## Known limits (Phase 1 gaps)
 
@@ -329,7 +266,7 @@ reservation, because the worker log is drained only after the browser has closed
 A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize writes `<ledger>.halt`; either one refuses every further reservation. Nothing clears them automatically.
 
 1. Do not start another call. Collect the run directory (`verdict.json`, `events.jsonl`) and note the reservation id from the ledger entry.
-2. Every reservation counts toward the cap of 8 (upgraded from 3 via `upgrade-cap.mjs`), whatever its outcome. The cap is never reset or lowered.
+2. Every reservation counts toward the 34-dispatch cap (`AH_CAMPAIGN.hardCalls`), whatever its outcome. The cap is never reset or lowered.
 3. Edit the ledger by hand. Set that entry's `status` to one of the two statuses the harness writes:
    - `FAILED-STOP`, with `stop_rule` set to the rule the run reported, when a stop rule fired (or when the worker log shows a stop line, if the run could not read the log to its end);
    - `DONE`, when no stop rule fired and the call otherwise ran to its end. Any `FAIL` verdict stays in the run folder's `verdict.json`.
@@ -344,7 +281,7 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Owner resolution.** To resume after a reviewed halt, run `node run-call.mjs --clear-campaign-halt "<note>"` (needs `ACC_VOICE_CALL_COUNTER`; it runs nothing else, charges no call, and refuses while the `<ledger>.halt` marker exists or a reservation is `IN_PROGRESS`). It sets `owner_resolution` to the note (at least 8 characters, for example `"owner reviewed the stop report 2026-12-19; proceed"`). The owner may instead edit the file and set `owner_resolution` by hand. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
 - **Provider stop before any reservation persists.** A stop observed before the reservation (quota, rate limit, permission, model access, auth) is written as `campaign_halt` (`kind: provider-stop`, `rule`) with no call slot charged. Every later invocation refuses at reservation until the owner clears it with `--clear-campaign-halt`.
 - **Spend cap (S2-7 Sol r12).** Every acc-ah-protocol reservation is `R = C + shared` = US$1.56 (`C` = US$1.54 per-call Gemini ceiling; `shared` = the Wren reserve US$0.02 plus TTS US$0). Admission needs `est + R < 6.50` (stop-and-report, persisted as `campaign_halt`) and `est + R + A <= 7.50` (hard cap), where `A` is two worst-case turns at the model's full input window: US$0.835584 at 131,072 tokens. `AH_SPEND.modelContextTokens` is **131072**, cited from the AI Studio gemini-3.8-live page ("Input token limit", read 2026-12-18; re-check the live page before any live call). A null value refuses every reservation. The campaign stops and reports once settled spend reaches about US$4.94.
-  - **Enforced twice.** The worker meters each usage event and ends a call at its ceiling, a context breach, the turn or time limit, or a missing usage event (worker `spend.py`, `CALL_*` settings; the Hub needs the redeploy and `CALL_MODEL_CONTEXT_TOKENS`). The harness meters the room-bound `call usage turn` lines, ends the call on the same rules (`endCallSpend`), deletes the room, and requires a matching `call budget` line within 20 s.
+  - **Enforced twice.** The worker meters each usage event and ends a call at its ceiling, a context breach, the turn or time limit, or a missing usage event (worker `spend.py`, `CALL_*` settings; the Hub needs the redeploy and `CALL_MODEL_CONTEXT_TOKENS`). The harness meters the room-bound `call usage turn` lines, ends the call on the same rules (`endCallSpend`), and requires the worker's matching `call budget` line (`lib/usage.mjs`).
   - **Room binding.** Usage, budget, spend-stop and call-log records count only for the dispatched room; other records are dropped and counted (`foreign_usage_records`).
   - **Settlement.** One locked write charges `max(measured call usage, minutes x US$0.023)` plus the shared reserve, and records the halt and an evidence summary. Missing evidence charges `R`. A measured cost above C halts as `ceiling-breach`.
   - **Canary gate.** Until round-1 `AH-01` passes, only that call (or its authorised infra/harness re-run) reserves. A failed canary with work started halts as `canary-failed`; `--accept-canary "<note>"` is the owner action after Council review.

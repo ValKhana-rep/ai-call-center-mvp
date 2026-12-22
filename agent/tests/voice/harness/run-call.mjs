@@ -21,7 +21,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { INBOX_KEYS, openTestInbox } from "./lib/inbox.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
-import { resolveLedgerPath, settleRun, CallCapReached, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
+import { resolveLedgerPath, settleRun, CallCapReached, reserveAhCall, settleAhRun, HALTED, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -40,8 +40,8 @@ import { operatorExit } from "./lib/exit.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
-import { createContextWatcher, createContextLineFeed, contextExpectationMet } from "./lib/context.mjs";
-import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
+import { createContextWatcher, createContextLineFeed } from "./lib/context.mjs";
+import { fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
 import { startFakeSite } from "./lib/fake-site.mjs";
 import { openStaffContext, staffOpenTicket } from "./lib/staff.mjs";
 import { createAhStepRunner, WREN_MASKS } from "./lib/ah-steps.mjs";
@@ -511,7 +511,7 @@ async function main(args) {
 
     // The code is read from the simulated test inbox, never from the caller's page (BL-01). It is never logged.
     const inboxCode = async () => {
-      if (!testInbox) throw new Error("no test inbox session: set ACC_DESK_URL and the test inbox login");
+      if (!testInbox) throw new Error("no test inbox session: a live run needs ACC_DESK_URL and the test inbox login; an offline run needs --fake-room");
       let code = null;
       await waitFor(async () => (code = await testInbox.newestCode()) !== null, 15, "delivered code");
       return code;
@@ -582,6 +582,8 @@ async function main(args) {
             log.event("call_reserved", { calls_used: reservation.calls, cap: AH_CAMPAIGN.hardCalls, campaign: campaignId, worst_case_usd: reservation.worst.usd, minutes_used: reservation.minutesUsed, est_cost_usd: reservation.estCostUsd });
             return reservation.calls;
           }
+          // Fail closed: a campaign with no reservation path must not dispatch a call with nothing recorded.
+          throw new Error(`campaign ${campaignId} has no reservation path; no call reserved (fail closed)`);
         },
       });
       if (wren) preWorkReason = "infra"; // ui: wren connects below (connectWren)
