@@ -356,7 +356,7 @@ def _dining(value: dict[str, Any]) -> dict[str, Any]:
 	local = moment.astimezone(ZoneInfo(booking.timezone()))
 	if local < _site_now():
 		raise InvalidRequest("requested_time_in_past")
-	if outlet.hours is not None and not outlet.hours[0] <= local.time() < outlet.hours[1]:
+	if outlet.hours is not None and not outlet.hours[0] <= local.time() <= outlet.hours[1]:
 		raise InvalidRequest("outside_outlet_hours")
 	return {
 		"kind": "dining",

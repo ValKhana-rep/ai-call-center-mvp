@@ -30,6 +30,7 @@ path = [
   "README.md",
   "THIRD_PARTY_NOTICES.md",
   "CHANGELOG.md",
+  "changelog.d/**",
   "AGENTS.md",
   "CLAUDE.md",
   "SECURITY.md",
