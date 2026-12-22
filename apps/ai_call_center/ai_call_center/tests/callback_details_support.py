@@ -137,7 +137,7 @@ class CallbackDetailsFixtures:
 		(utils.py) is true only for Administrator, for an HD Agent record, or for the Agent and Agent Manager roles, so a
 		System Manager without the record is no agent. The HD Agent insert adds the ``Agent`` role to the user
 		(hd_agent.py ``set_user_roles``), so it runs before the keys are issued.
-		A "System Manager" made here also holds ``Agent``: the permission-row test is what proves its level 8 right."""
+		A "System Manager" made here also holds ``Agent``: the permission-row test proves its own level 8."""
 		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role], keys=False)
 		frappe.get_doc(
 			{"doctype": "HD Agent", "user": principal.user, "agent_name": role, "is_active": 1}
