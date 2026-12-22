@@ -625,7 +625,7 @@ def build_effects(
     audit: Callable[[str], None],
     silence: SilenceKeepalive,
     transcript: Any,
-    call_log: Any,
+    call_log: Any = None,  # None: the call log is not wired (the effects are then no-ops)
     trusted: Any,
     escalations: EscalationMap,
     tasks: set[asyncio.Task[Any]] | None = None,
@@ -682,11 +682,13 @@ def build_effects(
 
     async def call_log_start(name: str) -> None:
         del name
-        call_log.start()  # returns at once: the write is a tracked task (call_log.py)
+        if call_log is not None:
+            call_log.start()  # returns at once: the write is a tracked task (call_log.py)
 
     async def call_log_end(name: str) -> None:
         del name
-        await call_log.end(disconnected=closing.disconnected)  # raises only to ask for a retry
+        if call_log is not None:
+            await call_log.end(disconnected=closing.disconnected)  # raises only to ask for a retry
 
     async def end_session(name: str) -> None:
         del name

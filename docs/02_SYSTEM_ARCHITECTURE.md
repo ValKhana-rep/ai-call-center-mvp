@@ -102,7 +102,7 @@ flowchart TD
     Alternatives --> Reply
     Profile --> Reply
     Ticket --> Handoff[Warm transfer in browser demo or simulated callback]
-    Handoff --> Log[log_call: TP Call Log + summary]
+    Handoff --> Log[calls.start_call_log at connect, calls.end_call_log: TP Call Log + summary]
     Reply --> Log
     Log --> Finish[End session]
 ```
