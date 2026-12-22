@@ -52,6 +52,7 @@ from ai_call_center.boundary import (
 	is_ai_role_holder,
 	record_denial,
 )
+from ai_call_center.event_guard import is_website_user
 
 
 def _assign_args(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -132,12 +133,12 @@ def _refuse_ai_principals(
 ):
 	"""As :func:`_guard`, but refuses (403) every principal ``refused`` names whatever the target. Used for
 	``get_first_ticket`` (helpdesk onboarding leaks ticket existence; AI role holders) and ``get_events`` (the
-	calendar reads Public ``Event`` rows with raw SQL, bypassing ``permission_query_conditions``; booking-blind
-	principals, F-EVT)."""
+	calendar reads Public ``Event`` rows with raw SQL, bypassing ``permission_query_conditions``; the principals
+	:func:`_calendar_refused` names)."""
 
 	def wrapper(**kwargs: Any) -> Any:
 		if refused(frappe.session.user):
-			raise frappe.PermissionError("This endpoint is not available to AI principals.")
+			raise frappe.PermissionError("This endpoint is not available to this user.")
 		return frappe.call(original, **kwargs)
 
 	wrapper.__name__ = wrapper.__qualname__ = name
@@ -195,8 +196,9 @@ get_first_ticket = _refuse_ai_principals("get_first_ticket", onboarding.get_firs
 
 def _calendar_refused(user: str) -> bool:
 	"""Principals refused the calendar: every AI role holder (all three roles, ``AI Automation`` included: O1,
-	``boundary.is_ai_role_holder``) and every booking-blind principal (Nod-only, F-EVT)."""
-	return is_ai_role_holder(user) or is_booking_blind(user)
+	``boundary.is_ai_role_holder``), every booking-blind principal (Nod-only, F-EVT) and every Website User (L-21:
+	a DocShare does not open the calendar; the document read keeps Frappe's share rules)."""
+	return is_ai_role_holder(user) or is_booking_blind(user) or is_website_user(user)
 
 
 get_events = _refuse_ai_principals("get_events", event.get_events, _calendar_refused)
@@ -204,9 +206,9 @@ get_events = _refuse_ai_principals("get_events", event.get_events, _calendar_ref
 
 def get_todays_events(as_list: bool = False) -> Any:
 	"""The Desk notification counter of ``Event`` (``frappe.core.notifications.get_todays_events``) calls the
-	native ``get_events`` in Python, past the whitelisted-method override above; AI role holders (all three roles)
-	and booking-blind Nod-only principals (F-EVT) get no count and no rows (G3, O1). Everyone else gets the native
-	answer."""
+	native ``get_events`` in Python, past the whitelisted-method override above; AI role holders (all three roles),
+	booking-blind Nod-only principals (F-EVT) and Website Users (L-21) get no count and no rows (G3, O1). Everyone
+	else gets the native answer."""
 	if _calendar_refused(frappe.session.user):
 		return [] if as_list else 0
 	return notifications.get_todays_events(as_list=as_list)
