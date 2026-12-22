@@ -209,12 +209,20 @@ export const CALL_LOG_WAIT_MS = 90000;
 const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.end_call_log"/;
 const CALL_LOG_STATUS_RE = /"status"\s*:\s*"committed"/;
 
-// True when ONE worker log record records a committed TP Call Log write at job shutdown.
+// True when ONE worker log record records a committed TP Call Log end (calls.end_call_log).
+// The worker logs every Frappe call this way, so the end_session record is matched separately.
 export function isCallLogCommittedLine(line) {
   return typeof line === "string" && !/[\r\n]/.test(line) && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
 }
 
-// Watcher for the worker's shutdown call-log write (`calls.end_call_log` committed). Same two entry points as the stop matcher:
+// True when ONE worker log record records a committed AI Session end (session.end_session). The
+// worker is safe to stop only after this record too: the session is closed on the Frappe side.
+const SESSION_END_METHOD_RE = /"ai_method"\s*:\s*"session\.end_session"/;
+export function isSessionEndCommittedLine(line) {
+  return typeof line === "string" && !/[\r\n]/.test(line) && SESSION_END_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
+}
+
+// Watcher for the worker's call end: the committed calls.end_call_log AND session.end_session records. Same entry points as the stop matcher:
 //   matches(line) pure test of ONE whole record (no state).
 //   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
 //   feed / flush  the file tail's continuous single stream.
@@ -225,7 +233,7 @@ export function callLogRoomOf(line) {
   return m ? m[1] : null;
 }
 
-// Watcher for the worker's shutdown call-log write (`calls.end_call_log` committed). Same two entry points as the stop matcher:
+// Watcher for the worker's call end: the committed calls.end_call_log AND session.end_session records. Same entry points as the stop matcher:
 //   matches(line) pure test of ONE whole record (no state).
 //   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
 //   feed / flush  the file tail's continuous single stream.
@@ -236,9 +244,19 @@ export function createCallLogWatcher(onCommitted) {
   let committed = false;
   let boundRoom = null;
   let foreignCount = 0;
+  // Safe to stop only after BOTH committed records of the bound room: the call log end
+  // (calls.end_call_log) and the AI session end (session.end_session). Either order is accepted.
+  let sawLogEnd = false;
+  let sawSessionEnd = false;
   const accept = (line) => {
-    if (committed || !isCallLogCommittedLine(line)) return committed;
+    if (committed) return true;
+    const logEnd = isCallLogCommittedLine(line);
+    const sessionEnd = isSessionEndCommittedLine(line);
+    if (!logEnd && !sessionEnd) return false;
     if (boundRoom === null || callLogRoomOf(line) !== boundRoom) { foreignCount += 1; return false; }
+    if (logEnd) sawLogEnd = true;
+    if (sessionEnd) sawSessionEnd = true;
+    if (!(sawLogEnd && sawSessionEnd)) return false;
     committed = true;
     onCommitted?.();
     return committed;
@@ -249,7 +267,7 @@ export function createCallLogWatcher(onCommitted) {
       if (boundRoom !== null) throw new Error("call-log watcher is already bound to a room");
       boundRoom = room;
     },
-    matches: (line) => isCallLogCommittedLine(line),
+    matches: (line) => isCallLogCommittedLine(line) || isSessionEndCommittedLine(line),
     record(line) { return accept(line); },
     feed(chunk) {
       if (committed) return true;

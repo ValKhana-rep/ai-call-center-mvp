@@ -369,7 +369,7 @@ test("call-log wait: a committed line from a replacement file is not accepted", 
   const callLog = boundCallLog();
   const tail = createLogTail(logPath, callLog, { intervalMs: 1e9, onError: () => {} });
   unlinkSync(logPath);
-  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.end_call_log", status: "committed" }) + " " + "z".repeat(60) + "\n");
+  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.end_call_log", status: "committed" }) + " " + "z".repeat(60) + "\n" + JSON.stringify({ ai_method: "session.end_session", status: "committed" }) + "\n");
   const accepted = await waitForCallLog(tail, callLog, { timeoutMs: 200, pollMs: 5 });
   assert.equal(accepted, false, "a commit seen in the same poll that latched the loss is rejected");
   assert.ok(tail.failure(), "the loss is latched");
@@ -416,7 +416,11 @@ const fakeDockerChild = () => {
 };
 // The dispatched room the commit record names (S2-7 Sol r12 finding 3): the call-log watcher accepts only this room.
 const TEST_ROOM = "acc-test-room";
-const COMMIT_LINE = JSON.stringify({ ai_method: "calls.end_call_log", status: "committed", room: TEST_ROOM });
+// The worker is safe to stop after BOTH committed records of the room: the call log end and the session end.
+const COMMIT_LINE = [
+  JSON.stringify({ ai_method: "calls.end_call_log", status: "committed", room: TEST_ROOM }),
+  JSON.stringify({ ai_method: "session.end_session", status: "committed", room: TEST_ROOM }),
+].join("\n");
 const boundCallLog = (onCommitted) => { const w = createCallLogWatcher(onCommitted); w.bindRoom(TEST_ROOM); return w; };
 
 // Round 8, item 1: the initial read succeeds, the source becomes unavailable during the token fill, and Connect must not run.
@@ -477,7 +481,7 @@ test("docker monitor: stop lines act at once, and a commit is buffered until the
     setImmediate(() => {
       child.stdout.emit("data", Buffer.from(COMMIT_LINE + "\n"));
       assert.equal(callLog.committed, false, "the commit is buffered while the child runs");
-      assert.ok(immediate.join("").includes(COMMIT_LINE), "the stop watcher sees the line at once");
+      assert.ok(immediate.join("\n").includes(COMMIT_LINE), "the stop watcher sees the lines at once");
       child.emit("close", exitCode, null);
     });
     return child;
@@ -893,10 +897,13 @@ test("spend stop and call-log watcher (spec 3.1, 3.2): a stop for another room i
   assert.equal(w.evidence.workerStop.reason, "spend-ceiling");
   const c = createCallLogWatcher(() => {});
   c.bindRoom("acc-ah-r1");
-  const commit = (room) => `{"ai_method": "calls.end_call_log", "status": "committed", "room": "${room}"}`;
-  c.record(commit("other"));
+  const commit = (room) => [
+    `{"ai_method": "calls.end_call_log", "status": "committed", "room": "${room}"}`,
+    `{"ai_method": "session.end_session", "status": "committed", "room": "${room}"}`,
+  ];
+  for (const line of commit("other")) c.record(line);
   assert.equal(c.committed, false);
-  c.record(commit("acc-ah-r1"));
+  for (const line of commit("acc-ah-r1")) c.record(line);
   assert.equal(c.committed, true);
 });
 

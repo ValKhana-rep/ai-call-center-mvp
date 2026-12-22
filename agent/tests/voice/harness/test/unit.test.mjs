@@ -1495,6 +1495,7 @@ test("worker call log watcher: tails synthetic log for committed calls.end_call_
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
       appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.end_call_log", "status": "committed", "session": "s1", "room": "r1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:21Z INFO {"ai_method": "session.end_session", "status": "committed", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -2073,4 +2074,20 @@ test("run-call wiring: the reserve callback fails closed for a campaign with no 
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /if \(campaignId === AH_CAMPAIGN\.id\) \{/);
   assert.match(src, /return reservation\.calls;\n\s*\}\n\s*\/\/ Fail closed[^\n]*\n\s*throw new Error\(`campaign \$\{campaignId\} has no reservation path; no call reserved \(fail closed\)`\);/);
+});
+
+test("call end: the call log end alone is not enough; the session end record is needed too, in either order", () => {
+  const onlyLog = createCallLogWatcher(() => {});
+  onlyLog.bindRoom("r1");
+  onlyLog.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
+  assert.equal(onlyLog.committed, false, "the end_session record has not been written yet");
+  onlyLog.record('{"ai_method": "session.end_session", "status": "committed", "room": "r1"}');
+  assert.equal(onlyLog.committed, true);
+
+  const sessionFirst = createCallLogWatcher(() => {});
+  sessionFirst.bindRoom("r1");
+  sessionFirst.record('{"ai_method": "session.end_session", "status": "committed", "room": "r1"}');
+  assert.equal(sessionFirst.committed, false);
+  sessionFirst.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
+  assert.equal(sessionFirst.committed, true);
 });
