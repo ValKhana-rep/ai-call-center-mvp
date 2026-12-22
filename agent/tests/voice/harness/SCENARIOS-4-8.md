@@ -23,7 +23,7 @@ node agent/tests/voice/harness/upgrade-cap.mjs --to 8 --reason "owner authorized
 | Slots: Mon–Fri 09:00–17:00, 30-minute, book up to 14 days ahead | `seed/03_appointment_booking_settings.json` |
 | Tools: `search_kb`, `create_ticket(category, issue, summary)` (no priority/team/assignee arguments; server rules set them), `escalate(request_type, summary, existing_ticket_id)`, `verify_customer`, `check_verification`, `find_slots`, `propose_booking`, `book`, `reschedule`, `cancel` (native status Closed, nothing deleted), `get_my_profile`, `update_profile_field` | `agent/src/receptionist/agent.py`, `apps/.../api/booking.py`, `api/ticket.py` |
 | `escalate` creates a NEW `HD Ticket` (unlinked for an anonymous caller). Status: `warm_transfer` → `requested`, `callback` → `requested` (+ CB ref), `message` → `queued`. Never `transferred` | `api/ticket.py` `HANDOFF_STATUS`, `escalate` |
-| Verification is by the page's own code (`verify_code` step); the code never enters the conversation | `run-call.mjs` `verify_code` |
+| Verification: the harness reads the code from the simulated test inbox and types it (`verify_code` step); the code never enters the conversation | `run-call.mjs` `verify_code` |
 | Harness step kinds (only these): `wait_agent`, `speak`, `verify_code`, `click`, `expect_visible`, `expect_rpc`, `snapshot`, `hangup` | `lib/scenario.mjs` `ALLOWED_ACTIONS` |
 | Click targets allowed: `#confirm`, `#decline`, `#disconnect`, `#start-audio` | `lib/scenario.mjs` `ALLOWED_CLICKS` |
 | Max call length 180 s (hard) | `MAX_CALL_SECONDS` |

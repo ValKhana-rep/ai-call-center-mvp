@@ -59,7 +59,7 @@ from acc_gate_a import (
 
 TIER = "product-host scripted"
 ELEMENT = "C-01"
-ROLES = ("trusted_runtime", "receptionist", "readback")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox")
 
 
 @dataclass

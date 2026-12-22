@@ -3,9 +3,10 @@
 ``FakeSite`` is a ``Transport``: it answers the published ``ai_call_center`` methods and the few
 native reads the scripts use, with the rules the real boundary applies that matter to these checks:
 
-* the principal comes from the ``Authorization`` token (trusted runtime, receptionist, read-only);
-* trusted-runtime methods answer HTTP 403 ``forbidden`` to the receptionist, before any
-  validation (boundary ``enforce`` authorizes before dispatch);
+* the principal comes from the ``Authorization`` token (trusted runtime, receptionist, read-only,
+  test inbox);
+* trusted-runtime and test-inbox methods answer HTTP 403 ``forbidden`` to the receptionist, before
+  any validation (boundary ``enforce`` authorizes before dispatch);
 * keyed methods (``contract.PUBLISHED_METHODS``) answer HTTP 400 ``invalid_request`` without an
   ``Idempotency-Key``, so a script that forgets the header cannot pass;
 * ``book`` replays the stored result for the same key and creates exactly one Appointment and
@@ -37,7 +38,6 @@ KEYED = {
 RUNTIME_ONLY = {
     "session.start_session",
     "session.end_session",
-    "verification.read_verification_token",
     "verification.complete_verification",
     "booking.confirm_booking_choice",
 }
@@ -45,6 +45,7 @@ PRINCIPALS = {
     "tr-key-value:tr-secret-value": "trusted",
     "rc-key-value:rc-secret-value": "receptionist",
     "rb-key-value:rb-secret-value": "readback",
+    "ti-key-value:ti-secret-value": "inbox",
 }
 
 
@@ -169,6 +170,8 @@ class FakeSite:
             if self.receptionist_may_end_session:
                 return self._end_session(request.get_header("X-ai-session"))
             return refusal(403, "forbidden")
+        if name == "verification.list_test_messages" and principal != "inbox":
+            return refusal(403, "forbidden")
         if name in RUNTIME_ONLY and principal != "trusted":
             if name == "booking.confirm_booking_choice" and self.receptionist_may_confirm:
                 for confirmation in self.confirmations.values():
@@ -242,12 +245,17 @@ class FakeSite:
         }
         return envelope("ok", challenge_id=cid)
 
-    def _m_verification_read_verification_token(
+    def _m_verification_list_test_messages(
         self, params: dict[str, Any], key: str | None, session: str | None
     ) -> tuple[int, str]:
-        if params.get("challenge_id") not in self.challenges:
-            return refusal(404, "not_found")
-        return envelope("ok", verification_token="482913")  # noqa: S106 - fake site
+        messages = [
+            {"challenge_id": cid, "contact_hint": "***", "code": "482913"}
+            for cid, challenge in self.challenges.items()
+            if not challenge.get("code_read")
+        ]
+        for challenge in self.challenges.values():
+            challenge["code_read"] = True  # each code once
+        return envelope("ok", messages=messages)
 
     def _m_verification_complete_verification(
         self, params: dict[str, Any], key: str | None, session: str | None
@@ -634,6 +642,8 @@ ENV = {
     "ACC_RECEPTIONIST_SECRET": "rc-secret-value",
     "ACC_READBACK_KEY": "rb-key-value",
     "ACC_READBACK_SECRET": "rb-secret-value",
+    "ACC_TEST_INBOX_KEY": "ti-key-value",
+    "ACC_TEST_INBOX_SECRET": "ti-secret-value",
 }
 
 

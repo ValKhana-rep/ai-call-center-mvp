@@ -2,7 +2,7 @@
 // Desk panel through lib/staff.mjs. Every expectation reads the panel history recorded in the page (inject.mjs stateRecorder),
 // so a transition between two harness polls is still seen. Nothing here logs a code, a token or a URL.
 import { join } from "node:path";
-import { agentStateOf, probe, voiceActiveInWindow, wrongCode, WREN, WREN_PROVISIONAL, tid } from "./panels.mjs";
+import { agentStateOf, probe, voiceActiveInWindow, wrongCode, WREN, tid } from "./panels.mjs";
 import { staffJoin, staffOp } from "./staff.mjs";
 
 const STAFF_OP = Object.freeze({ staff_hold: "hold", staff_resume: "resume", staff_return_to_ai: "return_to_ai", staff_hangup: "hang_up" });
@@ -10,7 +10,7 @@ const EXPECT_FIELDS = Object.freeze(["state", "hold", "floor", "notice"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The masks for guest screenshots (section 4.6). The staff page has none.
-export const WREN_MASKS = Object.freeze([tid(WREN.verifyInput), tid(WREN_PROVISIONAL.verifyDelivered)]);
+export const WREN_MASKS = Object.freeze([tid(WREN.verifyInput)]);
 
 // ctx: { guest: {page, monitor}, staff: {page, monitor, ticket} | null, cursors: {guest, staff}, log, waitFor(pred, timeoutS, label),
 //        withDeadline(promise, label), wavFor(file) -> {file, base64, durationS, sha256}, manifestEntry(file), live: boolean,

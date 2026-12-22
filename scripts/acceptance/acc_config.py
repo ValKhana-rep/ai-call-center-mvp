@@ -23,6 +23,8 @@ CREDENTIAL_NAMES: dict[str, tuple[str, str]] = {
     "readback": ("ACC_READBACK_KEY", "ACC_READBACK_SECRET"),
     # Staff identity (e.g. Sales User) for native Desk/REST appointment operations (C-05, C-12).
     "staff": ("ACC_STAFF_KEY", "ACC_STAFF_SECRET"),
+    # A person holding only AI Test Inbox: reads the simulated verification messages (BL-01).
+    "test_inbox": ("ACC_TEST_INBOX_KEY", "ACC_TEST_INBOX_SECRET"),
 }
 
 BASE_URL_VAR = "ACC_BASE_URL"

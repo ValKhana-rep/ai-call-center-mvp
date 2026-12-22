@@ -18,6 +18,9 @@ const EXPECTED = join(CONTRACTS, "expected-records.json");
 
 export const FAKE_STAFF_USER = "staff.fake@example.test";
 export const FAKE_STAFF_PASSWORD = "fake-desk-pass";
+export const FAKE_INBOX_USER = "inbox.fake@example.test";
+export const FAKE_INBOX_PASSWORD = "fake-inbox-pass";
+const LIST_MESSAGES_PATH = "/api/method/ai_call_center.api.verification.list_test_messages";
 export const FAKE_LIVEKIT_HOST = "livekit.example.test";
 export const FAKE_TICKET = "9001";
 const ULID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lower case
@@ -151,6 +154,7 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
     roomIssued: false,
     timer: null,
     verifyArmed: false,
+    codeUnread: false, // the simulated inbox holds the code until it is read once
     verify: { visible: false, code: "", result: "" },
     confirm: { visible: false, summary: "" },
     applied: [],
@@ -184,7 +188,10 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
     if (["state", "floor", "hold", "notice"].some((k) => before[k] !== S.meta[k])) S.meta.epoch += 1;
     if (e.state === "ai_active" && fixture.verified && !S.verifyArmed) {
       S.verifyArmed = true;
-      setTimeout(() => { S.verify = { visible: true, code: String(randomInt(100000, 1000000)), result: "" }; }, 300);
+      setTimeout(() => {
+        S.verify = { visible: true, code: String(randomInt(100000, 1000000)), result: "" };
+        S.codeUnread = true;
+      }, 300);
     }
   };
 
@@ -197,7 +204,7 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
     schedule();
   };
 
-  const stateFor = (role) => {
+  const stateFor = () => {
     const meta = { ...S.meta, end: S.endReason ? { reason: S.endReason } : null };
     const phase = phaseOf(S.meta.state);
     const ticketLive = phase !== "none";
@@ -208,7 +215,6 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
       ticket: ticketLive ? FAKE_TICKET : null,
       verify: {
         visible: S.verify.visible,
-        code: role === "guest" ? S.verify.code : null,
         result: S.verify.result,
       },
       confirm: { visible: S.confirm.visible, summary: S.confirm.visible ? "Spa treatment proposal" : "" },
@@ -298,7 +304,20 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
       res.end(JSON.stringify({ message: "Logged In" }));
       return;
     }
+    if (form.get("usr") === FAKE_INBOX_USER && form.get("pwd") === FAKE_INBOX_PASSWORD) {
+      res.writeHead(200, { "content-type": "application/json", "set-cookie": "sid=fake-inbox; Path=/; HttpOnly" });
+      res.end(JSON.stringify({ message: "Logged In" }));
+      return;
+    }
     send(res, 401, { error: "login_failed" });
+  };
+
+  // The simulated test inbox (BL-01): each code once, to the inbox login only. The guest page never gets it.
+  const handleListMessages = (req, res) => {
+    if (!/(^|;\s*)sid=fake-inbox(;|$)/.test(req.headers.cookie ?? "")) return send(res, 403, { error: "forbidden" });
+    const messages = S.codeUnread ? [{ challenge_id: "fake-challenge", contact_hint: "***", code: S.verify.code }] : [];
+    S.codeUnread = false;
+    return send(res, 200, { message: { status: "ok", data: { messages } } });
   };
 
   const loggedIn = (req) => /(^|;\s*)sid=fake-session(;|$)/.test(req.headers.cookie ?? "");
@@ -309,6 +328,7 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
       const path = url.pathname;
       if (req.method === "POST" && path === CALL_TOKEN_PATH) return await handleToken(await readBody(req), res);
       if (req.method === "POST" && path === "/api/method/login") return handleLogin(await readBody(req), res);
+      if (req.method === "POST" && path === LIST_MESSAGES_PATH) return handleListMessages(req, res);
       if (req.method === "POST" && path === "/__fake/action") return handleAction(await readBody(req), res);
       if (req.method !== "GET") return send(res, 405, { error: "method" });
       if (path === "/wren.html") return send(res, 200, pages.wren, "text/html; charset=utf-8");
@@ -320,8 +340,7 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
         return send(res, 200, readFileSync(file), "audio/wav");
       }
       if (path === "/__fake/state") {
-        const role = url.searchParams.get("role") === "staff" ? "staff" : "guest";
-        return send(res, 200, stateFor(role));
+        return send(res, 200, stateFor());
       }
       if (path === "/__fake/log") {
         return send(res, 200, { applied: [...S.applied], unexpected: [...S.unexpected], admissions_verified: S.admissionsVerified, token_requests: S.tokenRequests });
@@ -346,6 +365,8 @@ export async function startFakeSite({ scenarioId, vectorsPath = VECTORS, expecte
     admissionKey,
     staffUser: FAKE_STAFF_USER,
     staffPassword: FAKE_STAFF_PASSWORD,
+    inboxUser: FAKE_INBOX_USER,
+    inboxPassword: FAKE_INBOX_PASSWORD,
     livekitHost: FAKE_LIVEKIT_HOST,
     neverConnect,
     log: () => ({

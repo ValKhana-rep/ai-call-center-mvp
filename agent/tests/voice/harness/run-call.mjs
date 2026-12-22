@@ -18,6 +18,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
+import { INBOX_KEYS, openTestInbox } from "./lib/inbox.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
 import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
@@ -48,7 +49,7 @@ import { openStaffContext, staffOpenTicket } from "./lib/staff.mjs";
 import { createAhStepRunner, WREN_MASKS } from "./lib/ah-steps.mjs";
 import { installTokenRoute } from "./lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey } from "./lib/admission.mjs";
-import { createPanelMonitor, probe as elState, WREN, WREN_CHAT, WREN_PROVISIONAL, tid } from "./lib/panels.mjs";
+import { createPanelMonitor, probe as elState, WREN, WREN_CHAT, tid } from "./lib/panels.mjs";
 import { hasStaffSteps, liveWrenRefusal, modeRefusal } from "./lib/ah-guards.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -62,7 +63,7 @@ const RESERVATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
-const MASKED = ["#token", "#code", "#delivered-code"];
+const MASKED = ["#token", "#code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
@@ -253,14 +254,16 @@ async function main(args) {
   let containerReader = null;
   let containerReadFailed = false;
 
+  // A verify_code step reads the code from the simulated test inbox (BL-01), so it needs that login and the Desk origin.
+  const needsInbox = scenario.steps.some((s) => s.do === "verify_code");
   // Secrets live in this object only, never in process.env, so the browser does not inherit them.
   const secrets = {};
   if (!args.offline) {
     if (!isAbsolute(args.envFile)) throw new Error("the env file path must be absolute");
     // ui: wren loads no LiveKit key: the site mints the guest token (S2-8 section 4.1). Staff steps load the D-05 login.
     const keyNames = wren
-      ? ["LIVEKIT_URL", ...(hasStaffSteps(scenario) ? ["ACC_D05_USER", "ACC_D05_PASSWORD"] : [])]
-      : ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"];
+      ? ["LIVEKIT_URL", ...(hasStaffSteps(scenario) ? ["ACC_D05_USER", "ACC_D05_PASSWORD"] : []), ...(needsInbox ? INBOX_KEYS : [])]
+      : ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", ...(needsInbox ? INBOX_KEYS : [])];
     const { loaded, empty } = loadNamedKeys(args.envFile, secrets, keyNames);
     if (empty.length || loaded.length !== keyNames.length) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
     if (!/^wss:\/\//.test(secrets.LIVEKIT_URL)) throw new Error("LIVEKIT_URL must be wss://");
@@ -271,7 +274,7 @@ async function main(args) {
   const fakeSite = fake ? await startFakeSite({ scenarioId: scenario.id, wavDir: wavDirUse, neverConnect: args.fakeNeverConnect }) : null;
   // Wren and Desk origins: their origins and hosts are secret values for the redactor (S2-8 section 4.1).
   const wrenOrigin = fake ? fakeSite.origin : (wren ? new URL(process.env.ACC_WREN_URL).origin : null);
-  const deskOrigin = fake ? fakeSite.origin : (wren && hasStaffSteps(scenario) ? new URL(process.env.ACC_DESK_URL).origin : null);
+  const deskOrigin = fake ? fakeSite.origin : ((wren && hasStaffSteps(scenario)) || (needsInbox && !args.offline) ? new URL(process.env.ACC_DESK_URL).origin : null);
   const originValues = [];
   for (const o of [wrenOrigin, deskOrigin]) {
     if (o) originValues.push(o, new URL(o).hostname);
@@ -315,6 +318,7 @@ async function main(args) {
   };
   let guestMonitor = null;
   let staffCtx = null;
+  let testInbox = null;
   const cursors = { guest: 0, staff: 0 };
   let wrenConnected = false;
   let neverConnected = false;
@@ -568,6 +572,14 @@ async function main(args) {
       return result;
     };
 
+    // The code is read from the simulated test inbox, never from the caller's page (BL-01). It is never logged.
+    const inboxCode = async () => {
+      if (!testInbox) throw new Error("no test inbox session: set ACC_DESK_URL and the test inbox login");
+      let code = null;
+      await waitFor(async () => (code = await testInbox.newestCode()) !== null, 15, "delivered code");
+      return code;
+    };
+
     const runStep = async (step) => {
       const entry = { id: step.id, do: step.do, status: "run" };
       verdict.steps.push(entry);
@@ -596,9 +608,7 @@ async function main(args) {
         }
         case "verify_code": {
           await waitFor(() => snap.verification, 30, "verification panel");
-          await page.click("#deliver");
-          await waitFor(async () => (await page.textContent("#delivered-code")) !== "", 15, "delivered code");
-          const code = await page.textContent("#delivered-code");
+          const code = await inboxCode(); // read here, never logged
           await page.fill("#code", code); // the value stays in this process; it is never logged
           log.event("code_entered", {});
           await page.click("#submit");
@@ -687,6 +697,16 @@ async function main(args) {
           log,
         });
       }
+    }
+    // The test inbox (BL-01): logged in before the reservation. A failed login spends no call.
+    if (needsInbox && deskOrigin) {
+      testInbox = await openTestInbox({
+        browser,
+        deskOrigin,
+        user: fake ? fakeSite.inboxUser : secrets.ACC_TEST_INBOX_USER,
+        password: fake ? fakeSite.inboxPassword : secrets.ACC_TEST_INBOX_PASSWORD,
+        log,
+      });
     }
     if (args.offline) armDeadline(Date.now());
     if (!args.offline) {
@@ -910,12 +930,7 @@ async function main(args) {
       wavFor: (file) => wavFor(file),
       manifestEntry: (file) => manifestWavs.find((w) => w.file === file),
       live: !fake,
-      codeSource: async () => {
-        // The delivered code is read here, never logged (S2-8 section 4.5).
-        const sel = tid(WREN_PROVISIONAL.verifyDelivered);
-        await waitFor(async () => /^\d{4,8}$/.test(((await page.textContent(sel)) ?? "").trim()), 15, "delivered code");
-        return ((await page.textContent(sel)) ?? "").trim();
-      },
+      codeSource: inboxCode,
       staffOpen: async (timeoutS) => {
         if (!staffCtx) throw new Error("staff step without a staff context");
         return staffOpenTicket(staffCtx, { deskOrigin, timeoutMs: timeoutS * 1000, log });
@@ -991,6 +1006,7 @@ async function main(args) {
     await shot(page, runDir, "end", log, wren ? WREN_MASKS : MASKED).catch(() => {});
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
     if (staffCtx) await staffCtx.context.close().catch(() => {});
+    if (testInbox) await testInbox.close().catch(() => {});
     await context.close().catch(() => {});
   } catch (err) {
     // Scan the whole error text first; only the report copy is shortened.
@@ -1012,6 +1028,7 @@ async function main(args) {
     // when that fails. A forced termination is never a confirmed shutdown, so the run is not covered.
     // The same shared shutdown: a run that already started it (stop, monitor loss, deadline) awaits that one result.
     if (staffCtx) await staffCtx.context.close().catch(() => {});
+    if (testInbox) await testInbox.close().catch(() => {});
     const browserShutdown = await shutdown.run();
     const browserClosed = browserShutdown.closed;
     // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.

@@ -73,7 +73,7 @@ from acc_gate_a import (
 
 TIER = "product-host scripted"
 ELEMENT = "C-12"
-ROLES = ("trusted_runtime", "receptionist", "readback", "staff")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox", "staff")
 NATIVE_CAPACITY_ERROR = "Time slot is not available"
 
 

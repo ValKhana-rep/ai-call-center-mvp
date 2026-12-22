@@ -129,6 +129,7 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
 | `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
 | `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** A `Custom DocPerm` for this role replaces the standard DocPerm rows of its DocType: see the caveat in step 4 below. |
+| `ACC_TEST_INBOX_KEY` / `_SECRET` | API key and secret of a dedicated person account holding only `AI Test Inbox` (never an AI principal). The scripts read the simulated verification code with it (BL-01). Listing consumes every pending message, so run on a quiet demo site |
 | `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py`, `acc_c12.py`, and Desk `/api/v2/mcp` 404 probe in `acc_frappe_boundary.py` |
 | `ACC_STAFF_USER` | Expected exact `modified_by` username for staff operations in `acc_c05.py` (default `reception.staff@example.test`) |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
@@ -345,7 +346,7 @@ through a dropped connection, which is the only protection against those.
   - **Supporting element: server-boundary probes (LIVE, product-host scripted).** Under the receptionist
     credential, against real records (a live unresolved challenge, a real pending confirmation of a
     verified synthetic contact, and the very session `end_session` is sent to): `confirm_booking_choice`,
-    `read_verification_token`, `complete_verification` (wrong code), `start_session`, `end_session`, and
+    `list_test_messages`, `complete_verification` (wrong code), `start_session`, `end_session`, and
     three native probes (list, a `frappe.client` method, a write). Authorization runs before validation,
     so a probe is refused by role and never by a bad id (`boundary.py` `enforce`: `authorize` before
     dispatch; `ai_method.wrapper`: `_authorized_request` before `_refuse_query_string_fields` and
