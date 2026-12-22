@@ -50,6 +50,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TRAILER_RE = re.compile(r"^Test-removal:[ \t]*([^:\s]+):[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 CLASS_HEADER_RE = re.compile(r"^[ \t]*class[ \t]+(\w+)")
 DEF_NAME_RE = re.compile(r"def[ \t]+(test\w*)")
+MODULE_DEF_RE = re.compile(r"(?:async[ \t]+)?def[ \t]")
 
 # (dotted module, class name or "" at module level, test method name). A static definition, not a
 # runtime ID: parametrised cases and subTest bodies do not change it.
@@ -93,6 +94,9 @@ def _enclosing_class(lines: Sequence[str], index: int, indent: int) -> str:
 
     Walks up from the def to the nearest header with a smaller indent, repeatedly, so a def nested
     in a helper inside a class is attributed to that class. Blank and comment lines are skipped.
+    Only a real module-level def ends the walk at column 0; any other column-0 line (for example a
+    dedented line inside a triple-quoted string in a class body) is passed over, not taken as module
+    level.
     """
     threshold = indent
     for j in range(index - 1, -1, -1):
@@ -107,7 +111,9 @@ def _enclosing_class(lines: Sequence[str], index: int, indent: int) -> str:
         if header:
             return header.group(1)
         if level == 0:
-            return ""
+            if MODULE_DEF_RE.match(line):
+                return ""
+            continue
         threshold = level
     return ""
 

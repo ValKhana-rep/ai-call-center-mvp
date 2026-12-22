@@ -377,6 +377,34 @@ def test_identities_agree_with_the_planner_count() -> None:
     )
 
 
+def test_dedented_string_line_does_not_end_the_enclosing_class(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_src = _module("test_a", "test_b")
+    # A column-0 SQL line inside a class-level string, between test_a and test_b. The string adds
+    # no test, so the tests are the same; only the text above test_b changes.
+    head_src = "\n".join(
+        [
+            f"class {TEST_CLASS}(FrappeTestCase):",
+            "    def test_a(self):",
+            "        pass",
+            "",
+            '    QUERY = """',
+            "SELECT 1",
+            '"""',
+            "    def test_b(self):",
+            "        pass",
+            "",
+        ]
+    )
+    assert check.method_identities(head_src) == Counter(
+        {(TEST_CLASS, "test_a"): 1, (TEST_CLASS, "test_b"): 1}
+    )
+    base = _commit(repo, {MOD: base_src}, "base")
+    _commit(repo, {MOD: head_src}, "add a dedented string line above test_b")
+    _check(base, capsys, passes=True)
+
+
 def test_identity_waiver_multiplicity_and_move_note() -> None:
     key = (MOD, TEST_CLASS, "test_a")
     assert check.identity_violations({key: 1}, {}, {MOD: "reason"}) == []
