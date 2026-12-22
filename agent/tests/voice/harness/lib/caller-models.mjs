@@ -1,5 +1,5 @@
 // Synthetic caller models through OpenRouter: text-to-speech for the anchor lines and speech-to-text for the caller's
-// ears. ONLY the exact model IDs below are allowed. Any other ID, a paid twin without `:free`, or a fallback is refused
+// ears. ONLY the exact model IDs below are allowed. Any other ID, a paid twin of a `:free` ID, or a fallback is refused
 // before a request is built. No automatic paid fallback exists. The owner-approved Gemini TTS fallback is a separate,
 // explicit flag that defaults off and is refused here (it is not implemented in this harness build).
 // Speech is requested as pcm (default) or mp3 only, never wav, and every speech request sends provider.allow_fallbacks:false.
@@ -10,7 +10,8 @@ import { isAbsolute } from "node:path";
 export const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
 export const TTS_MODEL = "fish-audio/s3-pro:free";
 export const OPENROUTER_KEY_URL = `${OPENROUTER_BASE}/key`; // read of the key's usage, for the zero-cost check
-export const STT_MODEL = "fish-audio/transcribe-2-pro:free";
+// Caller speech-to-text is a PAID model (owner decision 2026-12-18): exact ID only. Voice and brain stay :free.
+export const STT_MODEL = "openai/whisper-large-v3-turbo";
 // The caller's brain (the model that answers as the caller). It is served through the Kilo gateway, not the
 // OpenRouter speech endpoints above. Exact ID only: no paid twin, no fallback.
 export const BRAIN_MODEL = "nvidia/nemotron-3.5-super-vl:free";
