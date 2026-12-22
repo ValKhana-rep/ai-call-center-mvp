@@ -221,8 +221,8 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   follows a takeover on either provider)
   (`handoff.finish_handover(..., fixed_line=False)`): the AI is silenced (audio input off,
   interrupt, session closed) and the human's live audio is what tells the caller. The guarantee
-  "this line is never model-authored" still holds because the line is not spoken; the caller page
-  shows no text for it either. The pipeline path speaks it exactly as before. The other injected
+  "this line is never model-authored" still holds because the line is not spoken; the caller's call
+  page shows no text for it either. The pipeline path speaks it exactly as before. The other injected
   statuses (`notify` to `generate_reply(instructions=...)`, the caller-channel and handoff status
   texts) were always *instructions the model words itself*, on both paths (Gemini:
   `realtime_api.py:949-957`, delivered as a wrapped user turn); that is unchanged.
@@ -281,10 +281,10 @@ integration-test telemetry, not a benchmark.
    `AGENT_VOICE_PROVIDER` unset and `GOOGLE_API_KEY` set; no `voice session closed with an error`
    line. If the model is refused, try the next identifier in the table (by changing
    `AGENT_VOICE_MODEL` only); there is no automatic fallback.
-2. **Speech in and out:** the caller page's agent state moves to speaking, the greeting is heard,
+2. **Speech in and out:** the call page's agent state moves to speaking, the greeting is heard,
    barge-in works and the caller's words are understood (turn detection is the model's).
 3. **A tool call against Frappe:** ask a knowledge-base question (`search_kb`); then verify with
-   the code entered on the caller page, and book with the on-screen confirmation. Confirm the
+   the code entered on the call page, and book with the on-screen confirmation. Confirm the
    model waits for a tool result before claiming success (the plugin declares tools non-blocking
    on `3.8` models, so it may speak between the call and the result) and says nothing as fact
    before `committed`.
@@ -347,8 +347,8 @@ await call("receptionist.confirmation.answer", { ref: confirmation.ref, approved
 **Playground and `lk` CLI:** not verified here (nothing was run against LiveKit). As far as this
 chunk knows, the LiveKit Agents Playground has no generic "perform RPC" control, and an `lk` CLI
 participant would join with a *different* identity than the caller and is refused by design. A
-live demo therefore needs a minimal caller page (the docs' browser demo, R6) with the four calls
-above: [`demo/caller.html`](demo/caller.html), below.
+live demo therefore needed a minimal caller page (the docs' browser demo, R6) with the four calls
+above. That page (`demo/caller.html`, described below) is retired (S2-10); the live caller path is the Wren call chip (`ui: wren`).
 
 ## Stated limitations
 
@@ -370,19 +370,20 @@ above: [`demo/caller.html`](demo/caller.html), below.
 CLI and `run-call.mjs` run there. Laptop: browser participant only (joins the call in a browser); it runs no
 worker, tests or builds.
 
-[`demo/caller.html`](demo/caller.html) + [`demo/caller.js`](demo/caller.js) are a **synthetic-data
-demo harness** that plays the caller's device: it joins the room, publishes the microphone, plays
+**Retired (S2-10): the files are removed and not served.** The description below is kept for history.
+`demo/caller.html` + `demo/caller.js` were a **synthetic-data
+demo harness** that played the caller's device: it joins the room, publishes the microphone, plays
 the agent's audio (and, after an authorized takeover, the admitted staff member's: any remote
 audio track, never its own microphone), shows the connection and the agent's state (`lk.agent.state`), polls
 `receptionist.state` every 1.5 s, and offers the simulated code delivery and entry and the
-confirm/decline buttons over the R10 RPC methods. It is a static page with no build step, loading
+confirm/decline buttons over the R10 RPC methods. It was a static page with no build step, loading
 `livekit-client@2.24.1` (UMD) from jsDelivr with an SRI digest. It holds and mints no credentials:
 the human pastes the `wss://` URL and a short-lived participant token. The page clears the pasted
 short-lived participant token when Connect is pressed and keeps it in memory without using browser
 storage or the page URL. The pinned LiveKit client sends the token in the TLS-protected signaling
 URL. RPCs go only to the single participant whose kind is `AGENT`; text from the agent is
-shown with `textContent` only. `tests/test_caller_page.py` keeps the page's method names and
-payloads in step with `caller_channel.py`. **Not yet run in a browser or against LiveKit.**
+shown with `textContent` only. Its method-name and payload checks went with the page in S2-10;
+`caller_channel.py` stays covered by `tests/test_caller_channel.py`. **Not yet run in a browser or against LiveKit.**
 
 **Prerequisites (Hub, Linux shell):**
 
@@ -434,7 +435,8 @@ grants `roomJoin` for that room only and expires after 15 minutes; it is shown o
 uv run --directory agent python -m http.server 5173 --bind 127.0.0.1 --directory demo
 ```
 
-Open <http://127.0.0.1:5173/caller.html> in a browser that can reach `127.0.0.1` on the Hub. TODO (Hub setup):
+(Retired in S2-10: `caller.html` no longer exists; this step is kept for history.) Open
+<http://127.0.0.1:5173/caller.html> in a browser that can reach `127.0.0.1` on the Hub. TODO (Hub setup):
 the route from the laptop browser to this page is not set up here; the laptop joins as a browser participant
 only. Microphone access needs a secure context; `http://127.0.0.1` and `http://localhost` count as secure, any
 other plain-`http` host does not.
@@ -478,7 +480,7 @@ ticket's handoff status becomes `transferred` **only** after the human is really
 reuses LiveKit rooms, the worker's existing trusted-runtime session and the Frappe handoff grant
 (docs/12 §1.10, server branch `handoff-01-server`); there is no console, queue or new service.
 [`demo/staff.html`](demo/staff.html) + [`demo/staff.js`](demo/staff.js) are a static, synthetic-data
-page (same rules as the caller page: `livekit-client@2.24.1` with SRI, no build step, no storage,
+page (same rules as the retired caller page: `livekit-client@2.24.1` with SRI, no build step, no storage,
 `textContent` only, no logging). **Not yet run in a browser or against LiveKit or a Frappe site.**
 
 **How it works.** (1) The model's `escalate` leaves the ticket's handoff `requested`/`queued`
@@ -557,7 +559,7 @@ call on that one port (see below).
   list the ticket. One routing deadline of 10 seconds covers the whole request. A request without `ticket_id` is offered to at most 3 waiting
   calls in no particular order, so with several calls waiting it can be refused although the grant
   is valid; the bundled demo page `demo/staff.html` posts the token only and is therefore for
-  single-call demonstrations (the Frappe staff join page sends `ticket_id`). A grant reaches only the call whose AI session it belongs to
+  single-call demonstrations (the Desk ticket call panel sends `ticket_id`). A grant reaches only the call whose AI session it belongs to
   (the server validates it per session), and that call alone mints the room token for its own room.
   With the endpoint enabled `agent.main` selects the thread job executor so every call lives in the
   one process that holds the registry. **All concurrent calls share that one process, so a crash or
@@ -588,7 +590,7 @@ person", so the model used `escalate`):
    Alternative, untested here (the server documents `request_grant` as tested with API keys only,
    not the login-session CSRF path): in the Frappe desk browser console while logged in as yourself,
    `frappe.call({method: "ai_call_center.api.handoff.request_grant", args: {ticket_id: "<ticket id>"}, callback: (r) => copy(r.message.data.handoff_token)})`.
-3. Open <http://127.0.0.1:5173/staff.html> (the same static server as the caller page). Enter the
+3. Open <http://127.0.0.1:5173/staff.html> (the same static server that served the caller page). Enter the
    `wss://` LiveKit URL, the worker endpoint `http://127.0.0.1:8787` and paste the token; press
    *Join the call with my microphone* and allow the microphone. The token field is cleared at once.
 4. Talk. From the moment your microphone is live the AI is silent (it neither speaks nor listens)

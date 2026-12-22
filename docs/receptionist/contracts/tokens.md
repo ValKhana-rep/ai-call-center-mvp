@@ -24,7 +24,7 @@ All tokens are minted by the worker (livekit-api 1.2.3 `AccessToken`; W0 §3). F
 | `video.can_publish` | `true` |
 | `video.can_publish_sources` | `["microphone"]` |
 | `video.can_subscribe` | `true` |
-| `video.can_publish_data` | `true`: the four caller-channel RPCs need it (`agent/demo/caller.js:70`); the data surface is limited by the worker ([floor-control.md](floor-control.md) §5) |
+| `video.can_publish_data` | `true`: the four caller-channel RPCs need it (formerly `agent/demo/caller.js:70`; the page was retired in S2-10, the RPC surface stays); the data surface is limited by the worker ([floor-control.md](floor-control.md) §5) |
 | `video.can_update_own_metadata` | `false` |
 | `video.hidden`, `video.recorder`, `video.room_admin`, `video.room_create`, `video.room_list`, `video.room_record`, `video.agent`, `video.can_manage_agent_session` | `false` |
 | `room_config` | §4 |
