@@ -109,9 +109,12 @@
     preparing: "Preparing the call...",
     relay: "The audio server refused or did not answer. The call may have gone back to the AI receptionist.",
     actionRelay: "The call server refused or did not answer. Try again.",
+    actionTimeout: "The server did not answer in time. The buttons show the call's real state: check it before you try again.",
     stale: "The call changed just now. Try again.",
     notAllowed: "That action is not available now.",
     left: "You left the call.",
+    // Hang up without a confirmation: the worker then sees the staff member leave (call-state.md T54, T57).
+    leftUnconfirmed: "You left the call. The hang-up was not confirmed: the caller may still be connected, and the AI receptionist takes the caller back.",
     ended: "Call ended.",
   });
   const LIVE_STATES = Object.freeze(["connecting", "connected", "ai-speaking", "ai-listening", "on-hold", "reconnecting"]);
@@ -122,13 +125,15 @@
   // answer after the limit must never connect. The room-token limit is above the worker's READ_TIMEOUT plus
   // ROUTE_DEADLINE (5 s and 10 s, agent/src/receptionist/handoff_endpoint.py), so a slow answer is rarely cut off;
   // if it is, a new Join replaces the unused admission. The grant limit is the client's bound on one join_view
-  // request (acc_call_notify.js, 20 s). followUp bounds the release and the re-read after an answered refusal.
-  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 20000, followUp: 5000 });
+  // request (acc_call_notify.js, 20 s). action covers a call action's capability and worker request together.
+  // followUp bounds the release and the re-read after an answered refusal.
+  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 20000, followUp: 5000, action: 20000 });
   // The envelope code of a not-live escalation (desk-methods.md; server: handoff.py, class CallNotLive). Only this
   // code from request_grant takes the quiet path. The desk test reads the server's value, so the two cannot drift.
   const NOT_LIVE_CODE = "conflict";
   const CANCELLED = "cancelled"; // a Join wait ended by leave or destroy
-  const TIMEOUT = "timeout"; // a Join wait reached its limit
+  const TIMEOUT = "timeout"; // a Join or a call action reached its limit
+  const UNCONFIRMED = "unconfirmed"; // the server could not be reached, or gave no clear answer
 
   const isObject = (value) => value !== null && typeof value === "object";
   const errText = (err) => String((err && err.message) || "failed").slice(0, 200);
@@ -319,7 +324,7 @@
       try {
         message = await options.frappeCall(method, args || {}, httpMethod || "POST");
       } catch (err) {
-        throw coded(TEXT.unreachable, refusalCode(err));
+        throw coded(TEXT.unreachable, refusalCode(err) || UNCONFIRMED);
       }
       if (!isObject(message) || message.status !== "ok") throw coded(TEXT.notAvailable, refusalCode(message));
       return message.data;
@@ -339,7 +344,7 @@
           body: JSON.stringify(body),
         });
       } catch {
-        throw new Error(failure);
+        throw coded(failure, UNCONFIRMED);
       }
       let reply = null;
       try {
@@ -366,7 +371,7 @@
       const code = isObject(r.body) && typeof r.body.error === "string" ? r.body.error : "";
       if (code === "stale_epoch") throw new Error(TEXT.stale);
       if (code === "action_not_allowed" || code === "hold_window_exhausted" || code === "call_ended") throw new Error(TEXT.notAllowed);
-      throw new Error(TEXT.actionRelay);
+      throw coded(TEXT.actionRelay, UNCONFIRMED);
     }
 
     // ---- metadata (the epoch and the clock come from the document of the applied epoch only) -----
@@ -473,6 +478,7 @@
       refs.returnToAi.disabled = busy;
       refs.hangUp.hidden = !inAdmission;
       refs.hangUp.disabled = busy;
+      refs.hangUpYes.disabled = busy;
       if (!inAdmission) refs.hangUpConfirm.hidden = true;
 
       // Never hidden while a Join is under way or the call is live, whatever join_view answered: the controls
@@ -673,6 +679,7 @@
         refs.startAudio.hidden = Boolean(event && event.canPlayback);
       });
       call.on("ended", () => {
+        endAction(); // an action still pending is about the call that has just ended
         releaseGrant();
         canPublish = false;
         endText = TEXT.ended;
@@ -758,7 +765,7 @@
     // Leave before admission completes, or after it: the core hangs up locally and the grant is released.
     // The disconnect may still be running when the staff member joins again: from then on nothing here is about
     // the panel's current call, so its grant and its text are not touched.
-    async function leave() {
+    async function leave(text = TEXT.left) {
       const seq = joinSeq;
       try {
         if (call) {
@@ -775,7 +782,7 @@
           await releaseGrant();
         }
         if (seq === joinSeq) {
-          endText = TEXT.left;
+          endText = text;
           setError(null);
         }
         render();
@@ -804,34 +811,50 @@
 
     // One capability per request: issued for the action and the epoch the panel last applied, posted once,
     // then dropped. The server decides; the room metadata (not this click) changes the labels.
-    async function requestCapability(action) {
+    // wanted() is false once the action's limit has passed or its call has ended: a capability that arrives after
+    // that is dropped, so a late action can never take effect.
+    async function requestCapability(action, wanted) {
       if (!Number.isInteger(call.epoch)) throw new Error(TEXT.notAvailable);
       const data = await serverCall(METHODS.ISSUE_CAPABILITY, { ticket_id: ticketId, action, epoch: call.epoch }, "POST");
       let token = isObject(data) ? data.capability : null;
       if (typeof token !== "string" || token === "") throw new Error(TEXT.notAvailable);
       try {
-        await postCallAction(token);
+        if (wanted()) await postCallAction(token);
       } finally {
         token = null;
         data.capability = null;
       }
     }
 
+    // One action at a time, with one limit for its two requests. The outcome: "accepted", "refused",
+    // "unconfirmed" (no answer in time, or no clear one), or "ended" (its call ended meanwhile). Nothing that
+    // arrives after the outcome is used.
+    let endAction = () => {}; // ends the pending action, if there is one
     async function runAction(action) {
+      if (busy) return "refused";
       setError(null);
       if (!config || !call) {
         setError(TEXT.notAvailable);
-        return false;
+        return "refused";
       }
       busy = true;
       render();
+      let open = true;
+      const callEnded = new Promise((resolve, reject) => {
+        endAction = () => reject(coded("", CANCELLED));
+      });
       try {
-        await requestCapability(action);
-        return true;
+        const work = requestCapability(action, () => open);
+        await bounded(Promise.race([work, callEnded]), WAIT_MS.action, TEXT.actionTimeout);
+        return "accepted";
       } catch (err) {
+        const code = err && err.code;
+        if (code === CANCELLED) return "ended";
         setError(errText(err));
-        return false;
+        return code === TIMEOUT || code === UNCONFIRMED ? "unconfirmed" : "refused";
       } finally {
+        open = false;
+        endAction = () => {};
         busy = false;
         render();
       }
@@ -840,8 +863,9 @@
     // Return to AI: the server must accept before the staff member leaves the room.
     async function returnToAi() {
       if (!live()) return;
-      const accepted = await runAction(ACTIONS.RETURN_TO_AI);
-      if (accepted) await leave();
+      const seq = joinSeq;
+      const outcome = await runAction(ACTIONS.RETURN_TO_AI);
+      if (seq === joinSeq && (outcome === "accepted" || outcome === "ended")) await leave();
     }
 
     function openHangUpConfirm() {
@@ -853,12 +877,14 @@
       refs.hangUpConfirm.hidden = true;
     }
 
-    // Hang up: the server is told first (best effort), then the staff side leaves the room.
+    // Hang up: the server is told first (best effort, bounded), then the staff side leaves the room, whatever the
+    // outcome. Without a confirmation the end text says so.
     async function confirmHangUp() {
       closeHangUpConfirm();
       if (!live()) return;
-      await runAction(ACTIONS.HANG_UP);
-      await leave();
+      const seq = joinSeq;
+      const outcome = await runAction(ACTIONS.HANG_UP);
+      if (seq === joinSeq) await leave(outcome === "unconfirmed" ? TEXT.leftUnconfirmed : TEXT.left);
     }
 
     function destroy() {

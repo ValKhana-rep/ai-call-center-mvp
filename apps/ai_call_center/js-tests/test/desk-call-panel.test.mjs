@@ -340,6 +340,7 @@ function setup(overrides = {}) {
       return { ok: reply.result === "ok", status: reply.result === "ok" ? 200 : 409, json: async () => reply };
     }
     if (String(url).endsWith(CALL_ACTION_PATH)) {
+      if (workerReplies.actionGate) await workerReplies.actionGate;
       const reply = workerReplies.action;
       return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
     }
@@ -1514,6 +1515,132 @@ test("a Leave that is still disconnecting never touches the next Join: its grant
   assert.equal(ctx.panel.grantHeld, true);
   assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is offered in the second call");
   assert.equal(byTestId(root, "acc-call-ended").text(), "", "no end text in the second call");
+});
+
+// ---- tests: call actions with no answer -------------------------------------------------------------------
+
+const ACTION_CASES = [
+  { name: "Hold", button: "acc-call-hold", state: "transferred" },
+  { name: "Resume", button: "acc-call-resume", state: "staff_hold" },
+  { name: "Return to AI", button: "acc-call-return-to-ai", state: "transferred" },
+];
+const inState = (state) => ({ epoch: 1, state, ...(state === "staff_hold" ? { hold: { kind: "staff" } } : {}) });
+// A new object each time: the panel clears the capability after use.
+const capability = () => ({ status: "ok", data: { capability: "CAP-LATE", expires_at: "2026-12-18T00:01:00Z", action: "hold" } });
+async function clickHangUp(root) {
+  await byTestId(root, "acc-call-hangup").click();
+  return byTestId(root, "acc-call-hangup-confirm-yes").click();
+}
+
+test("a call action with no answer ends at one limit: a message, the buttons work again, staff stay in the call, no retry", async () => {
+  for (const step of ["capability", "worker"]) {
+    for (const c of ACTION_CASES) {
+      const when = `${c.name}, no answer from the ${step}`;
+      const gate = deferred();
+      const ctx = setup(step === "capability" ? { routes: { ISSUE: () => gate.promise } } : {});
+      if (step === "worker") ctx.workerReplies.actionGate = gate.promise;
+      const root = await joinCall(ctx, inState(c.state));
+      byTestId(root, c.button).click();
+      await settle();
+      assert.equal(byTestId(root, "acc-call-hangup").disabled, true, `${when}: busy`);
+      advance(ctx, WAIT_MS.action);
+      await settle();
+      assert.equal(byTestId(root, "acc-call-hangup").disabled, false, `${when}: Hang up works again`);
+      assert.equal(byTestId(root, c.button).disabled, false, `${when}: the button works again`);
+      assert.match(byTestId(root, "acc-call-error").text(), /did not answer/, when);
+      const posts = postsTo(ctx, CALL_ACTION_PATH).length;
+      // The late answer: nothing is sent to the worker, no message, no state change.
+      const text = byTestId(root, "acc-call-error").text();
+      gate.resolve(capability());
+      await settle();
+      assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, posts, `${when}: a late capability is not used`);
+      assert.equal(byTestId(root, "acc-call-error").text(), text, `${when}: no new message`);
+      assert.equal(ctx.panel.inCall, true, `${when}: still in the call`);
+      assert.equal(ctx.panel.grantHeld, true, when);
+      assert.equal(callsTo(ctx, M.ISSUE).length, 1, `${when}: no retry`);
+    }
+  }
+});
+
+test("the limit covers the capability and the worker request together", async () => {
+  const capabilityGate = deferred();
+  const ctx = setup({ routes: { ISSUE: () => capabilityGate.promise } });
+  ctx.workerReplies.actionGate = deferred().promise;
+  const root = await joinCall(ctx, inState("transferred"));
+  byTestId(root, "acc-call-hold").click();
+  await settle();
+  advance(ctx, WAIT_MS.action - 1);
+  capabilityGate.resolve(capability());
+  await settle();
+  assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, 1);
+  advance(ctx, 1);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hold").disabled, false);
+});
+
+test("Hang up that is not confirmed (no answer, or no server) leaves locally once and says that the caller may still be connected", async () => {
+  const cases = {
+    "no answer": { ISSUE: () => deferred().promise },
+    "server unreachable": { ISSUE: () => Promise.reject(new Error("offline")) },
+  };
+  for (const [when, routes] of Object.entries(cases)) {
+    const ctx = setup({ routes });
+    const root = await joinCall(ctx, inState("transferred"));
+    const click = clickHangUp(root);
+    await settle();
+    advance(ctx, WAIT_MS.action);
+    await click;
+    assert.equal(ctx.panel.inCall, false, `${when}: staff have left`);
+    assert.equal(lastRoom().calls.filter((c) => c[0] === "disconnect").length, 1, `${when}: one disconnect`);
+    assert.equal(callsTo(ctx, M.RELEASE).length, 1, `${when}: one release`);
+    const text = byTestId(root, "acc-call-ended").text();
+    assert.match(text, /You left the call/, when);
+    assert.match(text, /caller may still be connected/, when);
+  }
+});
+
+test("a late answer of an old call's action never touches a newer Join", async () => {
+  for (const action of ["hang up", "return to AI"]) {
+    const late = deferred();
+    let issues = 0;
+    let grants = 0;
+    const ctx = setup({
+      routes: { ISSUE: () => (++issues === 1 ? late.promise : capability()), GRANT: () => grantEnvelope(`GRANT-${(grants += 1)}`) },
+    });
+    const root = await joinCall(ctx, inState("transferred"));
+    const click = action === "hang up" ? clickHangUp(root) : byTestId(root, "acc-call-return-to-ai").click();
+    await settle();
+    // The call ends from the other side while the action is pending: Join is usable at once.
+    lastRoom().emit(EVENTS.Disconnected, "server");
+    await settle();
+    await byTestId(root, "acc-call-join").click();
+    await settle();
+    assert.equal(ctx.panel.inCall, true, `${action}: the second call is connected`);
+    const released = callsTo(ctx, M.RELEASE).length;
+    const posts = postsTo(ctx, CALL_ACTION_PATH).length;
+    late.resolve(capability());
+    advance(ctx, WAIT_MS.action);
+    await click;
+    await settle();
+    assert.equal(ctx.panel.inCall, true, `${action}: still in the second call`);
+    assert.equal(ctx.panel.grantHeld, true, action);
+    assert.equal(callsTo(ctx, M.RELEASE).length, released, `${action}: the second grant is kept`);
+    assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, posts, `${action}: nothing is sent for the old call`);
+    assert.equal(byTestId(root, "acc-call-error").hidden, true, `${action}: no message in the new call`);
+    assert.equal(byTestId(root, "acc-call-ended").text(), "", action);
+  }
+});
+
+test("one action at a time: the hang-up confirmation cannot start a second one while an action is pending", async () => {
+  const ctx = setup({ routes: { ISSUE: () => deferred().promise } });
+  const root = await joinCall(ctx, inState("transferred"));
+  await byTestId(root, "acc-call-hangup").click();
+  byTestId(root, "acc-call-return-to-ai").click();
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hangup-confirm-yes").disabled, true);
+  advance(ctx, WAIT_MS.action);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hangup-confirm-yes").disabled, false);
 });
 
 test("no wait timer is left running after a join, a leave or a destroy", async () => {
