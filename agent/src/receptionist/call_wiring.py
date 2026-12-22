@@ -806,7 +806,11 @@ def build_effects(
         delay, cap = retry_ms
         while True:
             try:
-                outcome = await trusted.call(method, params, idempotency_key=key)
+                # One send per check (condition h, S1-4c F1): the client's own transport retry
+                # would send after the window closed or the escalation closed. This loop owns them.
+                outcome = await trusted.call(
+                    method, params, idempotency_key=key, max_attempts=1
+                )
             except Exception as exc:
                 logger.warning("keyed write not confirmed (%s)", type(exc).__name__)
                 outcome = None
