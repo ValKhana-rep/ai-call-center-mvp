@@ -643,9 +643,10 @@ def redact_contact_strict(text: str) -> tuple[str, int]:
 # ``redact_transcript`` is applied to every transcript line before storage, in this order (each step is a fixed
 # placeholder ``[redacted:<kind>]`` that holds no digit, no ``@`` and no digit word, so the result is idempotent):
 #
-# 1. code - any 6-unit window of a digit or digit-word run, normalised to digits, whose HMAC equals an issued
-#    verification code's stored ``code_hash`` (``code_secrets``: ``(code_salt, code_hash)`` pairs, ``pepper`` as the
-#    HMAC key; the message format is ``verification.code_hash``'s, pinned by a test). The plain code is never stored.
+# 1. code - any 6-unit window of a digit or digit-word run (commas join units in this step only), normalised
+#    to digits, whose HMAC equals an issued verification code's stored ``code_hash`` (``code_secrets``:
+#    ``(code_salt, code_hash)`` pairs, ``pepper`` as the HMAC key; the message format is
+#    ``verification.code_hash``'s, pinned by a test). The plain code is never stored.
 # 2. booking - the exact references of this session (``exact_refs``, case-insensitive), then the booking pattern.
 # 3. card - a 13-19 digit run (single space or dash separators) that passes the Luhn check.
 # 4. floor - ``redact()``'s rules (e-mail, secret keyword values, tokens, 4+ digit runs), then ``redact_contact``.
@@ -656,6 +657,10 @@ TRANSCRIPT_FLOOR_PASSES = 8
 _CODE_MESSAGE = "ai-verification-code:v1:{salt}:{code}"  # verification.code_hash's message (pinned by a test)
 _BOOKING_REF = re.compile(r"\b[A-Z]{2,6}(?:-[A-Z0-9]{2,6})*-\d{3,}\b")
 _CARD_RUN = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+# The code step only: a code read out as a list ("4, 8, 1, 5, 1, 6", "481, 516"). Commas join units here
+# and nowhere else (the floor, phone and number rules keep ``_SEP``/``_RUN``, so "1,200" stays a price).
+_CODE_SEP = rf"(?:{_SEP}|,)"
+_CODE_RUN = re.compile(rf"[+(]{{0,2}}(?:{_UNIT.pattern})(?:{_CODE_SEP}*(?:{_UNIT.pattern}))*")
 _WORD_DIGITS = {
 	"zero": "0",
 	"one": "1",
@@ -716,7 +721,7 @@ def _splice(text: str, spans: list[tuple[int, int]], placeholder: str) -> tuple[
 
 def _code_spans(text: str, secrets: tuple[tuple[str, str], ...], pepper: bytes) -> list[tuple[int, int]]:
 	spans: list[tuple[int, int]] = []
-	for run in _RUN.finditer(text):
+	for run in _CODE_RUN.finditer(text):
 		units = [
 			(run.start() + unit.start(), run.start() + unit.end(), _unit_digit(unit.group(0)))
 			for unit in _UNIT.finditer(run.group(0))
@@ -765,8 +770,11 @@ def redact_transcript(
 	exact_refs: tuple[str, ...] | list[str] = (),
 	pepper: bytes = b"",
 ) -> tuple[str, int]:
-	"""Redact one transcript line: ``(redacted text, number of replacements)``. Linear in ``len(text)`` (the code step is bounded by
-	the number of 6-unit windows); see the section comment for the order."""
+	"""Redact one transcript line: ``(redacted text, number of replacements)``.
+
+	Linear in ``len(text)`` times the number of issued codes loaded for the session (``code_secrets``):
+	the code step checks each 6-unit window against every issued code hash. See the section comment for
+	the order."""
 	total = 0
 	secrets = tuple((str(salt), str(digest)) for salt, digest in code_secrets)
 	if secrets:

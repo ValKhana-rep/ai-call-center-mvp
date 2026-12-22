@@ -297,6 +297,20 @@ class TestTranscriptRecord(TranscriptTestCase):
 		self.assertIn("<script>alert(1)</script>", row.segments)  # plain text: no HTML escaping
 		self.assertNotIn("&lt;", row.segments)
 
+	def test_comma_listed_code_masked_by_the_server(self) -> None:
+		session_id, session = self.session()
+		challenge = self.challenge(session, self.email)
+		code = self.code_for(challenge)
+		listed = ", ".join(code)
+		self.recorded(session, segments=self.segments(("guest", f"list {listed} or {code[:3]}, {code[3:]}")))
+		row = self.transcript_of(session_id)
+		stored = json.loads(row.segments)
+		# Both renderings are masked by the code step itself, not left to the digit floor.
+		self.assertEqual(stored[0]["text"], "list [redacted:code] or [redacted:code]")
+		for raw in (listed, f"{code[:3]}, {code[3:]}"):
+			with self.subTest(raw=raw):
+				self.assertNotIn(raw, row.segments)
+
 	def test_no_text_in_operation_or_action_log(self) -> None:
 		session_id, session = self.session()
 		marker = "quokkaplan"  # letters only: redaction leaves it alone

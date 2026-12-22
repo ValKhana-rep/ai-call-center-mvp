@@ -129,6 +129,20 @@ def perm_rows(doctype: str) -> list[tuple]:
 	return sorted(tuple(r[k] if k == "role" else int(r[k] or 0) for k in PERM_KEYS) for r in rows)
 
 
+# A report's measured run time ("execution_time": 0.0046) is neither request nor record data, and its digits
+# can equal a 4-digit ticket name (P-150). Only these keys are dropped before a raw-body name search.
+TIMING_KEYS = frozenset({"execution_time"})
+
+
+def without_timing(node: Any) -> Any:
+	"""``node`` with every TIMING_KEYS entry removed from every dict, however deeply nested."""
+	if isinstance(node, dict):
+		return {key: without_timing(value) for key, value in node.items() if key not in TIMING_KEYS}
+	if isinstance(node, list):
+		return [without_timing(value) for value in node]
+	return node
+
+
 class QuietResidue(Residue):
 	"""``Residue`` whose users never get an e-mail from Frappe's notification machinery.
 
@@ -1640,8 +1654,9 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 			# Digit-boundary match on the serialized body: a 4-digit name must not match inside a longer number
 			# ("...650034" in the summary timestamp). count_name_leaks is not used here: it also counts numbers
 			# equal to the name, and the queue columns carry widths (90, 100, ...) that equal ticket names such as
-			# "0090".
-			text = json.dumps(queue.body, default=str)
+			# "0090". The whole body is still searched (message, columns, result, report_summary); only the
+			# timing keys are dropped, since a run time such as 0.0046 would match ticket "0046" (P-150).
+			text = json.dumps(without_timing(queue.body), default=str)
 			self.assertIsNone(re.search(rf"(?<![0-9]){re.escape(ticket['name'])}(?![0-9])", text), text)
 
 	def test_x07_native_paths_still_read_nothing_without_hd_agent(self) -> None:
