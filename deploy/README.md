@@ -518,3 +518,9 @@ Enforce only after `$remote_addr` is shown to be the real client. If it is a pro
 2. If it is that client's address, nothing needs to change.
 3. If it is the address of the proxy or gateway in front of nginx, set `UPSTREAM_REAL_IP_ADDRESS` in the environment file to that address (or the narrowest range that holds it), keep `UPSTREAM_REAL_IP_HEADER` as the header that proxy sets (default `X-Forwarded-For`), and recreate `frontend`. With more than one trusted proxy, also set `UPSTREAM_REAL_IP_RECURSIVE=on`. Trust only a proxy that sets or appends that header itself.
 4. Repeat step 1, then send a request with a made-up `X-Forwarded-For` value: the log must still show the real address.
+
+### Own `add_header` in a location
+
+nginx drops the inherited `add_header` lines in any block that has its own. A location that adds a header must also `include /etc/nginx/snippets/security_headers.conf;`, or its responses lose the headers above. The image build checks this on the rendered server template: its only such location (the attachment rule for `/files/`) includes the snippet, and the pages under `/azure-haven/` are served by locations that inherit it.
+
+The build cannot see what is added on a host. **The Hub's hand-added `^~ /azure-haven/` location is Hub-only: it must include `security_headers.conf`.** The same applies to a bind-mounted template copy. After a change, check the response headers of a page under `/azure-haven/` and of an uploaded `/files/` file.

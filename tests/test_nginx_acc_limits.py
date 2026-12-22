@@ -143,3 +143,60 @@ def test_entrypoint_enforces_only_on_off(tmp_path: Path, value: str | None, mode
     bash = shutil.which("bash") or "/bin/bash"
     subprocess.run([bash, str(WRAPPER)], env=env, check=True, timeout=60)  # noqa: S603
     assert mode_file.read_text(encoding="utf-8") == f"limit_req_dry_run {mode};\n"
+
+
+def _include_check() -> str:
+    """The awk program the image build runs on the rendered server template."""
+    text = CONTAINERFILE.read_text(encoding="utf-8").replace("\\\n", "")
+    return text.split("awk '", 1)[1].split("' /etc/nginx/conf.d/zz-acc-check.conf;", 1)[0]
+
+
+def test_containerfile_checks_the_rendered_server_template() -> None:
+    text = CONTAINERFILE.read_text(encoding="utf-8")
+    render = text.index("< /templates/nginx/frappe.conf.template > /etc/nginx/conf.d/zz-acc-check")
+    test = text.index("    nginx -t; \\\n")
+    check = text.index("END { exit bad }' /etc/nginx/conf.d/zz-acc-check.conf;")
+    assert render < test < check < text.index("rm /etc/nginx/conf.d/zz-acc-check.conf;")
+    # The check is not vacuous: the template's /files/ location (own add_header) has to be there.
+    assert "grep -c '^[[:space:]]*location ~ \\^/files/' /etc/nginx/conf.d/zz-acc-check" in text
+
+
+SNIPPET = "include /etc/nginx/snippets/security_headers.conf;"
+# The shape of the pinned frappe_docker server template: inherited headers at server level and one
+# nested /files/ location with its own add_header.
+SERVER = """server {{
+    {server}
+    location @webserver {{
+        proxy_pass http://backend-server;
+    }}
+    location / {{
+        location ~ ^/files/.*.(htm|html|svg|xml) {{
+            {files}
+            add_header Content-disposition "attachment";
+        }}
+    }}
+    {extra}
+}}
+"""
+
+
+@pytest.mark.skipif(shutil.which("awk") is None, reason="awk is required")
+@pytest.mark.parametrize(
+    ("server", "files", "extra", "passes"),
+    [
+        (SNIPPET, SNIPPET, "", True),
+        ("", SNIPPET, "", False),
+        (SNIPPET, "", "", False),
+        (SNIPPET, SNIPPET, "location ^~ /azure-haven/ {\n add_header Cache-Control x;\n }", False),
+    ],
+)
+def test_include_check_rejects_dropped_headers(
+    tmp_path: Path, server: str, files: str, extra: str, passes: bool
+) -> None:
+    conf = tmp_path / "rendered.conf"
+    conf.write_text(SERVER.format(server=server, files=files, extra=extra), encoding="utf-8")
+    awk = shutil.which("awk") or "/usr/bin/awk"
+    result = subprocess.run(  # noqa: S603
+        [awk, _include_check(), str(conf)], check=False, capture_output=True, timeout=60
+    )
+    assert (result.returncode == 0) is passes, result.stdout
