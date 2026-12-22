@@ -301,3 +301,34 @@ async def test_the_factory_attaches_the_spend_guard_to_every_session(
     assert attached == [first, second]
     # A closed session's open generations are charged (guard.session_closed).
     assert "close" in subscribed
+
+
+async def test_with_handoff_off_the_call_makes_no_calls_set_call_live(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handoff is off by default (the probe's settings have handoff=None): no gate, no warm
+    transfer, so the T10 activation and the clear never reach Frappe."""
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    seen: dict[str, Any] = {}
+    real_effects = call_wiring.build_effects
+    requests: list[str] = []
+
+    def record_effects(**kwargs: Any) -> Any:
+        trusted = kwargs["trusted"]
+
+        async def call(method: str, params: Any = None, **options: Any) -> None:
+            requests.append(method)
+
+        trusted.call = call  # the worker's trusted client: every request is recorded
+        seen["escalations"] = kwargs["escalations"]
+        seen["effects"] = real_effects(**kwargs)
+        return seen["effects"]
+
+    monkeypatch.setattr(agent, "build_effects", record_effects)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert seen["escalations"].entries() == []
+    await seen["effects"]["frappe.call_live_set"]("frappe.call_live_set")
+    await seen["effects"]["frappe.call_live_clear"]("frappe.call_live_clear")
+    assert "calls.set_call_live" not in requests
+    assert requests == []

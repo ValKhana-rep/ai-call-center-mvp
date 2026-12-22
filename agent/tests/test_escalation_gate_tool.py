@@ -19,7 +19,7 @@ class _Gate:
     def __init__(self, *, at_cap: bool) -> None:
         self._at_cap = at_cap
         self.capped_calls = 0
-        self.escalated_with: list[int | None] = []
+        self.escalated_with: list[tuple[str | None, int | None, int | None]] = []
 
     def at_cap(self) -> bool:
         return self._at_cap
@@ -27,8 +27,8 @@ class _Gate:
     async def capped(self) -> None:
         self.capped_calls += 1
 
-    async def escalated(self, recipients: int | None) -> None:
-        self.escalated_with.append(recipients)
+    async def escalated(self, ticket_id: str | None, n: int | None, recipients: int | None) -> None:
+        self.escalated_with.append((ticket_id, n, recipients))
 
 
 def _agent(gate: _Gate) -> Receptionist:
@@ -100,10 +100,17 @@ class _Committed:
 
 @pytest.mark.parametrize(
     ("live", "expected"),
-    [({"live_recipients": 3}, [3]), ({"live_recipients": "2"}, [None]), ({}, [None])],
+    [
+        ({"n": 1, "live_recipients": 3}, [("ticket-1", 1, 3)]),
+        ({"n": 2, "live_recipients": "2"}, [("ticket-1", 2, None)]),
+        ({"live_recipients": 1}, [("ticket-1", None, 1)]),
+        ({"n": "2", "live_recipients": 2}, [("ticket-1", None, 2)]),
+        ({"n": True}, [("ticket-1", None, None)]),
+        ({}, [("ticket-1", None, None)]),
+    ],
 )
-async def test_a_committed_warm_transfer_reports_the_parsed_recipients_to_the_gate(
-    live: dict[str, Any], expected: list[int | None]
+async def test_a_committed_warm_transfer_reports_the_server_n_and_recipients_to_the_gate(
+    live: dict[str, Any], expected: list[tuple[str | None, int | None, int | None]]
 ) -> None:
     gate = _Gate(at_cap=False)
     client = _Committed({"ticket_id": "ticket-1", "handoff_status": "queued", **live})

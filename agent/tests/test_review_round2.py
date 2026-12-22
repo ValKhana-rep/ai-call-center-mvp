@@ -69,7 +69,8 @@ async def test_f1_the_server_refuses_a_grant_for_anything_but_a_warm_transfer(
 ) -> None:
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate(request_type)
-        envelope = await staff_post(site, STAFF_USER, REQUEST_GRANT, {"ticket_id": ticket})
+        body = {"ticket_id": ticket, "call_key": "acc-call-x", "n": 1}
+        envelope = await staff_post(site, STAFF_USER, REQUEST_GRANT, body)
         assert envelope["status"] != "ok" and envelope["code"] == "policy_refused"
         assert site.grants == {}  # no grant, no token
 
@@ -83,6 +84,7 @@ async def test_f1_the_worker_still_refuses_when_the_server_would_validate_anyway
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(contract_fake, "_live_transfer", lambda ticket: True)
+    monkeypatch.setattr(contract_fake, "_join_eligible", lambda *args: True)
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate(request_type)
         token = await request_grant(site, ticket)  # the (forced) server issues it

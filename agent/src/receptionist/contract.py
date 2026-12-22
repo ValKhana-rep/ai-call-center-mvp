@@ -95,6 +95,15 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         MethodSpec("handoff.list_pending", "GET", keyed=False),
         MethodSpec("handoff.validate", "POST", keyed=False),
         MethodSpec("handoff.complete", "POST", keyed=True),
+        # S1-4c (docs/12 §2.1; desk-methods.md §1-§4): trusted runtime only, bound session, keyed.
+        # `calls.set_call_live` activates or clears one escalation (T10 and finalization). The
+        # other five are published for the later S1-4c slices (notifications, call logs).
+        MethodSpec("calls.set_call_live", "POST", keyed=True),
+        MethodSpec("calls.start_call_log", "POST", keyed=True),
+        MethodSpec("calls.end_call_log", "POST", keyed=True),
+        MethodSpec("call_notify.renotify", "POST", keyed=True),
+        MethodSpec("call_notify.mark_unanswered", "POST", keyed=True),
+        MethodSpec("handoff.reset_after_recovery", "POST", keyed=True),
     )
 }
 
@@ -113,6 +122,12 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
         "handoff.list_pending",
         "handoff.validate",
         "handoff.complete",
+        "calls.set_call_live",
+        "calls.start_call_log",
+        "calls.end_call_log",
+        "call_notify.renotify",
+        "call_notify.mark_unanswered",
+        "handoff.reset_after_recovery",
     }
 )
 # Response fields that carry a credential or a one-time code; the client wraps them in
@@ -216,6 +231,14 @@ ERROR_CODES: Final[dict[str, ErrorCode]] = {
         "The appointment changed since it was last checked. Nothing was changed. "
         "Tell the caller the booking changed and offer to start again with staff. "
         "A fresh proposal and confirmation are required.",
+    ),
+    # S1-4c: `handoff.request_grant` for an escalation that is not join-eligible (the server's
+    # `call_not_live` is audited only). Not a settling code: a grant is never issued by it.
+    "conflict": ErrorCode(
+        409,
+        "rejected",
+        False,
+        "That escalation is not live for joining. Nothing was changed.",
     ),
 }
 

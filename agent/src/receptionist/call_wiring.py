@@ -23,6 +23,7 @@ from receptionist.call_events import CALL_ENDED_EVENT, CallEventRecorder
 from receptionist.call_state import CallStateMachine, Event, Refused, Transition
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.room_adapter import EffectHandler
+from receptionist.supervisor import FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS
 
 logger = logging.getLogger("receptionist.call_wiring")
 
@@ -160,12 +161,75 @@ class CurrentSession:
         return push
 
 
+# S1-4c: the Frappe activation of a committed warm transfer (T10) and its clear (finalization).
+CALL_LIVE_METHOD: Final = "calls.set_call_live"
+# The T10 room-metadata epoch must be written within this window, or the call does not activate.
+METADATA_CONFIRM_MS: Final = 2_000
+# The activation retries with the same key: the first pause, doubling up to the cap.
+ACTIVATION_RETRY_MS: Final = (FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS)
+
+
+@dataclass
+class EscalationEntry:
+    """One warm transfer this call committed: its ticket and the server's escalation number ``n``.
+
+    ``sent`` is set just before the activation's first request, so an answer that never came back
+    still counts: the clear then sends the ``-off`` key for it. ``live_on`` is set only by a
+    committed activation that the clear did not overtake. ``closing`` stops every further
+    activation request, and ``live_off`` is set once the clear has settled."""
+
+    ticket_id: str
+    n: int
+    sent: bool = False
+    live_on: bool = False
+    closing: bool = False
+    live_off: bool = False
+
+
+class EscalationMap:
+    """The call's committed escalations, one entry each, in order (memory only, no caller data).
+    An entry is filled from the trusted ``ticket.escalate`` result only: its ``n`` is the server's,
+    which counts committed warm transfers and can differ from the machine's own count."""
+
+    def __init__(self) -> None:
+        self._entries: list[EscalationEntry] = []
+        self._current: EscalationEntry | None = None
+
+    def record(self, ticket_id: str, n: int) -> EscalationEntry:
+        entry = EscalationEntry(ticket_id=ticket_id, n=n)
+        self._entries.append(entry)
+        self._current = entry
+        return entry
+
+    def current(self) -> EscalationEntry | None:
+        """The latest escalation, the one a join would act on, or ``None``."""
+        return self._current
+
+    def forget_current(self) -> None:
+        """The latest escalation is no longer the call's current one; its entry is kept."""
+        self._current = None
+
+    def entries(self) -> list[EscalationEntry]:
+        return list(self._entries)
+
+
+def _closed(entry: EscalationEntry) -> bool:
+    """The clear has begun for this entry: no further activation request is sent for it."""
+    return entry.closing or entry.live_off
+
+
+def _unsettled(outcome: Any) -> bool:
+    """A Frappe answer that does not yet settle a keyed write: retry it with the same key."""
+    return bool(outcome.status in ("pending", "unknown") or outcome.retryable)
+
+
 class SupervisorEscalationGate:
     """The live-escalation gate over the call supervisor and the room ports (S1-4b)."""
 
-    def __init__(self, supervisor: Any, ports: Any) -> None:
+    def __init__(self, supervisor: Any, ports: Any, escalations: EscalationMap) -> None:
         self._supervisor = supervisor
         self._ports = ports
+        self._escalations = escalations
 
     def at_cap(self) -> bool:
         ctx = self._supervisor.machine.ctx
@@ -175,7 +239,15 @@ class SupervisorEscalationGate:
     async def capped(self) -> None:
         await self._supervisor.escalate(live=True, recipients=None)
 
-    async def escalated(self, recipients: int | None) -> None:
+    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> None:
+        """A committed warm transfer. Its entry is recorded before the machine sees the escalation,
+        because the machine's T10 effect activates the entry. Without a valid ``n`` nothing is
+        recorded, and the activation audits ``call_live.no_escalation``."""
+        if n is not None:
+            self._escalations.record(ticket_id, n)
+        else:
+            # The latest entry is not this escalation: T10 must not activate the earlier one.
+            self._escalations.forget_current()
         result = await self._supervisor.escalate(live=True, recipients=recipients)
         if isinstance(result, Refused):
             self._ports.audit("escalation.not_live")
@@ -470,12 +542,19 @@ def build_effects(
     audit: Callable[[str], None],
     silence: SilenceKeepalive,
     transcript: Any,
+    trusted: Any,
+    escalations: EscalationMap,
+    tasks: set[asyncio.Task[Any]] | None = None,
+    retry_ms: tuple[int, int] = ACTIVATION_RETRY_MS,
+    metadata_confirm_ms: int = METADATA_CONFIRM_MS,
 ) -> dict[str, EffectHandler]:
     """The handlers of the call's effects, keyed by effect head (call_wiring section 5.3). Effects
     with no worker client are not registered: the adapter audits them as ``effect.unhandled``.
     The transcript write (S1-8w) raises to ask for a retry; the finalizer retries it before the
-    end session, so it is not wrapped."""
+    end session, so it is not wrapped. The activation runs as a tracked task (``tasks``) and never
+    blocks the serial queue; the clear raises only to the finalizer, which retries it."""
     keepalive_warned = False
+    activations: set[asyncio.Task[Any]] = set() if tasks is None else tasks
 
     async def ai_hold(name: str) -> None:
         nonlocal keepalive_warned
@@ -532,7 +611,86 @@ def build_effects(
     async def ai_say(name: str) -> None:
         await speaker(name)
 
+    async def activate(entry: EscalationEntry, epoch: int) -> None:
+        """Activate ``entry`` once the T10 metadata of ``epoch`` is written. The same key is sent
+        until a committed answer, a terminal refusal, a closed entry or an ended call; a failure
+        is audited by name and never ends the call."""
+        try:
+            if not await supervisor.metadata_written(epoch, metadata_confirm_ms):
+                audit("call_live.metadata_unconfirmed")
+                return
+            key = f"live-{binding.call_key}-{entry.n}-on"
+            params = {"ticket_id": entry.ticket_id, "live": True, "n": entry.n, "epoch": epoch}
+            delay, cap = retry_ms
+            while not _closed(entry) and not supervisor.machine.ended:
+                entry.sent = True  # set before the request: an unanswered -on is cleared with -off
+                try:
+                    outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
+                except Exception as exc:
+                    logger.warning("call live not confirmed (%s)", type(exc).__name__)
+                    outcome = None
+                if outcome is not None:
+                    if _closed(entry):
+                        return  # a late answer after the clear reopens nothing
+                    if outcome.status == "committed":
+                        if outcome.data.get("changed") is True and outcome.data.get("live") is True:
+                            entry.live_on = True
+                        else:
+                            audit("call_live.refused")  # committed no-op: closed, superseded, ...
+                        return
+                    if not _unsettled(outcome):
+                        audit("call_live.refused")
+                        return
+                await asyncio.sleep(delay / 1000)
+                delay = min(delay * 2, cap)
+        except Exception as exc:
+            logger.warning("call live activation failed (%s)", type(exc).__name__)
+            audit("call_live.failed")
+
+    async def call_live_set(name: str) -> None:
+        """T10: queue the activation of the latest escalation; it returns at once."""
+        del name
+        entry = escalations.current()
+        if entry is None:
+            audit("call_live.no_escalation")
+            return
+        if entry.closing:
+            return
+        # The T10 step has already incremented the epoch: this is the epoch the metadata carries.
+        spawn_tracked(activations, activate(entry, supervisor.machine.ctx.epoch))
+
+    async def call_live_clear(name: str) -> None:
+        """Finalization: clear each activated escalation not yet cleared, with its ``-off`` key.
+        Raises while an answer is unsettled, so the finalizer retries the same keys."""
+        del name
+        entries = escalations.entries()
+        for entry in entries:  # first: no entry may start or continue an activation request
+            entry.closing = True
+        unsettled = False
+        for entry in entries:
+            if not entry.sent or entry.live_off:  # never sent: nothing to clear
+                continue
+            params = {"ticket_id": entry.ticket_id, "live": False, "n": entry.n}
+            key = f"live-{binding.call_key}-{entry.n}-off"
+            try:
+                outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
+            except Exception:
+                unsettled = True
+                continue
+            if outcome.status == "committed":
+                entry.live_off = True
+            elif _unsettled(outcome):
+                unsettled = True
+            else:
+                # A terminal refusal (401, session_ended): nothing more can be sent for this call.
+                entry.live_off = True
+                audit("call_live.clear_lost")
+        if unsettled:
+            raise RuntimeError("call live clear not confirmed")
+
     return {
+        "frappe.call_live_set": call_live_set,
+        "frappe.call_live_clear": call_live_clear,
         "ai.hold": ai_hold,
         "ai.release_hold": ai_release_hold,
         "ai.say": ai_say,
