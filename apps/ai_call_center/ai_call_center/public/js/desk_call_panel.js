@@ -196,6 +196,8 @@
     let grantId = null; // the one grant this tab holds; release is bound to it
     let pageHiding = false;
     let busy = false;
+    let joinSeq = 0; // raised by every Join: a join_view answer asked for before it is out of date
+    let shown = false; // the visibility last given to the host section; null: give it again at the next render
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
     let metaCache = null; // { epoch, parsed, receivedAt } for the metadata document of the applied epoch
@@ -468,7 +470,14 @@
       refs.hangUp.disabled = busy;
       if (!inAdmission) refs.hangUpConfirm.hidden = true;
 
-      refs.element.hidden = !(callVisible() || isLive);
+      // Never hidden while a Join is under way or the call is live, whatever join_view answered: the controls
+      // (Leave above all) must stay in reach. The host section follows every change, not only a re-read.
+      const visible = callVisible() || isLive || busy;
+      refs.element.hidden = !visible;
+      if (visible !== shown) {
+        shown = visible;
+        if (typeof options.onVisibility === "function") options.onVisibility(visible);
+      }
       refs.unavailable.hidden = !(callVisible() && !config);
     }
 
@@ -485,17 +494,22 @@
     // Re-reads join_view only. Called by refresh(), by the realtime ping and by the preparing poll.
     async function refreshView() {
       if (destroyed) return;
+      const seq = joinSeq;
+      let answer;
       try {
-        view = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
+        answer = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
       } catch {
-        view = null; // not visible, not staff, or no live call: one identical answer, the panel hides
+        answer = null; // not visible, not staff, or no live call: one identical answer, the panel hides
       }
-      if (!isObject(view)) view = null;
-      if (view) {
-        refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
+      // An answer asked for before a Join that has started since is older than what the panel shows: not used.
+      if (seq === joinSeq) {
+        view = isObject(answer) ? answer : null;
+        if (view) {
+          refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
+        }
+        trackPreparing();
       }
-      trackPreparing();
-      if (typeof options.onVisibility === "function") options.onVisibility(callVisible() || live());
+      shown = null; // the Desk may have rebuilt its section: every re-read gives the visibility again
       render();
     }
 
@@ -673,6 +687,7 @@
       const target = waitingCall();
       if (!target) return;
       endText = null;
+      joinSeq += 1;
       busy = true;
       render();
       let handoffToken = null;

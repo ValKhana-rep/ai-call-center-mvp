@@ -1226,6 +1226,112 @@ test("an answered refusal does not leave Join busy when the follow-up calls get 
   assert.equal(byTestId(root, "acc-call-join").disabled, false, "Join is not busy");
 });
 
+test("the quiet conflict path does not leave Join busy when its join_view re-read gets no answer", async () => {
+  const never = deferred();
+  let views = 0;
+  const routes = {
+    JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : never.promise),
+    GRANT: () => {
+      throw Object.assign(new Error("conflict"), { responseJSON: { message: { status: "conflict", code: NOT_LIVE_CODE } } });
+    },
+  };
+  const ctx = setup({ routes });
+  const root = await mountWithView(ctx);
+  byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").disabled, true, "Join waits for the re-read");
+  advance(ctx, WAIT_MS.followUp);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "Join is not busy after the limit");
+  assert.equal(byTestId(root, "acc-call-error").hidden, true, "the path stays quiet");
+});
+
+const lastShown = (ctx) => ctx.visibility[ctx.visibility.length - 1];
+const REFUSED_VIEW = { status: "refused", data: null };
+
+test("a join_view answer from before a second Join never hides the section, during that Join or in the live call", async () => {
+  for (const when of ["during the grant wait", "in the live call"]) {
+    const oldView = deferred();
+    const secondGrant = deferred();
+    let views = 0;
+    let grants = 0;
+    const ctx = setup({
+      routes: {
+        JOIN_VIEW: () => (++views === 2 ? oldView.promise : { status: "ok", data: viewData("waiting") }),
+        GRANT: () => (++grants === 1 ? deferred().promise : secondGrant.promise),
+      },
+    });
+    const root = await mountWithView(ctx);
+    const first = byTestId(root, "acc-call-join").click();
+    advance(ctx, WAIT_MS.grant);
+    await first;
+    const second = byTestId(root, "acc-call-join").click();
+    await settle();
+    if (when === "during the grant wait") {
+      oldView.resolve(REFUSED_VIEW);
+      await settle();
+      assert.equal(root.hidden, false, `${when}: the panel is shown`);
+      assert.equal(lastShown(ctx), true, `${when}: the section is shown`);
+    }
+    secondGrant.resolve(grantEnvelope("GRANT-2"));
+    await second;
+    oldView.resolve(REFUSED_VIEW);
+    await settle();
+    assert.equal(ctx.panel.inCall, true);
+    assert.equal(root.hidden, false, `${when}: the panel is shown in the call`);
+    assert.equal(lastShown(ctx), true, `${when}: the section is shown in the call`);
+  }
+});
+
+test("Leave stays visible when a ping's join_view re-read fails while the room token is awaited", async () => {
+  const gate = deferred();
+  let views = 0;
+  const ctx = setup({ routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW) } });
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+  assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is visible");
+  gate.resolve();
+  await click;
+  assert.equal(lastShown(ctx), true, "still shown in the live call");
+});
+
+test("a ping's failed re-read while the grant is awaited hides nothing, and the live call shows the section", async () => {
+  const grant = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW), GRANT: () => grant.promise },
+  });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+  grant.resolve(grantEnvelope("GRANT-1"));
+  await click;
+  assert.equal(ctx.panel.inCall, true);
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+});
+
+test("after a refused Join whose re-read shows no call, the panel and the section hide", async () => {
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW) },
+    workerReplies: { room: { result: "refused" } },
+  });
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(root.hidden, true, "the server no longer shows a call");
+  assert.equal(lastShown(ctx), false, "the section follows");
+});
+
 test("no wait timer is left running after a join, a leave or a destroy", async () => {
   const ctx = setup();
   const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
