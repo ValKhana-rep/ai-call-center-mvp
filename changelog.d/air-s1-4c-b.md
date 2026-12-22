@@ -28,6 +28,9 @@
   `recovery.ready` once it is done (when it fails, the held session is closed and `recovery.failed`
   is raised, so two AI sessions are never in the room), so the call reaches ai_active and
   speaks its recovery line; before this, the call stayed in `ai_recovery`.
+- Security review: the activation is sent once per check of the admissions (the client's own transport
+  retry is off for it); a hold release that fails leaves the AI silent and the hold on; no reset or
+  mark is sent after the finalize window has closed during a retry pause.
 - Known window (L-60): while Frappe is unreachable at the T31 recovery, a staff member holding a grant
   from before the recovery is refused by the worker (403 `refused` on the staff page) and the reset
   waits for Frappe. See agent/README.md.

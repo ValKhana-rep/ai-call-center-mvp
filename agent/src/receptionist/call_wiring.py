@@ -711,7 +711,10 @@ def build_effects(
             while not _closed(entry) and not supervisor.machine.ended and supervisor.admitting():
                 entry.sent = True  # set before the request: an unanswered -on is cleared with -off
                 try:
-                    outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
+                    # One send per check: the client's own transport retry would skip admitting().
+                    outcome = await trusted.call(
+                        CALL_LIVE_METHOD, params, idempotency_key=key, max_attempts=1
+                    )
                 except Exception as exc:
                     logger.warning("call live not confirmed (%s)", type(exc).__name__)
                     outcome = None
@@ -804,7 +807,8 @@ def build_effects(
             if limit is not None and loop.time() + delay / 1000 >= limit:
                 return None
             await asyncio.sleep(delay / 1000)
-            if stop():
+            limit = until()  # the finalizer may have set it during the pause
+            if stop() or (limit is not None and loop.time() >= limit):
                 return None
             delay = min(delay * 2, cap)
 
