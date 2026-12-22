@@ -567,8 +567,9 @@ doc_events = {
 	"Assignment Rule": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
 }
 
-# ERPNext's Appointment controller, unchanged except that a failed native permission check is recorded
-# for the durable audit (frappe.client.bulk_update answers HTTP 200 with the refusal inside).
+# ERPNext's Appointment controller, extended by booking_guard.GuardedAppointment. The differences include the
+# permission check (refusals are audited; Agent print and email are refused, US-E1), agent assignment by
+# treatment length and the Event end. The class docstring and methods are the full list.
 # KB-TKT (docs/12 "KB article approval", OC-14): Helpdesk's HD Article controller plus the AI approval
 # policy (approve/revoke action, approval-field protection, invalidation on edit/unpublish/archive).
 override_doctype_class = {

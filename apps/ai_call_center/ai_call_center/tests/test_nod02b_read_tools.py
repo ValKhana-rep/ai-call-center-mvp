@@ -1892,3 +1892,23 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		for supplied in ({"priority": "Medium"}, {"status_category": "Open"}, {"team": "any-team"}):
 			with self.subTest(filter=supplied), self.assertRaises(frappe.PermissionError):
 				ai_team_queue.queue_rows(sup.user, supplied)
+
+
+class TestWithoutTiming(FrappeTestCase):
+	def test_drops_execution_time_at_every_depth_and_keeps_other_keys(self) -> None:
+		body = {
+			"execution_time": 0.0046,
+			"result": [{"name": "0046", "execution_time": 1}],
+			"report_summary": {"x": {"execution_time": 2, "name": "0046"}},
+		}
+		self.assertEqual(
+			without_timing(body),
+			{"result": [{"name": "0046"}], "report_summary": {"x": {"name": "0046"}}},
+		)
+
+	def test_scalars_pass_through_and_the_input_is_not_mutated(self) -> None:
+		self.assertEqual(without_timing("0046"), "0046")
+		self.assertEqual(without_timing(7), 7)
+		body = {"execution_time": 1, "name": "0046"}
+		without_timing(body)
+		self.assertEqual(body, {"execution_time": 1, "name": "0046"})

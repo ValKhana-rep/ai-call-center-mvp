@@ -147,10 +147,13 @@ class GuardedAppointment(Appointment):
 		frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
 
 	def get_free_agent(self, busy_agents: set[str]) -> str | None:
-		"""Busy means on an overlapping booking by treatment length (:meth:`_overlapping_agents`); ERPNext's own set
-		is not added, the choice itself stays native. Every open row in ERPNext's 30-minute window also overlaps by
-		real length (no treatment is shorter than 30 minutes), so the only extra rows its set adds are Unverified
-		ones. Those hold no capacity but would leave a new booking unassigned while an agent is free."""
+		"""Busy means on an overlapping booking by treatment length (:meth:`_overlapping_agents`); ERPNext's
+		own set is not added, the choice itself stays native. ERPNext's busy window is plus or minus
+		``appointment_duration`` and counts every open row, Unverified included. A row's real length is its
+		treatment (a blank one counts as ``appointment_duration``). So the only rows its set adds beyond ours
+		are Unverified ones, and only while ``appointment_duration`` is no longer than the shortest treatment
+		(30 minutes, for ``other``). Those hold no capacity but would leave a new booking unassigned while an
+		agent is free."""
 		return super().get_free_agent(self._overlapping_agents())
 
 	def reassign_if_agent_busy(self) -> None:
