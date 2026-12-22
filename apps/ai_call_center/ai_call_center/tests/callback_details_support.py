@@ -163,7 +163,8 @@ class CallbackDetailsFixtures:
 
 	def assert_logged_in(self, principal: Principal) -> None:
 		"""Positive control of a negative role test: the key works, so what the user is refused is not a 401.
-		``get_logged_user`` is open to every role here, AI service roles included (boundary allow-list)."""
+		For the users these tests pass in; ``AI Automation`` is refused ``get_logged_user``
+		(``api.automation.confine_principal``), so do not use this for it."""
 		response = http("GET", "/api/method/frappe.auth.get_logged_user", headers=principal.auth)
 		self.assertEqual((response.status, response.message), (200, principal.user), response.body)
 
@@ -224,9 +225,10 @@ class CallbackDetailsFixtures:
 		Every delete is limited to what this test created: this run's start time, or these tickets, or the test's own
 		users. The tests run one at a time, so a start time is a safe lower bound.
 
-		The whole cleanup is ONE transaction, retried from a fresh snapshot on a snapshot conflict: MariaDB 1020 ("Record
-		has changed since last read", Frappe ``QueryDeadlockError``) arrives when an AI Event Delivery worker writes the
-		same rows between this transaction's read and its delete. See :func:`retry_cleanup`."""
+		The whole cleanup is ONE transaction that starts with a rollback. A test that has read from the
+		database and then saved over HTTP (another connection) still holds the older snapshot, and a delete on
+		it fails with MariaDB 1020 ("Record has changed since last read", Frappe ``QueryDeadlockError``). The
+		leading rollback is the fix; the retry is only a safety net. See :func:`retry_cleanup`."""
 		retry_cleanup(self._clean_side_effects_once)
 
 	def _clean_side_effects_once(self) -> None:
@@ -274,10 +276,11 @@ CLEANUP_ATTEMPTS = 3
 
 
 def retry_cleanup(step) -> None:
-	"""Runs one cleanup transaction ``step``: rollback first (a fresh snapshot), commit at the end. On a snapshot
-	conflict (``QueryDeadlockError``: MariaDB 1020 or 1213) it rolls back and runs the whole step again from a fresh
-	snapshot, at most :data:`CLEANUP_ATTEMPTS` times, then lets the error propagate. Other errors are not caught. No
-	sleep: a fresh read view is what the conflict needs, and the concurrent writer has already committed."""
+	"""Runs one cleanup transaction ``step``: rollback first, commit at the end. The rollback matters: a test
+	that has read and then saved over HTTP holds an older snapshot, and deleting rows changed since then fails
+	with ``QueryDeadlockError`` (MariaDB 1020). As a safety net only, that error (or 1213) rolls back and runs
+	the whole step again, at most :data:`CLEANUP_ATTEMPTS` times, then propagates. Other errors are not
+	caught. No sleep."""
 	for attempt in range(1, CLEANUP_ATTEMPTS + 1):
 		frappe.db.rollback()
 		try:

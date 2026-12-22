@@ -647,8 +647,10 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
-		mail = {"reference_doctype": TICKET, "reference_name": ticket}
-		self.assertEqual(frappe.db.count("Email Queue", mail), 0)  # no outbound for this ticket
+		# every new row: Frappe's assignment and notification mails carry no ticket reference
+		self.assertEqual(
+			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
+		)  # no outbound
 		row = self.row(ticket)
 		self.assertEqual((row[NAME], row[NUMBER]), (CANARY_NAME, CANARY_NUMBER_STORED))
 		self.assertIsNotNone(row[SAVED_AT])
@@ -853,8 +855,10 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
-		mail = {"reference_doctype": TICKET, "reference_name": ["in", [source, target]]}
-		self.assertEqual(frappe.db.count("Email Queue", mail), 0)  # no outbound for either ticket
+		# every new row: Frappe's assignment and notification mails carry no ticket reference
+		self.assertEqual(
+			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
+		)  # no outbound
 		row = self.row(target)
 		self.assertTrue(self.empty(target))
 		self.assertEqual(
