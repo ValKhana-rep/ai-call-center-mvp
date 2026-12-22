@@ -109,17 +109,25 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 
 	# --- fixtures ------------------------------------------------------------------------------------
 
-	def contact_for(self, email: str) -> str:
-		doc = frappe.get_doc(
-			{
-				"doctype": "Contact",
-				"first_name": unique("contact"),
-				"email_ids": [{"email_id": email, "is_primary": 1}],
-			}
-		).insert(ignore_permissions=True)
-		frappe.db.commit()
-		self.tickets.contacts.append(doc.name)
-		return str(doc.name)
+	def contact_for(self, user: str) -> str:
+		"""The one Contact of ``user``. Frappe creates it when the User is saved (user.py ``on_update`` ->
+		``create_contact``), and Helpdesk ``get_user_contact`` takes ONE Contact by ``user``: a second Contact
+		for the same user could hide the customer membership. One is created only if Frappe made none."""
+		names = frappe.get_all("Contact", filters={"email_id": user}, pluck="name")
+		if not names:
+			doc = frappe.get_doc(
+				{
+					"doctype": "Contact",
+					"first_name": unique("contact"),
+					"user": user,
+					"email_ids": [{"email_id": user, "is_primary": 1}],
+				}
+			).insert(ignore_permissions=True)
+			frappe.db.commit()
+			names = [doc.name]
+		self.assertEqual(len(names), 1, names)
+		self.tickets.contacts.append(names[0])
+		return str(names[0])
 
 	def linked_customer(self, role: str) -> tuple[Any, str]:
 		"""A portal user with ``role``, linked the way Helpdesk links one. The user is created without roles and

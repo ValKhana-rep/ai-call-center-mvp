@@ -172,8 +172,8 @@ class PurgeFailed(Exception):
 
 
 def _lock_refused(exc: BaseException) -> bool:
-	"""A row lock that could not be taken at once: Frappe's QueryTimeoutError, or MariaDB 3572 (NOWAIT) raised
-	unchanged by the driver."""
+	"""A row lock that could not be taken at once. MariaDB answers NOWAIT with error 1205 (lock wait
+	timeout), which Frappe raises as QueryTimeoutError. The 3572 check (MySQL's NOWAIT code) is an extra."""
 	return isinstance(exc, frappe.QueryTimeoutError) or (bool(exc.args) and exc.args[0] == 3572)
 
 

@@ -12,7 +12,6 @@ HTTP response asserts status and code only.
 
 import hashlib
 import json
-import traceback
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -444,21 +443,28 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		tickets = [self.escalate(session) for _ in range(2)]
 		for name in tickets:
 			self._saved(name, days_ago=31)
+		failure: Exception | None = None
+		stored = ""
 		with self._fail_lock_checks(None, ValueError("ticket text must not leak")):
-			with self.assertRaises(callback_details.PurgeFailed) as raised:
-				callback_details.purge()
+			with patch.dict(frappe.local.conf, {"developer_mode": 0}):
+				try:
+					callback_details.purge()
+				except callback_details.PurgeFailed as exc:
+					failure = exc
+					# what the scheduler stores for a failed job (scheduled_job_type.py log_status)
+					stored = frappe.get_traceback(with_context=True)
 		frappe.db.commit()
+		self.assertIsNotNone(failure, "purge did not raise PurgeFailed")
 		for name in tickets:
 			self.assertFalse(self.empty(name))  # nothing was erased
-		# what Frappe stores for a failed job is the formatted traceback of the exception
-		stored = "".join(traceback.format_exception(raised.exception))
-		self.assertIsNone(raised.exception.__cause__)
-		self.assertTrue(raised.exception.__suppress_context__)
+		self.assertIsNone(failure.__cause__)
+		self.assertTrue(failure.__suppress_context__)
+		self.assertIn("PurgeFailed", stored)  # positive control: the traceback was captured
 		self.assertNotIn("ticket text must not leak", stored)
 		for name in tickets:
 			self.assertNotIn(name, stored)
 		canary_free(stored, "the stored traceback")
-		canary_free(str(raised.exception), "the exception message")
+		canary_free(str(failure), "the exception message")
 
 	def test_only_locked_tickets_do_not_raise(self) -> None:
 		session = self.new_session()

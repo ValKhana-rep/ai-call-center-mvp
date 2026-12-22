@@ -133,11 +133,13 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   and one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared` = 1, no
   ticket name, no value) are written in ONE transaction and committed together: a row exists exactly when its ticket
   was erased, and a rolled-back ticket has neither.
-  Outcomes per due ticket: erased; kept (no longer due when re-checked); locked (a `QueryTimeoutError` or MariaDB 3572:
-  skipped, a WARNING line, caught by the next run); any other failure (rolled back alone, counted). When any other
-  failure happened, one ERROR line is written with the counts and the exception class name only. When tickets were
-  due and NONE was erased, the job raises `PurgeFailed` (no cause, no ticket name, no value in the message), so the
-  scheduler marks the run Failed; a locked-only run does not raise. Log lines carry no ticket name and no value.
+  Outcomes per due ticket: erased; kept (no longer due when re-checked); locked (MariaDB answers `NOWAIT` with error
+  1205, raised by Frappe as `QueryTimeoutError`: skipped, a WARNING line, caught by the next run); any other failure
+  (rolled back alone, counted). When any other failure happened, one ERROR line is written with the counts and the
+  exception class name only. When tickets were due and NONE was erased, the job raises `PurgeFailed` (no cause, no
+  ticket name, no value in the message), so the scheduler marks the run Failed; a locked-only run does not raise. Log
+  lines carry no ticket name and no value. With developer mode on, the stored error of a failed run also holds local
+  variables, so ticket numbers (never a name or number of a caller) appear in it.
 
 | Check | Where | Test |
 |---|---|---|
