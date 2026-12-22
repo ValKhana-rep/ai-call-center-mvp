@@ -13,9 +13,9 @@ from typing import Any
 import httpx2
 import pytest
 
+from receptionist.agent import external_ref
 from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
-from receptionist.agent import external_ref
 from receptionist.contract import PUBLISHED_METHODS, CallOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.session_runtime import SessionEvidence

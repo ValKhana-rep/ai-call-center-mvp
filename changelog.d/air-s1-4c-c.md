@@ -13,3 +13,5 @@
   (frozen once per call).
 - Nothing new is stored about an unverified caller: the end carries the same fixed summary as before,
   and the receiver is only the staff user of a committed handoff.
+- The voice harness watches the committed `calls.end_call_log` record (not `calls.log_call`) for the
+  call-log write before it stops the worker; its README and record checks describe the start and end.

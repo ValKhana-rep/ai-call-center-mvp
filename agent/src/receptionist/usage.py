@@ -7,7 +7,7 @@ Gemini plugin's usage metadata) and two session events; it adds no instrumentati
 
 The line holds numbers and a fixed vocabulary of labels only: never a transcript, a tool argument
 or result, an exception message, a credential or a verification value. It is logged locally and
-is not sent to the server: ``calls.log_call`` accepts only its fixed fields.
+is not sent to the server: ``calls.end_call_log`` accepts only its fixed fields.
 
 A logical call can run more than one AgentSession (A-2). ``CallUsageLedger`` keeps each finalized
 session usage and produces one aggregate over all of them; its ``settle`` is the single settle
