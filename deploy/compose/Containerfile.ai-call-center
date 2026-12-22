@@ -54,6 +54,10 @@ ARG NODE_SHA256_LINUX_ARM64
 ARG YARN_VERSION
 ARG YARN_SHA512_BASE64
 ARG BENCH_VERSION
+ARG NLTK_DATA_COMMIT
+ARG NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG
+ARG NLTK_SHA256_PUNKT_TAB
+ARG NLTK_SHA256_BROWN
 ARG INSTALL_CHROMIUM=true
 
 # Same layout as upstream (PATH=${NVM_DIR}/current/bin) without nvm itself.
@@ -77,7 +81,7 @@ RUN set -eux; \
     apt-get install --no-install-recommends -y \
       ca-certificates curl git vim nginx gettext-base file xz-utils openssl \
       libpango-1.0-0 libharfbuzz0b libpangoft2-1.0-0 libpangocairo-1.0-0 \
-      restic gpg mariadb-client less libpq-dev postgresql-client wait-for-it jq media-types; \
+      restic gpg mariadb-client less libpq-dev postgresql-client wait-for-it jq media-types procps; \
     . /etc/os-release; \
     if [ "$VERSION_CODENAME" = "trixie" ]; then apt-get install --no-install-recommends -y tzdata-legacy; fi; \
     node_tar="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
@@ -152,6 +156,29 @@ RUN set -eux; \
     chmod -R g=u /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
     chmod 755 /usr/local/bin/nginx-entrypoint.upstream.sh /usr/local/bin/nginx-entrypoint.sh; \
     chmod 644 /templates/nginx/frappe.conf.template
+
+# NLTK data that helpdesk.search.download_corpus checks (P-104, P-131): the three zips at the pinned
+# nltk_data commit, each checksum-verified, extracted beside its zip (as nltk.download does), and the
+# extracted folder checked. Root-owned and not group-writable, at a default nltk.data.path root outside
+# every volume: nltk 3.10 refuses group-writable roots, and /home/frappe is g=u.
+RUN set -eux; \
+    for v in NLTK_DATA_COMMIT NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG NLTK_SHA256_PUNKT_TAB NLTK_SHA256_BROWN; do \
+      if [ -z "${!v}" ]; then echo "build arg $v is required (use deploy/build-image.sh)" >&2; exit 1; fi; \
+    done; \
+    root=/usr/share/nltk_data; \
+    base="https://raw.githubusercontent.com/nltk/nltk_data/${NLTK_DATA_COMMIT}/packages"; \
+    fetch() { \
+      mkdir -p "${root}/$1"; \
+      curl -fsSLo "${root}/$1/$2.zip" "${base}/$1/$2.zip"; \
+      echo "$3  ${root}/$1/$2.zip" | sha256sum -c -; \
+      python3 -m zipfile -e "${root}/$1/$2.zip" "${root}/$1"; \
+      test -d "${root}/$1/$2"; \
+    }; \
+    fetch taggers averaged_perceptron_tagger_eng "${NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG}"; \
+    fetch tokenizers punkt_tab "${NLTK_SHA256_PUNKT_TAB}"; \
+    fetch corpora brown "${NLTK_SHA256_BROWN}"; \
+    chown -R root:root "${root}"; \
+    chmod -R u=rwX,go=rX "${root}"
 
 
 FROM base AS builder

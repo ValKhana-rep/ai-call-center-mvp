@@ -74,6 +74,7 @@ path = [
   "deploy/compose/nginx-acc-limits.conf",
   "deploy/compose/acc-nginx-entrypoint.sh",
   "deploy/build-image.sh",
+  "deploy/check-image-offline.sh",
   "deploy/lib/pins.py",
   "deploy/pins.json",
   "deploy/requirements-bench.txt",

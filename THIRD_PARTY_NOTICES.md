@@ -34,6 +34,10 @@ The image contains the AGPL app (`apps/ai_call_center`) together with the compon
 | Node.js | 24.22.3 (sha256-verified tarball) | MIT (and bundled third-party licences) | Notice travels with the runtime. |
 | Yarn | 1.22.22 (sha512-verified npm tarball) | BSD-2-Clause | Notice travels with the runtime. |
 | Python base image (`python:3.14-slim-trixie`) | digest pinned in the Containerfile | PSF-2.0; the base image also carries GPL Debian packages | Debian package licences apply to the packages in the base image. |
+| procps (`ps`, Debian package; used by flow-server's PID check) | Debian package as resolved at build | GPL-2.0-or-later | Debian package licence applies. |
+| NLTK data `taggers/averaged_perceptron_tagger_eng` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | MIT (per the index) | Used by Helpdesk search for POS tags. Notice travels with the data. |
+| NLTK data `tokenizers/punkt_tab` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | Not stated in the index | Used by Helpdesk search. Licence to be confirmed before any image is distributed. |
+| NLTK data `corpora/brown` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | "May be used for non-commercial purposes" (per the index) | Used by Helpdesk search for noun phrases. Non-commercial terms need an owner or Council decision before any image is distributed. |
 
 ## 3. Pulled by compose or CI, not in the image, not distributed by this repository
 
