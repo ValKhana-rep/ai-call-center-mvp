@@ -574,8 +574,10 @@ class CallbackDetailsTestCase(BoundaryTestCase):
 		frappe.db.commit()
 		headers = {**customer.auth, **self.residue.correlation("cust")}
 		response = boundary_http_get(f"/api/resource/{TICKET}/{ticket}", headers)
+		self.assertEqual(response.status, 200, response.body)  # the customer really reads the ticket
 		body = response.body if isinstance(response.body, dict) else {}
 		data = body.get("data") or {}
+		self.assertEqual(data.get("name"), ticket)
 		self.assertFalse(data.get(NAME), "a customer read the caller's name")
 		self.assertFalse(data.get(NUMBER), "a customer read the callback number")
 
