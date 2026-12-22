@@ -71,7 +71,11 @@ before_job = [
 ]
 
 scheduler_events = {
-	"daily": ["ai_call_center.seeding.ensure_holiday_list"],
+	# S1-4c G1 (PR G): empty the caller's name and number 30 days after saving, or 7 days after resolution.
+	"daily": [
+		"ai_call_center.seeding.ensure_holiday_list",
+		"ai_call_center.callback_details.purge",
+	],
 	# NOD-02c (docs/12 §3 "NOD-02c"): mark lapsed management proposals expired/revoked + audit.
 	"hourly": ["ai_call_center.management.sweep_proposals"],
 	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.

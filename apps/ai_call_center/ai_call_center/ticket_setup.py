@@ -35,6 +35,9 @@ AI_TICKET_FIELDS = (
 	"acc_call_live_since",
 	"acc_call_live_key",  # <call_key>:<n> of the live escalation (notifications.md §6)
 	"acc_handoff_key",  # <call_key>:<n> of the escalation that owns the handoff (desk-methods.md §4)
+	"acc_callback_name",  # S1-4c G1: caller's name from an unverified caller (owner 2026-12-22), level 9
+	"acc_callback_number",  # S1-4c G1: callback number, normalised, level 9
+	"acc_callback_details_at",  # S1-4c G1: when the two values were saved (cleanup clock), level 9
 )
 # Native HD Ticket Types this app ensures (Safety is the critical-decision type, ticket_rules).
 AI_TICKET_TYPES = ("Booking", "Complaint", "Privacy", CRITICAL_TICKET_TYPE)
@@ -138,6 +141,52 @@ def custom_fields() -> dict[str, list[dict]]:
 				"label": "Handoff Escalation Key",
 				"insert_after": "acc_call_live_key",
 				"description": "<call_key>:<n> of the escalation that owns the handoff",
+			},
+			# S1-4c G1 (owner decision 2026-12-22, PR G): caller's name and callback number, unverified.
+			# Level 9 = the level of HD Ticket contact and raised_by (nod_access.PROTECTED_LEVEL), no new right.
+			# Out of list view, global search and print. Written only by api.ticket.set_callback_details.
+			{
+				**common,
+				"fieldname": "acc_callback_name",
+				"label": "Caller's name (NOT VERIFIED)",
+				"fieldtype": "Data",
+				"length": 80,
+				"insert_after": "acc_handoff_key",
+				"permlevel": 9,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "Caller not verified in the session; erased 30 days after saving or 7 days "
+				"after the ticket is resolved, whichever is first",
+			},
+			{
+				**common,
+				"fieldname": "acc_callback_number",
+				"label": "Callback number (NOT VERIFIED)",
+				"fieldtype": "Data",
+				"length": 16,
+				"insert_after": "acc_callback_name",
+				"permlevel": 9,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "Normalised callback number of an unverified caller (see Caller's name)",
+			},
+			{
+				"fieldtype": "Datetime",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_callback_details_at",
+				"label": "Callback Details Saved At",
+				"insert_after": "acc_callback_number",
+				"permlevel": 9,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "When the caller's name and number were saved (retention clock)",
 			},
 			{
 				# Writable at permlevel 0 so Helpdesk's customer insert keeps it: Helpdesk's reset_read_only_fields
