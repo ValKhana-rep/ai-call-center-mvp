@@ -754,6 +754,7 @@ def _callback_details_saved(ticket_id: str) -> bool:
 	keyed=True,
 	session=sessions.REQUIRED,  # the bound X-AI-Session of the runtime that started it (runtime_only)
 	runtime_only=True,
+	body_only=("name", "number"),  # the values never travel in the URL (query string -> ingress access log)
 )
 def set_callback_details(ticket_id: str, name: str, number: str) -> Outcome:
 	"""Save the caller's name and number on a requested callback of this session (S1-4c G1).

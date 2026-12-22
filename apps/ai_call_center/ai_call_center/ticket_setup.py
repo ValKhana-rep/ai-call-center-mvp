@@ -145,7 +145,9 @@ def custom_fields() -> dict[str, list[dict]]:
 			},
 			# S1-4c G1 (owner decision 2026-12-22, PR G): caller's name and callback number, unverified.
 			# Permission level 8 (approved by the coordinator; a deviation from the spec's level 9): the level that
-			# System Manager, Agent and Agent Manager read and write natively (Helpdesk DocPerms). No customer role and no
+			# System Manager, Agent and Agent Manager read and write natively (Helpdesk DocPerms). A System Manager is
+			# staff for these fields only with an HD Agent record: Helpdesk v16.3.0 is_agent() is false for it without one,
+			# so it cannot open a ticket that is not its own. No customer role and no
 			# Nod role has it, and no DocPerm or nod_access grant is changed. Staff with level 8 write still cannot change
 			# the values: ticket_guard refuses every change outside api.ticket.set_callback_details (every user).
 			# Out of list view, global search and print.

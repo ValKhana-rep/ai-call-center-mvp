@@ -12,6 +12,7 @@ HTTP response asserts status and code only.
 
 import hashlib
 import json
+from typing import Any
 from unittest.mock import patch
 
 import frappe
@@ -137,6 +138,53 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 				parse(bad)
 			self.assertEqual(e.exception.reason, "number_invalid")
 
+	def test_values_in_the_url_are_refused_and_nothing_is_saved(self) -> None:
+		session = self.new_session()
+		ticket = self.escalate(session)
+		for query in ({"name": CANARY_NAME}, {"number": CANARY_NUMBER}):
+			with self.subTest(query=list(query)):
+				headers = {
+					**self.runtime.auth,
+					**session,
+					**self.residue.correlation("url"),
+					"Idempotency-Key": unique("u"),
+				}
+				response = http(
+					"POST",
+					f"{PATH}{SET_DETAILS}",
+					headers=headers,
+					json_body={"ticket_id": ticket, "name": CANARY_NAME, "number": CANARY_NUMBER},
+					query=query,
+				)
+				self.assert_refused(response, "invalid_request", status=400)
+		self.assertTrue(self.empty(ticket))
+
+	def test_name_rules_are_table_driven(self) -> None:
+		cases = (
+			("Ayla O'Neil-Diaz", "Ayla O'Neil-Diaz"),
+			("Ayla O\u2019Neil", "Ayla O'Neil"),  # curly apostrophe folded to straight
+			("J.Smith", "J.Smith"),
+			("St.John", "St.John"),
+			("Zoë Ångström", "Zoë Ångström"),
+			("J. R. R. Tolkien", "J. R. R. Tolkien"),
+			("Ayla2", None),
+			("", None),
+			("   ", None),
+			("...", None),  # no letter
+			("A" * 81, None),
+			("ayla@example.com", None),
+			("ayla@example", None),
+			("www.example", None),
+			("see https://example", None),
+			("Ayla.com", None),
+			("Ayla.net", None),
+			("Ayla.org", None),
+			("Ayla.io", None),
+		)
+		for raw, expected in cases:
+			with self.subTest(raw=raw):
+				self.assertEqual(callback_details.clean_name(raw), expected)
+
 	def test_invalid_values_are_refused_over_http_by_code(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
@@ -194,6 +242,8 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			).encode()
 		).hexdigest()
 		self.assertNotIn(plain, op[0].request_fingerprint)  # not a plain hash of the values
+		for value in (CANARY_NAME, CANARY_NUMBER_STORED):  # nor of either value alone, unpeppered
+			self.assertNotIn(hashlib.sha256(value.encode()).hexdigest(), op[0].request_fingerprint)
 		self.assertEqual(json.loads(op[0].result_redacted), {"ticket_id": ticket, "saved": True})
 
 	def test_same_key_and_same_values_replay_one_save(self) -> None:
@@ -307,6 +357,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self._saved(fresh, days_ago=29)
 		versions = frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ["in", [old, fresh]]})
 		self.assertGreaterEqual(callback_details.purge(), 1)
+		frappe.db.commit()  # the scheduler commits after the job; the tests do the same before reading back
 		self.assertTrue(self.empty(old))
 		self.assertFalse(self.empty(fresh))
 		self.assertEqual(
@@ -319,14 +370,182 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self._saved(done, days_ago=2, resolved_days_ago=8)
 		self._saved(recent, days_ago=2, resolved_days_ago=6)
 		callback_details.purge()
+		frappe.db.commit()
 		self.assertTrue(self.empty(done))
 		self.assertFalse(self.empty(recent))
+
+	def test_a_locked_ticket_is_skipped_alone_and_caught_by_the_next_run(self) -> None:
+		session = self.new_session()
+		locked, free = self.escalate(session), self.escalate(session)
+		self._saved(locked, days_ago=31)
+		self._saved(free, days_ago=31)
+		real = callback_details._lock_ticket
+
+		def refuse_one(name: str) -> None:
+			if name == locked:
+				raise RuntimeError(
+					"row is locked"
+				)  # stands for a NOWAIT lock error; only the class name is logged
+			real(name)
+
+		with patch.object(callback_details, "_lock_ticket", side_effect=refuse_one):
+			cleared = callback_details.purge()
+		frappe.db.commit()
+		self.assertTrue(self.empty(free))
+		self.assertFalse(self.empty(locked))
+		self.assertGreaterEqual(cleared, 1)  # the locked one is not counted
+		self.assertGreaterEqual(callback_details.purge(), 1)  # the next run clears it
+		frappe.db.commit()
+		self.assertTrue(self.empty(locked))
+
+	def test_resolved_without_resolution_date_uses_modified(self) -> None:
+		session = self.new_session()
+		old, recent = self.escalate(session), self.escalate(session)
+		now = now_datetime()
+		for name, days in ((old, 8), (recent, 6)):
+			frappe.db.set_value(
+				TICKET,
+				name,
+				{
+					NAME: CANARY_NAME,
+					NUMBER: CANARY_NUMBER_STORED,
+					SAVED_AT: add_days(now, -2),
+					"status": resolved_status(),
+					"resolution_date": None,
+				},
+				update_modified=False,
+			)
+			frappe.db.set_value(TICKET, name, "modified", add_days(now, -days), update_modified=False)
+		frappe.db.commit()
+		callback_details.purge()
+		frappe.db.commit()
+		self.assertTrue(self.empty(old))
+		self.assertFalse(self.empty(recent))
+
+	def test_a_callback_from_reset_after_recovery_is_accepted(self) -> None:
+		"""A failed live handoff is reset by handoff.reset_after_recovery to a requested callback; that is a callback
+		the details may be saved on."""
+		from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
+
+		session = self.new_session()
+		response = raw_tool(
+			self.ai,
+			"escalate",
+			{"request_type": "warm_transfer", "summary": unique("wt")},
+			session=session,
+		)
+		self.assertEqual(response.status, 200, response.body)
+		ticket = str(response.message["data"]["ticket_id"])
+		n = int(response.message["data"]["n"])
+		self.tickets.tickets.add(ticket)
+		reset = http(
+			"POST",
+			"/api/method/ai_call_center.api.handoff.reset_after_recovery",
+			headers={
+				**self.runtime.auth,
+				**session,
+				**self.residue.correlation("reset"),
+				"Idempotency-Key": unique("r"),
+			},
+			json_body={"ticket_id": ticket, "n": n, "reason": "unanswered"},
+		)
+		self.assertEqual(reset.status, 200, reset.body)
+		self.assertTrue(reset.message["data"]["changed"], reset.body)
+		row = self.row(ticket)
+		self.assertEqual(
+			(row.ai_handoff_type, row.ai_handoff_status, row.ai_callback), ("callback", "requested", 1)
+		)
+		self.assertEqual(self.set_details(session, ticket).status, 200)
+
+	def test_staff_save_resolve_and_assign_keep_the_values(self) -> None:
+		from frappe.utils import nowdate
+
+		ticket = self.saved_by_runtime(label="staffkeep")
+		manager = self.staff_with_agent("System Manager")
+		agent = self.staff_with_agent("Agent")
+		frappe.set_user(manager.user)
+		try:
+			doc = frappe.get_doc(TICKET, ticket)
+			doc.subject = "Renamed by staff"
+			doc.save()
+			doc = frappe.get_doc(TICKET, ticket)
+			doc.status = resolved_status()
+			doc.save()
+			frappe.get_doc(
+				{
+					"doctype": "ToDo",
+					"allocated_to": agent.user,
+					"assigned_by": manager.user,
+					"reference_type": TICKET,
+					"reference_name": ticket,
+					"description": "Call back",
+					"status": "Open",
+					"priority": "Medium",
+					"date": nowdate(),
+				}
+			).insert()
+		finally:
+			frappe.set_user("Administrator")
+		frappe.db.commit()
+		row = self.row(ticket)
+		self.assertEqual((row[NAME], row[NUMBER]), (CANARY_NAME, CANARY_NUMBER_STORED))
+		self.assertIsNotNone(row[SAVED_AT])
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, "subject"), "Renamed by staff")
+
+	def test_two_saves_racing_for_one_ticket_save_exactly_once(self) -> None:
+		"""The first save is held at its claim (journal checkpoint 'claimed', after the session row lock) while a
+		second save of the same session starts and waits on that lock. Once released, exactly one save commits."""
+		import threading
+
+		from ai_call_center import journal
+
+		session = self.new_session()
+		ticket = self.escalate(session)
+		gate, held = threading.Event(), threading.Event()
+
+		def checkpoint(name: str) -> None:
+			if name == "claimed" and threading.current_thread().name == "g1-first":
+				held.set()
+				gate.wait(timeout=120)
+
+		results: dict[str, Any] = {}
+
+		def first_worker(thread: threading.Thread) -> None:
+			thread.name = "g1-first"
+
+		def run_first() -> None:
+			results["first"] = self.set_details(session, ticket, key=unique("g1-a"), on_worker=first_worker)
+
+		with patch.object(journal, "_checkpoint", side_effect=checkpoint):
+			runner = threading.Thread(target=run_first)
+			runner.start()
+			self.assertTrue(held.wait(timeout=120))
+			second = threading.Thread(
+				target=lambda: results.__setitem__(
+					"second", self.set_details(session, ticket, key=unique("g1-b"))
+				)
+			)
+			second.start()
+			gate.set()
+			runner.join(timeout=240)
+			second.join(timeout=240)
+		statuses = sorted([results["first"].status, results["second"].status])
+		self.assertEqual(
+			statuses.count(200), 1, statuses
+		)  # the loser is refused (or, under snapshot isolation, 500)
+		frappe.db.rollback()
+		committed = frappe.db.count(
+			"AI Operation", {"kind": callback_details.KIND, "target_name": ticket, "status": "committed"}
+		)
+		self.assertEqual(committed, 1)
+		self.assertEqual(self.row(ticket)[NAME], CANARY_NAME)
 
 	def test_missed_runs_are_caught_by_the_next_run(self) -> None:
 		session = self.new_session()
 		missed = self.escalate(session)
 		self._saved(missed, days_ago=45)
 		self.assertGreaterEqual(callback_details.purge(), 1)
+		frappe.db.commit()
 		self.assertTrue(self.empty(missed))
 
 	def test_run_writes_one_count_only_audit_row(self) -> None:
@@ -334,6 +553,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		ticket = self.escalate(session)
 		self._saved(ticket, days_ago=31)
 		count = callback_details.purge()
+		frappe.db.commit()
 		rows = frappe.get_all(
 			"AI Action Log",
 			filters={"action": callback_details.PURGE_ACTION, "creation": [">=", self.started_at]},
@@ -368,6 +588,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertEqual(self.set_details(session, ticket).status, 200)
 		self._saved(ticket, days_ago=31)
 		callback_details.purge()
+		frappe.db.commit()
 		self.assertTrue(self.empty(ticket))
 		frappe.db.set_value(TICKET, ticket, "status", "Open", update_modified=False)
 		frappe.db.commit()
@@ -376,17 +597,17 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertIn("callback_details_already_saved", self.refusals_for(correlation))
 		self.assertTrue(self.empty(ticket))
 
-	# --- deletion and split (staff, with values saved) -----------------------------------------------
+	# --- deletion and split (values saved) -----------------------------------------------------------
 
-	def test_deleting_a_ticket_keeps_no_value_in_deleted_document(self) -> None:
+	def test_helpdesk_delete_keeps_no_value_in_deleted_document(self) -> None:
+		"""Helpdesk's own delete_ticket (pinned v16.3.0: Administrator only, force=True, ignore_permissions) is the
+		route that works. Frappe writes the Deleted Document copy from the same object after on_trash."""
+		from helpdesk.helpdesk.doctype.hd_ticket.api import delete_ticket
+
 		since = self.started_at
 		ticket = self.saved_by_runtime(label="delete")
-		system_manager = self.residue.user("sm_del", ["System Manager"])
-		frappe.set_user(system_manager.user)
-		try:
-			frappe.delete_doc(TICKET, ticket)  # no error: the same doc object is serialised after on_trash
-		finally:
-			frappe.set_user("Administrator")
+		frappe.set_user("Administrator")
+		delete_ticket(ticket)  # no error
 		frappe.db.commit()
 		self.assertFalse(frappe.db.exists(TICKET, ticket))
 		deleted = frappe.get_all(
@@ -396,15 +617,33 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		)
 		self.assertEqual(len(deleted), 1)
 		self.assertNotIn(CANARY_NAME, deleted[0].data)
+		self.assertNotIn(CANARY_NUMBER_STORED, deleted[0].data)
 		self.assertNotIn("15550100777", deleted[0].data)
 		self.assert_no_canary_since(since)
+
+	def test_a_refused_native_delete_keeps_the_stored_values(self) -> None:
+		"""Frappe's own delete without force raises LinkExistsError after on_trash, because AI Operation.target_name
+		links to the ticket (existing behaviour). on_trash empties the object only: the database row keeps the values,
+		and other staff cannot delete such a ticket, as before."""
+		ticket = self.saved_by_runtime(label="refused")
+		agent = self.staff_with_agent("System Manager")
+		frappe.set_user(agent.user)
+		try:
+			with self.assertRaises(frappe.LinkExistsError):
+				frappe.delete_doc(TICKET, ticket)
+		finally:
+			frappe.set_user("Administrator")
+		frappe.db.rollback()
+		row = self.row(ticket)
+		self.assertEqual(row[NAME], CANARY_NAME)
+		self.assertEqual(row[NUMBER], CANARY_NUMBER_STORED)
 
 	def test_split_copy_carries_no_value(self) -> None:
 		from helpdesk.helpdesk.doctype.hd_ticket.api import duplicate_ticket
 
 		ticket = self.saved_by_runtime(label="split")
-		system_manager = self.residue.user("sm_split", ["System Manager"])
-		frappe.set_user(system_manager.user)
+		agent = self.staff_with_agent("System Manager")
+		frappe.set_user(agent.user)
 		try:
 			# Helpdesk copies the document and inserts it; the AI fields the copy carries refuse the insert.
 			with self.assertRaises(boundary.ProtectedRecordError):
@@ -412,15 +651,25 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.rollback()
-		copies = frappe.get_all(
-			TICKET,
-			filters={"ticket_split_from": ticket},
-			fields=["name", NAME, NUMBER, SAVED_AT],
-		)
-		for copy in copies:
-			self.assertFalse(copy.get(NAME))
-			self.assertFalse(copy.get(NUMBER))
+		copies = frappe.get_all(TICKET, filters={"ticket_split_from": ticket}, fields=["name"])
+		self.assertEqual(copies, [])  # the refused insert left no copy at all
 		self.assertEqual(self.row(ticket)[NAME], CANARY_NAME)
+
+	def test_the_three_fields_alone_refuse_an_insert(self) -> None:
+		"""Without any other AI field: a copy holding only the three values must still be refused."""
+		doc = frappe.get_doc(
+			{
+				"doctype": TICKET,
+				"subject": unique("split"),
+				NAME: CANARY_NAME,
+				NUMBER: CANARY_NUMBER_STORED,
+				SAVED_AT: now_datetime(),
+			}
+		)
+		with self.assertRaises(boundary.ProtectedRecordError):
+			doc.insert(ignore_permissions=True)
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists(TICKET, {"subject": doc.subject}))
 
 	# --- canary and error log ---------------------------------------------------------------------------
 

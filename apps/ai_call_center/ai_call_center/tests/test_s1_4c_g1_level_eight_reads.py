@@ -91,7 +91,6 @@ def read_paths(principal: Any, ticket: str) -> dict[str, Any]:
 				"fields": fields,
 				"filters": by_name,
 				"file_format_type": "CSV",
-				"export_all_rows": 1,
 			},
 		),
 	}
@@ -107,17 +106,6 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.started_at = now_datetime()
 
 	# --- fixtures ------------------------------------------------------------------------------------
-
-	def staff(self, role: str) -> Any:
-		"""A staff user with ``role``. Helpdesk reads tickets as an agent only with an active HD Agent record."""
-		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role])
-		if role != "System Manager":
-			frappe.get_doc(
-				{"doctype": "HD Agent", "user": principal.user, "agent_name": role, "is_active": 1}
-			).insert(ignore_permissions=True)
-			frappe.db.commit()
-			self.tickets.agents.append(principal.user)
-		return principal
 
 	def contact_for(self, email: str) -> str:
 		doc = frappe.get_doc(
@@ -226,12 +214,23 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		ticket = self.saved_by_runtime(label="staffread")
 		for role in STAFF_ROLES:
 			with self.subTest(role=role):
-				principal = self.staff(role)
+				principal = self.staff_with_agent(role)
 				for label, response in read_paths(principal, ticket).items():
 					self.assertEqual(response.status, 200, (role, label, response.body))
 					text = body_text(response)
 					self.assertIn(CANARY_NAME, text, (role, label))
 					self.assertIn(CANARY_NUMBER_STORED, text, (role, label))
+
+	def test_system_manager_without_an_agent_record_is_refused_the_ticket(self) -> None:
+		"""Helpdesk v16.3.0 ``is_agent`` is false for a System Manager with no HD Agent record, so it is refused the
+		ticket altogether and sees neither the ticket nor the values."""
+		ticket = self.saved_by_runtime(label="smnoagent")
+		principal = self.residue.user(unique("smplain"), ["System Manager"])
+		for label, response in read_paths(principal, ticket).items():
+			self.assertNotEqual(response.status, 200, label)
+			text = body_text(response)
+			canary_free(text, f"System Manager without HD Agent {label}")
+			self.assertNotIn(ticket, text, label)
 
 	# --- writes, per staff role (condition 3) ----------------------------------------------------------
 
@@ -239,7 +238,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		ticket = self.saved_by_runtime(label="staffwrite")
 		for role in STAFF_ROLES:
 			with self.subTest(role=role):
-				principal = self.staff(role)
+				principal = self.staff_with_agent(role)
 				frappe.set_user(principal.user)
 				try:
 					doc = frappe.get_doc(TICKET, ticket)
@@ -259,13 +258,20 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	# --- search and Insights ------------------------------------------------------------------------------
 
 	def test_global_search_index_holds_no_value(self) -> None:
+		from frappe.utils.global_search import update_global_search
+
 		ticket = self.saved_by_runtime(label="search")
+		doc = frappe.get_doc(TICKET, ticket)
+		# positive control: the indexer writes this ticket's searchable fields, so an empty result below would mean nothing
+		update_global_search(doc)
 		frappe.db.commit()
 		indexed = frappe.db.sql(
 			"SELECT content FROM `__global_search` WHERE doctype = %s AND name = %s",
 			(TICKET, ticket),
 			as_dict=True,
 		)
+		self.assertTrue(indexed, "the positive control row is missing")
+		self.assertIn(doc.subject, str(indexed[0].content))
 		for row in indexed:
 			canary_free(str(row.content), "__global_search")
 

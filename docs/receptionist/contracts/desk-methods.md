@@ -72,10 +72,12 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - Caller: `AI Trusted Runtime` only, with the `X-AI-Session` it started. A conversational principal (`AI Receptionist`,
   `AI Automation`, or the configured receptionist user) is refused even when it also holds the runtime role.
 - Request body: `ticket_id` (1-140), `name`, `number`. Send the values in the body only, with an `Idempotency-Key`
-  header (1-128 printable ASCII). Nothing in the URL.
-- `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, `'`, `.`, `-`;
-  no digits, no `@`, no `://`, no `www.`, no dot between two letters (reads as a domain). Refused as `invalid_request`
-  (400, reason `name_invalid`).
+  header (1-128 printable ASCII). Nothing in the URL: `name` and `number` are `body_only`, so a value in the query
+  string is refused (400 `invalid_request`) before anything runs.
+- `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, a straight
+  apostrophe `'` (a curly one is folded to it), `.` and `-`; at least one letter; no digits, no `@`, no `://`, no
+  `www.`, no dot followed by `com`, `net`, `org`, `io`, `co`, `uk`, `info` or `biz`. `J.Smith` and `St.John` are
+  accepted. Refused as `invalid_request` (400, reason `name_invalid`).
 - `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
   normalised form. Refused as `invalid_request` (400, reason `number_invalid`).
 - Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
@@ -97,17 +99,30 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - Staff cannot change the values. Agent, Agent Manager and System Manager have level 8 write, but `ticket_guard`
   refuses every change to these fields outside this method, for every user, by `save` and by `frappe.client.set_value`.
   The fields therefore never look confirmed by a staff edit.
+- Who is staff here: Helpdesk v16.3.0 `is_agent()` is true for Administrator, for an active HD Agent record, or for the
+  Agent and Agent Manager roles. A System Manager is staff for these fields only WITH an HD Agent record; without one it
+  is refused the ticket altogether (no read, no values). Nod roles and customer roles read nothing (level 8 is not
+  theirs).
 - Deletion: `ticket_guard.ticket_on_trash` empties the three fields on the document object before Frappe writes its
-  `Deleted Document` copy, so a deleted ticket keeps neither value.
+  `Deleted Document` copy, so a deleted ticket keeps neither value. The route that deletes such a ticket is Helpdesk's
+  `delete_ticket` (Administrator only, `force=True`). Other staff cannot delete it: Frappe's own delete without force
+  raises `LinkExistsError` after `on_trash`, because `AI Operation.target_name` links to the ticket (existing behaviour),
+  and the stored values stay in the database. That is unchanged by G1.
 - Split: `api.split_ticket` (Helpdesk) copies the ticket and inserts the copy; the insert carries the AI fields and is
   refused by `ticket_validate`, so no second ticket carries the values.
 - The journal and the audit: the operation fingerprint and payload carry only HMAC-SHA256 digests of the normalised
   values (`AI Settings.pepper_secret`, domain-separated per field); the operation result and the audit `allowed_diff`
   carry `true`/`false` only; no event row is written. A refused or invalid request writes no Error Log row with a value.
+- Limitations (not closed by G1, owner to decide): (1) an administrator's own e-mail template, print format, webhook or
+  report that names these fields would send or show them; G1 adds no such template, and no ACC path sends them. (2) An
+  open ticket form does not refresh when the details arrive; it shows blank values until it is reloaded. A save of a
+  stale form cannot change the values (read-only, and refused by `ticket_guard`).
 - Retention: a daily job empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever
   is first (a resolved ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is
   `resolution_date`, or `modified` when that is empty). It writes one count-only `AI Action Log` row (`action`
-  `ticket.callback_details_purge`, details `tickets_cleared`) per run that clears a ticket.
+  `ticket.callback_details_purge`, details `tickets_cleared`) per run that clears a ticket. One savepoint per ticket: a ticket
+  that cannot be locked without waiting (`FOR UPDATE NOWAIT`) is rolled back alone, is not counted, and is cleared by
+  the next run. The job does not commit (the scheduler does). Its log line names the exception class only.
 
 | Check | Where | Test |
 |---|---|---|
@@ -117,8 +132,8 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 | Level 8 reads per role (form, API, report, export, search, Insights) | `ticket_setup.custom_fields` | `test_s1_4c_g1_level_eight_reads.py` |
 | Only the three staff roles hold level 8 | Custom DocPerm rows of `HD Ticket` | `test_only_the_staff_roles_hold_level_eight_on_ticket` |
 | Staff cannot change the values | `ticket_guard.ticket_validate` | `test_staff_cannot_change_the_values_by_save_or_set_value` |
-| Deletion and split | `ticket_guard.ticket_on_trash`, `ticket_validate` | `test_deleting_a_ticket_keeps_no_value_in_deleted_document`, `test_split_copy_carries_no_value` |
-| Canary (no raw value in any stored row, Error Log or log) | all of the above | `test_canary_is_in_the_three_fields_and_nowhere_else`, `test_refused_and_invalid_requests_leave_no_value_in_error_log` |
+| Deletion and split | `ticket_guard.ticket_on_trash`, `ticket_validate` | `test_helpdesk_delete_keeps_no_value_in_deleted_document`, `test_a_refused_native_delete_keeps_the_stored_values`, `test_split_copy_carries_no_value`, `test_the_three_fields_alone_refuse_an_insert` |
+| Canary (no raw value in any stored row or Error Log) | all of the above | `test_canary_is_in_the_three_fields_and_nowhere_else`, `test_refused_and_invalid_requests_leave_no_value_in_error_log` |
 
 ## 5. Roles summary
 

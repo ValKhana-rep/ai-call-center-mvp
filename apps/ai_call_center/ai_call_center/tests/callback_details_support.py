@@ -91,11 +91,11 @@ class CallbackDetailsFixtures:
 		self.tickets.tickets.add(name)
 		return name
 
-	def runtime_call(self, method, body, *, session, keyed=False, key=None, principal=None):
+	def runtime_call(self, method, body, *, session, keyed=False, key=None, principal=None, on_worker=None):
 		headers = {**(principal or self.runtime).auth, **session, **self.residue.correlation("g1")}
 		if keyed:
 			headers["Idempotency-Key"] = key or unique("key")
-		return http("POST", f"{PATH}{method}", headers=headers, json_body=body or {})
+		return http("POST", f"{PATH}{method}", headers=headers, json_body=body or {}, on_worker=on_worker)
 
 	def set_details(
 		self,
@@ -105,6 +105,7 @@ class CallbackDetailsFixtures:
 		number: str = CANARY_NUMBER,
 		*,
 		key: str | None = None,
+		on_worker=None,
 	):
 		return self.runtime_call(
 			SET_DETAILS,
@@ -112,7 +113,20 @@ class CallbackDetailsFixtures:
 			session=session,
 			keyed=True,
 			key=key,
+			on_worker=on_worker,
 		)
+
+	def staff_with_agent(self, role: str) -> Any:
+		"""A staff user with ``role`` AND an active HD Agent record. Helpdesk v16.3.0 ``is_agent`` (utils.py) is true
+		only for Administrator, for an HD Agent record, or for the Agent and Agent Manager roles, so a System Manager
+		without the record is no agent and cannot open tickets that are not its own."""
+		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role])
+		frappe.get_doc(
+			{"doctype": "HD Agent", "user": principal.user, "agent_name": role, "is_active": 1}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.tickets.agents.append(principal.user)
+		return principal
 
 	def row(self, ticket: str):
 		frappe.db.rollback()  # fresh snapshot: the request committed in another connection
