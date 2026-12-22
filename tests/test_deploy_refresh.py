@@ -1798,9 +1798,9 @@ def test_create_site_leaves_the_compose_list_alone_when_missing(tmp_path: Path) 
 
 # ---- Demo Wren edge overlay (deploy/README.md section 13)
 #
-# The overlay file is tracked, so its presence says nothing about the stack. It belongs in the Demo's
-# own compose wrapper (dc.sh), never added by a script because it exists. create-site.sh builds its own
-# compose list, so it takes an explicit opt-in: WREN_FRONTEND_OVERLAY=1.
+# The overlay file is tracked, so its presence says nothing about the stack. It belongs in the
+# Demo's own compose wrapper (dc.sh), never added by a script because it exists. create-site.sh
+# builds its own compose list, so it takes an explicit opt-in: WREN_FRONTEND_OVERLAY=1.
 
 
 @pytest.mark.parametrize("name", ["refresh.sh", "flow-cutover.sh"])
