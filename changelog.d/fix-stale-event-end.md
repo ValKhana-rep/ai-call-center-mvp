@@ -1,0 +1,4 @@
+## Unreleased: Event end follows a staff move of an AI booking
+
+- **Fix.** `GuardedAppointment.sync_calendar_event` (`booking_guard.py`): when a staff member moves an AI-booked appointment in Desk, the calendar Event's end moves with its start (start plus the treatment's minutes), so the Event no longer keeps the old end. This applies to AI-booked rows only (rows with `ai_service_code`). Staff-made rows get the same behaviour later, in the staff-treatment PR. Rows without `ai_service_code` behave exactly as in native ERPNext.
+- **Tests.** `tests/test_appointment_event_end.py`: failing proofs that a Desk move of an AI-booked appointment (next day, later the same day, earlier day) leaves the calendar Event's `ends_on` stale, plus guard cases for the AI path's own reschedule and for a staff save that tries to point the booking at another Event (refused by ERPNext 16.64.0, #152; the other Event is unchanged).
