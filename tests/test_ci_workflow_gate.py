@@ -409,12 +409,20 @@ def test_no_continue_on_error_anywhere() -> None:
     assert "continue-on-error" not in CI_YML.read_text(encoding="utf-8")
 
 
+PUSH_PATHS = ["deploy/pins.json", "agent/uv.lock"]
+
 TRIGGER_BLOCK = (
     "on:\n"
     "  pull_request:\n"
     "    branches: [main]\n"
     "  push:\n"
     "    branches: [main]\n"
+    "    # Only the two cache keys (pip/yarn on deploy/pins.json, uv on agent/uv.lock)."
+    " Caches from\n"
+    "    # merge_group runs are not visible to PRs, so main still needs a run when they change.\n"
+    "    paths:\n"
+    "      - deploy/pins.json\n"
+    "      - agent/uv.lock\n"
     "  merge_group:\n"
     "    types: [checks_requested]\n"
 )
@@ -427,8 +435,40 @@ def _check_triggers(text: str) -> None:
         assert forbidden not in text
 
 
+def _event_sections(text: str) -> dict[str, str]:
+    """Event name -> its indented lines inside the top-level `on:` block."""
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in _top_block(text, "on").splitlines()[1:]:
+        match = re.match(r"^  ([a-z_]+):\s*$", line)
+        if match:
+            current = match.group(1)
+            sections[current] = []
+        elif current and line.strip():
+            sections[current].append(line)
+    return {name: "\n".join(lines) for name, lines in sections.items()}
+
+
 def test_triggers_are_pinned() -> None:
     _check_triggers(CI_YML.read_text(encoding="utf-8"))
+
+
+def test_push_paths_are_exactly_the_cache_key_files() -> None:
+    text = CI_YML.read_text(encoding="utf-8")
+    sections = _event_sections(text)
+    assert set(sections) == {"pull_request", "push", "merge_group"}
+    push_paths = [
+        line.strip()[2:] for line in sections["push"].splitlines() if line.strip().startswith("- ")
+    ]
+    assert push_paths == PUSH_PATHS
+
+
+def test_pull_request_and_merge_group_have_no_path_filters() -> None:
+    sections = _event_sections(CI_YML.read_text(encoding="utf-8"))
+    for event in ("pull_request", "merge_group"):
+        assert "paths" not in sections[event], event
+        assert "paths-ignore" not in sections[event], event
+    assert "paths-ignore" not in CI_YML.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -439,8 +479,27 @@ def test_triggers_are_pinned() -> None:
             "  push:\n    branches: [main]\n",
             "  push:\n    branches: [main]\n# x\n  merge_group:\n",
         ),
+        # Any extra or missing push path, or a path filter on a PR or merge-queue event, fails.
+        ("      - agent/uv.lock\n", "      - agent/uv.lock\n      - src/app.py\n"),
+        ("      - deploy/pins.json\n", ""),
+        (
+            "  pull_request:\n    branches: [main]\n",
+            "  pull_request:\n    branches: [main]\n    paths-ignore: [docs/**]\n",
+        ),
+        (
+            "  merge_group:\n    types: [checks_requested]\n",
+            "  merge_group:\n    types: [checks_requested]\n    paths: [agent/uv.lock]\n",
+        ),
+        ("  merge_group:\n    types: [checks_requested]\n", ""),
     ],
-    ids=["workflow-trigger-after-comment"],
+    ids=[
+        "workflow-trigger-after-comment",
+        "push-path-extra",
+        "push-path-missing",
+        "pull-request-paths-ignore",
+        "merge-group-paths",
+        "merge-group-removed",
+    ],
 )
 def test_trigger_check_rejects_mutation(old: str, new: str) -> None:
     text = CI_YML.read_text(encoding="utf-8")
@@ -589,7 +648,8 @@ def test_workflow_hardening_preserved() -> None:
             assert re.search(r"@[0-9a-f]{40} # v", line), line
     for forbidden in ("actions/cache", "upload-artifact", "download-artifact", "cache-from"):
         assert forbidden not in text
-    assert "paths:" not in text and "paths-ignore:" not in text
+    # The only path filter is the push one (see test_push_paths_are_exactly_the_cache_key_files).
+    assert text.count("\n    paths:\n") == 1 and "paths-ignore:" not in text
 
 
 def test_frappe_floor_is_planned_not_committed() -> None:
