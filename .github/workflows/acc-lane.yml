@@ -316,13 +316,32 @@ jobs:
           issue_keys "${inbox_user}"
           inbox_key="${ISSUED_KEY}"; inbox_secret="${ISSUED_SECRET}"
 
+          # The lane's staff principal: a test-only Helpdesk agent in Front Desk, on this job's disposable
+          # site only. Role Agent plus an active HD Agent record (helpdesk.utils.is_agent). The membership is
+          # one child row of the Front Desk team, inserted through frappe.client.insert, which loads the team,
+          # appends the row and saves it (the team's on_update syncs its own assignment rule). ticket_setup
+          # setup() then keeps the callback rule's users equal to the Front Desk members. Values are never printed.
+          staff_user="lane.agent@example.test"
+          bench --site "${TEST_SITE}" execute frappe.client.insert --kwargs "{\"doc\": {\"doctype\": \"User\", \"email\": \"${staff_user}\", \"first_name\": \"Lane Agent\", \"send_welcome_email\": 0, \"roles\": [{\"role\": \"Agent\"}]}}" > /dev/null
+          bench --site "${TEST_SITE}" execute frappe.client.insert --kwargs "{\"doc\": {\"doctype\": \"HD Agent\", \"user\": \"${staff_user}\", \"agent_name\": \"Lane Agent\", \"is_active\": 1}}" > /dev/null
+          bench --site "${TEST_SITE}" execute frappe.client.insert --kwargs "{\"doc\": {\"doctype\": \"HD Team Member\", \"parenttype\": \"HD Team\", \"parent\": \"Front Desk\", \"parentfield\": \"users\", \"user\": \"${staff_user}\"}}" > /dev/null
+          bench --site "${TEST_SITE}" execute ai_call_center.ticket_setup.setup > /dev/null
+          front_desk_members="$(bench --site "${TEST_SITE}" execute frappe.db.count --args "[\"HD Team Member\", {\"parenttype\": \"HD Team\", \"parent\": \"Front Desk\", \"user\": \"${staff_user}\"}]" | tail -n 1 | tr -d " \r")"
+          if [ "${front_desk_members}" != "1" ]; then
+            echo "::error::the lane staff principal is not a Front Desk member after setup (values not printed)"
+            exit 1
+          fi
+          issue_keys "${staff_user}"
+          staff_key="${ISSUED_KEY}"; staff_secret="${ISSUED_SECRET}"
+
           creds="${RUNNER_TEMP}/acc-lane-creds.json"
           jq -n \
             --arg rk "${rec_key}" --arg rs "${rec_secret}" \
             --arg tk "${tr_key}" --arg ts "${tr_secret}" \
             --arg ak "${adm_key}" --arg as "${adm_secret}" \
             --arg iu "${inbox_user}" --arg ik "${inbox_key}" --arg is "${inbox_secret}" \
-            '{receptionist: {api_key: $rk, api_secret: $rs}, trusted_runtime: {api_key: $tk, api_secret: $ts}, administrator: {api_key: $ak, api_secret: $as}, test_inbox: {user: $iu, api_key: $ik, api_secret: $is}}' > "${creds}"
+            --arg su "${staff_user}" --arg sk "${staff_key}" --arg ss "${staff_secret}" \
+            '{receptionist: {api_key: $rk, api_secret: $rs}, trusted_runtime: {api_key: $tk, api_secret: $ts}, administrator: {api_key: $ak, api_secret: $as}, test_inbox: {user: $iu, api_key: $ik, api_secret: $is}, staff_agent: {user: $su, api_key: $sk, api_secret: $ss}}' > "${creds}"
           chmod 600 "${creds}"
 
           echo "ACC_LANE_FRAPPE_URL=http://${TEST_SITE}:8000" >> "${GITHUB_ENV}"
