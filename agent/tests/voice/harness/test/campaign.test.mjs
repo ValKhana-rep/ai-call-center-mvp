@@ -369,7 +369,7 @@ test("call-log wait: a committed line from a replacement file is not accepted", 
   const callLog = boundCallLog();
   const tail = createLogTail(logPath, callLog, { intervalMs: 1e9, onError: () => {} });
   unlinkSync(logPath);
-  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.end_call_log", status: "committed" }) + " " + "z".repeat(60) + "\n" + JSON.stringify({ ai_method: "session.end_session", status: "committed" }) + "\n");
+  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.end_call_log", status: "committed" }) + " " + "z".repeat(60) + "\n" + JSON.stringify({ ai_method: "session.end_session", status: "ok" }) + "\n");
   const accepted = await waitForCallLog(tail, callLog, { timeoutMs: 200, pollMs: 5 });
   assert.equal(accepted, false, "a commit seen in the same poll that latched the loss is rejected");
   assert.ok(tail.failure(), "the loss is latched");
@@ -419,7 +419,7 @@ const TEST_ROOM = "acc-test-room";
 // The worker is safe to stop after BOTH committed records of the room: the call log end and the session end.
 const COMMIT_LINE = [
   JSON.stringify({ ai_method: "calls.end_call_log", status: "committed", room: TEST_ROOM }),
-  JSON.stringify({ ai_method: "session.end_session", status: "committed", room: TEST_ROOM }),
+  JSON.stringify({ ai_method: "session.end_session", status: "ok", room: TEST_ROOM }),
 ].join("\n");
 const boundCallLog = (onCommitted) => { const w = createCallLogWatcher(onCommitted); w.bindRoom(TEST_ROOM); return w; };
 
@@ -899,7 +899,7 @@ test("spend stop and call-log watcher (spec 3.1, 3.2): a stop for another room i
   c.bindRoom("acc-ah-r1");
   const commit = (room) => [
     `{"ai_method": "calls.end_call_log", "status": "committed", "room": "${room}"}`,
-    `{"ai_method": "session.end_session", "status": "committed", "room": "${room}"}`,
+    `{"ai_method": "session.end_session", "status": "ok", "room": "${room}"}`,
   ];
   for (const line of commit("other")) c.record(line);
   assert.equal(c.committed, false);

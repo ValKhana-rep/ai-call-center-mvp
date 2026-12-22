@@ -17,7 +17,7 @@ import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { snapshotProblem, snapshotFileProblem, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, isSessionEndCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, isSessionEndOkLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, unlinkSync, renameSync } from "node:fs";
 import { assertBookingWindow } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
@@ -1495,7 +1495,7 @@ test("worker call log watcher: tails synthetic log for committed calls.end_call_
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
       appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.end_call_log", "status": "committed", "session": "s1", "room": "r1"}\n');
-      appendFileSync(log, '2026-12-08T15:00:21Z INFO {"ai_method": "session.end_session", "status": "committed", "session": "s1", "room": "r1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:21Z INFO {"ai_method": "session.end_session", "status": "ok", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -2081,12 +2081,12 @@ test("call end: the call log end alone is not enough; the session end record is 
   onlyLog.bindRoom("r1");
   onlyLog.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
   assert.equal(onlyLog.committed, false, "the end_session record has not been written yet");
-  onlyLog.record('{"ai_method": "session.end_session", "status": "committed", "room": "r1"}');
+  onlyLog.record('{"ai_method": "session.end_session", "status": "ok", "room": "r1"}');
   assert.equal(onlyLog.committed, true);
 
   const sessionFirst = createCallLogWatcher(() => {});
   sessionFirst.bindRoom("r1");
-  sessionFirst.record('{"ai_method": "session.end_session", "status": "committed", "room": "r1"}');
+  sessionFirst.record('{"ai_method": "session.end_session", "status": "ok", "room": "r1"}');
   assert.equal(sessionFirst.committed, false);
   sessionFirst.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
   assert.equal(sessionFirst.committed, true);
@@ -2102,9 +2102,9 @@ test("R2-1: the real session.end_session record (status ok) is the session end; 
   const realLogRecord = lines.find((l) => l.includes('"ai_method": "calls.log_call"'));
   const realSessionEnd = lines.find((l) => l.includes('"ai_method": "session.end_session"'));
   assert.ok(realLogRecord && realSessionEnd, "the fixture holds both real records");
-  assert.equal(isSessionEndCommittedLine(realSessionEnd), true);
-  assert.equal(isSessionEndCommittedLine(realSessionEnd.replace('"status": "ok"', '"status": "rejected"')), false);
-  assert.equal(isSessionEndCommittedLine(realSessionEnd.replace('"status": "ok"', '"status": "failed"')), false);
+  assert.equal(isSessionEndOkLine(realSessionEnd), true);
+  assert.equal(isSessionEndOkLine(realSessionEnd.replace('"status": "ok"', '"status": "rejected"')), false);
+  assert.equal(isSessionEndOkLine(realSessionEnd.replace('"status": "ok"', '"status": "failed"')), false);
   // The keyed call-log write answers committed (the same envelope path as the real calls.log_call).
   const endCallLog = realLogRecord.replace('"ai_method": "calls.log_call"', '"ai_method": "calls.end_call_log"');
   assert.equal(isCallLogCommittedLine(endCallLog), true);
