@@ -136,8 +136,8 @@ class CallbackDetailsFixtures:
 		"""A staff user with ``role`` AND an active HD Agent record, keys issued last. Helpdesk v16.3.0 ``is_agent``
 		(utils.py) is true only for Administrator, for an HD Agent record, or for the Agent and Agent Manager roles, so a
 		System Manager without the record is no agent. The HD Agent insert adds the ``Agent`` role to the user
-		(hd_agent.py ``set_user_roles``), so it runs before the keys are issued. A "System Manager" made here
-		therefore also holds ``Agent``: the permission-row test is what proves System Manager's own level 8 right."""
+		(hd_agent.py ``set_user_roles``), so it runs before the keys are issued. A "System Manager" made here also
+		holds ``Agent``: the permission-row test is what proves System Manager's own level 8 right."""
 		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role], keys=False)
 		frappe.get_doc(
 			{"doctype": "HD Agent", "user": principal.user, "agent_name": role, "is_active": 1}
