@@ -30,12 +30,6 @@ LiveKit Cloud Build free tier.
 - Required CI check: `ci` (`.github/workflows/ci.yml`). It runs on every PR to
   `main` with no path filter; Python steps run once `pyproject.toml` exists.
 
-## Enforced rules
-
-| Rule | Enforced by | Since PR |
-| --- | --- | --- |
-| On `pull_request` (enforced there only), no Frappe test may be removed or renamed, and no test module's count may drop, from the merge-base with `origin/main` to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py --event` | correct/base-floors (this PR) |
-
 ## Pull requests
 
 - Merge needs ONE independent Opus exact-head review (PASS on the exact head SHA), green
@@ -140,9 +134,10 @@ Rules a script or CI step enforces, not only documents. Each new check adds one 
 
 | Rule | Enforced by | Since PR |
 |---|---|---|
-| Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (`root-checks`) | this PR (`correct/retired-terms`; number set at filing) |
-| Test asserts compare parsed fields, not a substring of `json.dumps` (DET001); no regex over source-file text in tests (DET002) | `scripts/check_test_determinism.py` (root-checks) | this PR (#TBD) |
-| Frappe test classes that write cache keys or call the rate-limited Flow gate clean up or set their budget in the same class or a base class | `scripts/check_frappe_test_isolation.py` (`root-checks`) | this PR (`correct/frappe-isolation`; number set at filing) |
+| Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (`root-checks`) | #138 |
+| Test asserts compare parsed fields, not a substring of `json.dumps` (DET001); no regex over source-file text in tests (DET002) | `scripts/check_test_determinism.py` (root-checks) | #139 |
+| Frappe test classes that write cache keys or call the rate-limited Flow gate clean up or set their budget in the same class or a base class | `scripts/check_frappe_test_isolation.py` (`root-checks`) | #140 |
+| On `pull_request` (enforced there only), no Frappe test may be removed or renamed, and no test module's count may drop, from the merge-base with `origin/main` to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py --event` | #141 |
 
 - Make operations idempotent: a rerun of a check, script or publish reaches the same state.
 - Encode lessons in structure: a repeated mistake becomes a check, type or test whose message
