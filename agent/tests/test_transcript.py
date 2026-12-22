@@ -809,7 +809,8 @@ TURN_LISTS = [
     ["pin x-48 15 16-word"],
     ["my pin is A-four eight one five one six-Z"],
     ["pin x-48 15 16-word 12", "34"],
-    # Three turns: a short middle turn, a code split three ways, and a middle turn with ranges at both edges.
+    # Three turns: a short middle turn, a code split three ways, and a middle turn with
+    # ranges at both edges.
     ["12", "3", "4a9Bx7Qm2Lp5"],
     ["my code is 48", "15", "16, and my email 99x@a.io"],
     ["my number is 55", "51 then bob@x.io and 02", "98a9Bx7Qm2Lp"],

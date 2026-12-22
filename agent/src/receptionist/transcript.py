@@ -196,7 +196,9 @@ def _secret_replacement(match: re.Match[str]) -> str:
     return f"{match.group(1)}{match.group(2)}{PLACEHOLDER.format(kind='secret')}"
 
 
-def _redact(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int], list[tuple[int, int, str]]]:
+def _redact(
+    text: str, codes: IssuedCodes
+) -> tuple[str, dict[str, int], list[tuple[int, int, str]]]:
     """``redact_text``, plus what it masked as (start, end, kind) spans of the original ``text``.
 
     The rules run one after another, so a later match can run over an earlier placeholder (a
