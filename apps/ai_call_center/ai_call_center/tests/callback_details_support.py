@@ -160,6 +160,38 @@ class CallbackDetailsFixtures:
 		self.tickets.hd_customers.append(doc.name)
 		return str(doc.name)
 
+	def row(self, ticket: str):
+		frappe.db.rollback()  # fresh snapshot: the request committed in another connection
+		return frappe.db.get_value(
+			TICKET,
+			ticket,
+			[NAME, NUMBER, SAVED_AT, "ai_callback", "ai_handoff_type", "ai_handoff_status", "status"],
+			as_dict=True,
+		)
+
+	def empty(self, ticket: str) -> bool:
+		row = self.row(ticket)
+		return not (row[NAME] or row[NUMBER] or row[SAVED_AT])
+
+	def saved_by_runtime(self, *, label: str = "saved") -> str:
+		"""A callback ticket with the canary details saved through the method (the normal route)."""
+		session = self.new_session()
+		ticket = self.escalate(session)
+		response = self.set_details(session, ticket, key=unique(label))
+		self.assertEqual(response.status, 200, response.body)
+		return ticket
+
+	def canary_rows_since(self, doctype: str, since: Any) -> list[Any]:
+		frappe.db.rollback()
+		return frappe.get_all(doctype, filters={"creation": [">=", since]}, fields=["*"])
+
+	def assert_no_canary_since(self, since: Any) -> None:
+		for doctype in CANARY_DOCTYPES:
+			rows = self.canary_rows_since(doctype, since)
+			canary_free(
+				json.dumps([{k: str(v) for k, v in row.items()} for row in rows], default=str), doctype
+			)
+
 	def drop_event_deliveries(self) -> None:
 		"""Removes the AI Event Delivery rows (and their audit rows) that staff actions on these tickets emit, as
 		test_s3_11_staff_loop.py does. Part of :meth:`clean_side_effects`: it does not commit by itself."""
