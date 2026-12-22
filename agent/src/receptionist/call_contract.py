@@ -131,6 +131,10 @@ META_STAFF_PRESENT: Final = "staff_present"
 EFFECT_AWAIT_FINALIZATION: Final = "worker.await_finalization"
 EFFECT_ABANDON_FINALIZATION: Final = "worker.abandon_finalization"
 EFFECT_SESSION_KEEPALIVE: Final = "frappe.session_keepalive"
+# T31 and T61: the held session is released; the recovery signal follows it (S1-4c fix round 2).
+EFFECT_AI_RELEASE_HOLD: Final = "ai.release_hold"
+# The end-session effects: every in-flight reset and mark is settled just before the first one.
+EFFECTS_END_SESSION: Final = frozenset({"frappe.end_session", "frappe.end_session_if_started"})
 
 # The session-bound keep-alive period (call-state.md, "Session liveness"): a Frappe request that
 # advances the AI Session's last activity at least every 4 minutes until the session ends.

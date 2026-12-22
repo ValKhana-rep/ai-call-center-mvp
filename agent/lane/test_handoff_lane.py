@@ -147,6 +147,7 @@ def _worker_effects(
     supervisor = SimpleNamespace(
         machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH), ended=False),
         metadata_written=metadata_written,
+        admitting=lambda: True,  # no recovery in this lane scenario (S1-4c PR B adds its own)
     )
 
     async def silent(_name: str) -> None:

@@ -356,7 +356,7 @@ async def test_effects_are_dispatched_by_head_with_the_full_name() -> None:
 async def test_an_unhandled_effect_is_audited_by_name_and_does_not_raise() -> None:
     audited: list[str] = []
     ports, _, _ = _adapter(audit=audited.append)
-    await ports.effect("frappe.end_session")
+    await ports.effect("frappe.unregistered_probe")  # no worker handler is registered for it
     assert audited == ["effect.unhandled"]
 
 

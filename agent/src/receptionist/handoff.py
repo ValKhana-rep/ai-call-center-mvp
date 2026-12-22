@@ -1055,11 +1055,24 @@ class ConversationHold:
         task.add_done_callback(self._tasks.discard)
 
     def release(self) -> None:
-        self._on = False
+        """Give the conversation back. A release that fails leaves the AI silent and deaf, as far as
+        its switches still work, and the hold on; the first error is raised."""
         for task in list(self._tasks):
             task.cancel()
-        self._session.output.set_audio_enabled(True)
-        self._session.input.set_audio_enabled(True)
+        try:
+            self._session.output.set_audio_enabled(True)
+            self._session.input.set_audio_enabled(True)
+        except Exception:
+            self._mute()
+            raise
+        self._on = False
+
+    def _mute(self) -> None:
+        for name in ("output", "input"):
+            try:
+                getattr(self._session, name).set_audio_enabled(False)
+            except Exception as exc:
+                logger.warning("hold: %s not switched off (%s)", name, type(exc).__name__)
 
     async def _interrupt(self) -> None:
         try:

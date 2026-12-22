@@ -1438,6 +1438,96 @@ def _set_call_live(call: Call) -> Result:
     )
 
 
+def _own_ticket(call: Call, ticket_id: str) -> FakeTicket:
+    """A ticket of this call's session (the bound AI session's own ticket), else out of scope."""
+    own = [
+        operation
+        for identity, operation in call.site.journal.items()
+        if identity[1] == call.session_name
+        and operation.status == "committed"
+        and operation.data.get("ticket_id") == ticket_id
+    ]
+    ticket = next((t for t in call.site.tickets if t.ticket_id == ticket_id), None)
+    if ticket is None or not own:
+        raise Refusal("policy_refused")  # ticket_out_of_scope
+    return ticket
+
+
+CALLBACK_RESET_REASONS = ("no_recipients", "unanswered")
+
+
+def _reset_after_recovery(call: Call) -> Result:
+    """`handoff.reset_after_recovery` (api/handoff.py): escalation n only. The grants of
+    (call_key, n) are revoked whatever the ticket says; the ticket changes only while its
+    acc_handoff_key is <ck>:<n> and its live key is empty or the same (else `superseded`). A
+    callback reason sets the callback status and type; any other reason clears the status."""
+    site, state = call.site, _session(call)
+    ticket = _own_ticket(call, call.fields["ticket_id"])
+    n, reason = call.fields["n"], call.fields["reason"]
+    call_key = state.external_session_ref or ""
+    key = f"{call_key}:{n}"
+    for grant in site.grants.values():
+        if (
+            grant.session == call.session_name
+            and grant.call_key == call_key
+            and grant.escalation == n
+            and grant.status == "pending"
+        ):
+            grant.status = "revoked"  # reason `recovery`
+            site.writes += 1
+    if ticket.acc_handoff_key != key or ticket.acc_call_live_key not in (None, "", key):
+        return Result(
+            "committed",
+            {
+                "ticket_id": ticket.ticket_id,
+                "changed": False,
+                "reason": "superseded",
+                "handoff_status": ticket.handoff_status or "",
+            },
+        )
+    if reason in CALLBACK_RESET_REASONS:
+        ticket.handoff_status = "requested"
+        ticket.escalations.append("callback")  # ai_handoff_type = callback: not a live transfer
+        site.todos += 1  # the one native ToDo of the callback (a replay answers from the journal)
+    else:
+        ticket.handoff_status = ""
+    ticket.acc_call_live, ticket.acc_call_live_key = False, None  # acc_handoff_key stays
+    site.writes += 1
+    return Result(
+        "committed",
+        {
+            "ticket_id": ticket.ticket_id,
+            "changed": True,
+            "handoff_status": ticket.handoff_status or "",
+        },
+    )
+
+
+def _renotify(call: Call) -> Result:
+    """`call_notify.renotify`: acts only while join_eligible holds, else a committed `not_live`."""
+    site, state = call.site, _session(call)
+    ticket = _own_ticket(call, call.fields["ticket_id"])
+    n = call.fields["n"]
+    call_key = state.external_session_ref or ""
+    if not _join_eligible(site, ticket, call_key, n):
+        return Result(
+            "committed", {"ticket_id": ticket.ticket_id, "changed": False, "reason": "not_live"}
+        )
+    site.pings.append({"ticket_id": ticket.ticket_id, "n": n, "epoch": call.fields["epoch"]})
+    return Result("committed", {"ticket_id": ticket.ticket_id, "changed": True})
+
+
+def _mark_unanswered(call: Call) -> Result:
+    """`call_notify.mark_unanswered` (api/call_notify.py): the ticket must be this call's, and an
+    `n` must be one of the call's committed escalations (1..latest), else `ticket_out_of_scope`.
+    The rows of that escalation are not modelled."""
+    ticket = _own_ticket(call, call.fields["ticket_id"])
+    n = call.fields.get("n")
+    if n is not None and not 1 <= n <= _session(call).warm_escalations:
+        raise Refusal("policy_refused")  # ticket_out_of_scope
+    return Result("committed", {"ticket_id": ticket.ticket_id, "changed": True})
+
+
 def _not_yet_implemented(call: Call) -> Result:
     """The S1-9 / S1-7 rows that a later slice (PR B, PR C) lands; no worker code calls them yet."""
     raise AssertionError("not implemented before its slice")
@@ -2264,7 +2354,7 @@ METHODS: dict[str, FakeMethod] = {
             "n": whole_field(1, 1_000_000),
             "epoch": whole_field(1, 1_000_000),
         },
-        _not_yet_implemented,
+        _renotify,
         keyed=True,
         kind="call_notify.renotify",
     ),
@@ -2276,7 +2366,7 @@ METHODS: dict[str, FakeMethod] = {
             "reason": choice("unanswered", "guest_left"),
             "n": whole_field(1, 1_000_000, required=False),
         },
-        _not_yet_implemented,
+        _mark_unanswered,
         keyed=True,
         kind="call_notify.unanswered",
     ),
@@ -2290,7 +2380,7 @@ METHODS: dict[str, FakeMethod] = {
                 "no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai"
             ),
         },
-        _not_yet_implemented,
+        _reset_after_recovery,
         keyed=True,
         kind="handoff.reset",
     ),
@@ -2390,6 +2480,7 @@ class FakeSite:
     forced_error: str | None = None  # answer every authenticated request with this §2.1 code
     method_errors: dict[str, str] = field(default_factory=dict)  # method name -> §2.1 code
     raw_response: httpx2.Response | None = None  # answer with this exact response
+    todos: int = 0  # native ToDos the server created for callbacks (S1-9)
     # Sessions (SEC-02b) and verification (SEC-02e); AI Settings defaults of docs/12 §1.4/§1.5.
     session_seq: int = 0
     issued_tokens: list[str] = field(default_factory=list)  # every credential ever issued

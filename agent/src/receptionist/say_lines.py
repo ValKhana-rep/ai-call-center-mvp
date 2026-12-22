@@ -32,6 +32,16 @@ LINE_TRANSITION: Final = "transition"
 LINE_NO_RECIPIENTS: Final = "no_recipients"
 LINE_RECOVERY: Final = "recovery"
 LINE_MAX_DURATION: Final = "max_duration"
+# S1-4c PR B: the no-promise twins. They promise nothing and ask for no name or number.
+LINE_NO_RECIPIENTS_TWIN: Final = (
+    "Tell the guest in one or two short sentences that nobody from the front desk team can join "
+    "right now. Do not promise a callback and do not ask for their name or number. Then ask if "
+    "there is anything else you can help with."
+)
+RECOVERY_UNANSWERED_TWIN: Final = (
+    "Tell the guest you are back with them: the front desk team could not join just now. Do not "
+    "promise a callback and do not ask for their name or number."
+)
 LINE_INSTRUCTIONS: Final[dict[str, str]] = {
     LINE_TRANSITION: (
         "Tell the guest in one short sentence that you are connecting them with a member of the "
@@ -91,8 +101,11 @@ class LineSpeaker:
         floor_is_ai: Callable[[], bool],
         audit: Callable[[str], None],
         audio_for: AudioSource = no_audio_assets,
+        promise: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._current_ai = current_ai
+        # Whether a callback may be promised (a saved callback record). None: never promised.
+        self._promise = promise
         self._submit = submit_line_done
         self._reason_of = reason_of
         self._floor_is_ai = floor_is_ai
@@ -101,6 +114,9 @@ class LineSpeaker:
         self._tasks: set[asyncio.Task[None]] = set()
         self._handle: SpeechHandle | None = None
         self._cut = False
+        # Bumped by every line request and every cut: a line waiting on the callback record speaks
+        # only if nothing newer has been asked or cut in the meantime.
+        self._generation = 0
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(work)
@@ -110,6 +126,7 @@ class LineSpeaker:
     async def __call__(self, effect: str) -> None:
         head, _, arg = effect.partition(":")
         if head == "ai.say_cut":
+            self._generation += 1
             handle = self._handle
             if handle is not None and not handle.done():
                 handle.interrupt(force=True)
@@ -124,15 +141,58 @@ class LineSpeaker:
             return
         await self._say(arg)
 
+    def _promises_callback(self, line: str) -> bool:
+        """The lines that name a callback: the no-recipients line and the unanswered recovery."""
+        if line == LINE_NO_RECIPIENTS:
+            return True
+        return line == LINE_RECOVERY and self._reason_of() == "unanswered"
+
     async def _say(self, line: str) -> None:
+        self._generation += 1
+        if self._promises_callback(line):
+            # The choice waits for the callback record: it is made in the playout task, never here.
+            self._spawn(self._choose_then_play(line, self._generation))
+            return
+        text = self._text_for(line, promised=False)
+        if text is None:
+            self._audit("say.unknown_line")
+            return
+        await self._play(line, text)
+
+    async def _choose_then_play(self, line: str, generation: int) -> None:
+        promised = False
+        if self._promise is not None:
+            try:
+                promised = await self._promise()
+            except Exception as exc:
+                logger.warning("callback promise not decided (%s)", type(exc).__name__)
+        # The record was awaited: say nothing if the floor moved (or the call ended, whose floor is
+        # none) or another line was asked or cut meanwhile. Nothing is spoken over anyone.
+        if not self._floor_is_ai():
+            self._audit("say.skipped_floor")
+            return
+        if generation != self._generation:
+            self._audit("say.cut")
+            return
+        text = self._text_for(line, promised=promised)
+        if text is None:
+            self._audit("say.unknown_line")
+            return
+        await self._play(line, text)
+
+    def _text_for(self, line: str, *, promised: bool) -> str | None:
         if line == LINE_RECOVERY:
-            text = RECOVERY_INSTRUCTIONS.get(self._reason_of() or "", RECOVERY_DEFAULT)
-            text += RECOVERY_TAIL
-        else:
-            text = LINE_INSTRUCTIONS.get(line, "")
-            if not text:
-                self._audit("say.unknown_line")
-                return
+            reason = self._reason_of() or ""
+            if reason == "unanswered" and not promised:
+                text = RECOVERY_UNANSWERED_TWIN
+            else:
+                text = RECOVERY_INSTRUCTIONS.get(reason, RECOVERY_DEFAULT)
+            return text + RECOVERY_TAIL
+        if line == LINE_NO_RECIPIENTS and not promised:
+            return LINE_NO_RECIPIENTS_TWIN
+        return LINE_INSTRUCTIONS.get(line) or None
+
+    async def _play(self, line: str, text: str) -> None:
         session = agent_session_of(self._current_ai())
         if session is None:
             self._audit("say.no_session")

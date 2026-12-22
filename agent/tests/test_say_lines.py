@@ -16,11 +16,21 @@ from livekit import rtc
 from receptionist import say_lines
 from receptionist.say_lines import (
     LINE_INSTRUCTIONS,
+    LINE_NO_RECIPIENTS_TWIN,
     RECOVERY_DEFAULT,
     RECOVERY_INSTRUCTIONS,
     RECOVERY_TAIL,
+    RECOVERY_UNANSWERED_TWIN,
     LineSpeaker,
 )
+
+
+async def _promised() -> bool:
+    return True
+
+
+async def _not_promised() -> bool:
+    return False
 
 
 class FakeHandle:
@@ -80,8 +90,13 @@ class Harness:
         return None
 
     def speaker(
-        self, audio_for: Callable[[str], AsyncIterator[rtc.AudioFrame] | None] | None = None
+        self,
+        audio_for: Callable[[str], AsyncIterator[rtc.AudioFrame] | None] | None = None,
+        promise: Callable[[], Awaitable[bool]] | None = _promised,
     ) -> LineSpeaker:
+        """The default speaker promises a callback (the saved-callback case); ``promise=None`` or
+        ``_not_promised`` is the no-promise twin."""
+
         async def submit_line_done() -> object:
             return await self.submit()
 
@@ -94,6 +109,7 @@ class Harness:
             reason_of=lambda: self.reason,
             floor_is_ai=lambda: self.floor_ai,
             audit=self.audits.append,
+            promise=promise,
             **kwargs,
         )
 
@@ -127,6 +143,7 @@ async def test_audio_asset_uses_say_without_chat_ctx_or_interruptions(
 
     speaker = harness.speaker(audio_for=lambda line: frames())
     await speaker("ai.say:no_recipients")
+    await settle()  # the callback choice is made in the playout task
     assert len(harness.session.says) == 1
     kwargs = harness.session.says[0]
     assert kwargs["add_to_chat_ctx"] is False
@@ -179,6 +196,7 @@ async def test_recovery_line_uses_reason_text_and_tail(monkeypatch: pytest.Monke
         harness.reason = reason
         harness.session.replies.clear()
         await speaker("ai.say:recovery")
+        await settle()
         expected = RECOVERY_INSTRUCTIONS.get(reason, RECOVERY_DEFAULT) + RECOVERY_TAIL
         assert harness.session.replies[0]["instructions"] == expected
 
@@ -210,3 +228,51 @@ async def test_handler_returns_before_playout(monkeypatch: pytest.MonkeyPatch) -
     await asyncio.wait_for(call, timeout=1)  # completes while the playout is still pending
     assert not harness.session.handles[0].playout.done()
     assert harness.submitted == 0
+
+
+# S1-4c PR B: the callback line is promised only with a saved callback record (decision 2).
+
+
+async def test_no_recipients_line_is_the_no_promise_twin_without_a_saved_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(monkeypatch)
+    speaker = harness.speaker(promise=_not_promised)
+    await speaker("ai.say:no_recipients")
+    await settle()
+    assert harness.session.replies == [
+        {"instructions": LINE_NO_RECIPIENTS_TWIN, "allow_interruptions": False}
+    ]
+    assert "call them back" not in LINE_NO_RECIPIENTS_TWIN
+    assert "name or number" in LINE_NO_RECIPIENTS_TWIN
+
+
+async def test_a_failed_promise_check_gives_the_twin_and_is_audited_by_name_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(monkeypatch)
+
+    async def broken() -> bool:
+        raise RuntimeError("MARKER-promise")
+
+    speaker = harness.speaker(promise=broken)
+    await speaker("ai.say:no_recipients")
+    await settle()
+    assert harness.session.replies[0]["instructions"] == LINE_NO_RECIPIENTS_TWIN
+    assert "MARKER-promise" not in " ".join(harness.audits)
+
+
+async def test_the_unanswered_recovery_line_is_the_twin_without_a_saved_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(monkeypatch)
+    harness.reason = "unanswered"
+    speaker = harness.speaker(promise=_not_promised)
+    await speaker("ai.say:recovery")
+    await settle()
+    assert harness.session.replies == [
+        {
+            "instructions": RECOVERY_UNANSWERED_TWIN + RECOVERY_TAIL,
+            "allow_interruptions": False,
+        }
+    ]
