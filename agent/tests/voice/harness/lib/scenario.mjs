@@ -12,8 +12,11 @@ export function loadScenario(path, wavDir) {
   throw new Error(`scenario ${path} invalid: legacy scenarios are retired; only ui: wren (AH-01..AH-08) runs`);
 }
 
-// Live runs refuse any speak or speak_over step whose WAV is flagged as a placeholder (placeholder: true in manifest.json)
-// and any WAV whose hash no longer matches its pinned sha256 in the manifest.
+// The WAV folder's manifest.json is written by agent/tests/voice/wavs/gen_wavs.mjs: renderAnchors
+// (--render --out-dir, a folder outside the repository) writes the evidence manifest with a pinned sha256 per clip;
+// writePlaceholders writes a placeholder manifest (placeholder: true) for the hermetic tests only. The committed
+// wavs/manifest.json stays empty. assertLiveWavs (below) validates it before a live run: every speak and speak_over
+// clip needs an entry, an entry flagged placeholder is refused, and the file must match its pinned sha256.
 // WAVs whose spoken content depends on the call date. Each must be bound to the run params it was made from.
 export const DATED_WAVS = new Set(["step09_booking_request.wav"]);
 const RUN_PARAMS_PREFIX = "run-params:";

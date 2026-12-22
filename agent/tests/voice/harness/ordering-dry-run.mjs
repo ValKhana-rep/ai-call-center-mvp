@@ -71,7 +71,8 @@ export function synthesizeEvents(scenario, startMs = SYNTHETIC_START_EPOCH) {
     }
   }
   stepId = null;
-  t += 5000; // the worker's shutdown write window, as the live run waits 5 s after hangup
+  // A stand-in shutdown window. A live run waits up to 90 s (CALL_LOG_WAIT_MS) for the call-log write instead.
+  t += 5000;
   push("run_end");
   return events;
 }
@@ -105,7 +106,8 @@ function main() {
   return 0;
 }
 
-// Only when run directly, so the unit tests can import synthesizeEvents without writing anything.
+// Runs only when this file is executed directly, so an importer can call synthesizeEvents or syntheticSample without
+// writing anything. No test imports this file at present.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exit(main());
 }
