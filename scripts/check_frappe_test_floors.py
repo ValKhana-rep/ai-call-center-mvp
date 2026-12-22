@@ -7,6 +7,13 @@ each test module is counted at the base and at HEAD with the SAME function the s
 (``ci_frappe_shards.count_all``, a text scan, imported rather than duplicated), and the check
 fails when a module's count decreases or the module disappears.
 
+Counts alone cannot see a swap (remove ``test_a``, add ``test_b`` in the same module), a rename,
+or a move between modules. So the check also compares test IDENTITIES: each test method definition
+is keyed by (module, class, method) and found with the same regex the planner counts with
+(``ci_frappe_shards.TEST_METHOD_RE``), so identities and counts always agree. An identity present
+at the base and absent at HEAD fails. A move is a removal from the old module, so it needs the
+old module's waiver.
+
 Usage (see the ``root-checks`` job in ``.github/workflows/ci.yml``)::
 
     python3 scripts/check_frappe_test_floors.py --event EVENT --base SHA [--head REV]
@@ -17,8 +24,9 @@ Intended removal or rename: a commit in the range ``base..HEAD`` carries a trail
     Test-removal: <module>: <reason>
 
 ``<module>`` is the dotted module name (for example ``ai_call_center.tests.test_foo``) and
-``<reason>`` is non-empty. Each trailer waives the decrease or disappearance of that one module
-only. The waiver is visible in the PR's commit messages, so reviewers see every removal.
+``<reason>`` is non-empty. Each trailer waives the decrease, disappearance, or identity removal of
+that one module only. The waiver is visible in the PR's commit messages, so reviewers see every
+removal.
 """
 
 from __future__ import annotations
@@ -31,7 +39,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import ci_frappe_shards as shards
@@ -39,6 +48,12 @@ import ci_frappe_shards as shards
 APP_REL = Path("apps") / shards.APP / shards.APP
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TRAILER_RE = re.compile(r"^Test-removal:[ \t]*([^:\s]+):[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+CLASS_HEADER_RE = re.compile(r"^[ \t]*class[ \t]+(\w+)")
+DEF_NAME_RE = re.compile(r"def[ \t]+(test\w*)")
+
+# (dotted module, class name or "" at module level, test method name). A static definition, not a
+# runtime ID: parametrised cases and subTest bodies do not change it.
+Identity = tuple[str, str, str]
 
 
 def git(*args: str) -> bytes:
@@ -52,22 +67,114 @@ def git(*args: str) -> bytes:
     return result.stdout
 
 
-def counts_at(rev: str) -> dict[str, int]:
-    """Static test-method count per module at ``rev``, via the shared planner counter.
+def _extract_app(rev: str, tmp: str) -> Path:
+    """Extract the app tree at ``rev`` from git objects into ``tmp``; return its app directory.
 
-    The app tree is read from git objects (``git archive``), so the base and HEAD sides go
-    through identical code and the working tree is never consulted.
+    The working tree is never consulted, so the base and HEAD sides go through identical code.
     """
     archive = git("archive", "--format=tar", rev, "--", APP_REL.as_posix())
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(tmp, filter="data")
+    return Path(tmp) / APP_REL
+
+
+def counts_at(rev: str) -> dict[str, int]:
+    """Static test-method count per module at ``rev``, via the shared planner counter."""
     with tempfile.TemporaryDirectory() as tmp:
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(tmp, filter="data")
-        return shards.count_all(Path(tmp) / APP_REL)
+        return shards.count_all(_extract_app(rev, tmp))
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _enclosing_class(lines: Sequence[str], index: int, indent: int) -> str:
+    """Name of the class whose body holds the def at ``lines[index]``, or "" at module level.
+
+    Walks up from the def to the nearest header with a smaller indent, repeatedly, so a def nested
+    in a helper inside a class is attributed to that class. Blank and comment lines are skipped.
+    """
+    threshold = indent
+    for j in range(index - 1, -1, -1):
+        line = lines[j]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        level = _indent(line)
+        if level >= threshold:
+            continue
+        header = CLASS_HEADER_RE.match(line)
+        if header:
+            return header.group(1)
+        if level == 0:
+            return ""
+        threshold = level
+    return ""
+
+
+def method_identities(source: str) -> Counter[tuple[str, str]]:
+    """(class, method) for every test method definition in one module, as a multiset.
+
+    Discovery is the planner's own regex (``shards.TEST_METHOD_RE``), so the total always equals
+    ``shards.count_test_methods(source)``. Inheritance is not resolved: a subclass has an identity
+    only for the defs it writes itself, so an inherited method is counted once, at its definition.
+    Two identical (class, method) definitions are two identities, so a removal of one still fails.
+    """
+    lines = source.split("\n")  # same line numbering as the count("\n") below
+    found: Counter[tuple[str, str]] = Counter()
+    for match in shards.TEST_METHOD_RE.finditer(source):
+        definition = DEF_NAME_RE.search(match.group(0))
+        if definition is None:  # cannot happen: TEST_METHOD_RE only matches "def test"
+            continue
+        index = source.count("\n", 0, match.start())
+        cls = _enclosing_class(lines, index, _indent(lines[index]))
+        found[(cls, definition.group(1))] += 1
+    return found
+
+
+def identities_at(rev: str) -> Counter[Identity]:
+    """Every test method definition at ``rev`` as a (module, class, method) multiset."""
+    found: Counter[Identity] = Counter()
+    with tempfile.TemporaryDirectory() as tmp:
+        app = _extract_app(rev, tmp)
+        for module in shards.discover_modules(app):
+            source = shards.module_path(module, app).read_text(encoding="utf-8")
+            for (cls, method), total in method_identities(source).items():
+                found[(module, cls, method)] += total
+    return found
 
 
 def removal_waivers(commit_messages: str) -> dict[str, str]:
     """Module -> reason, from every ``Test-removal:`` trailer line in the range's messages."""
     return {match.group(1): match.group(2) for match in TRAILER_RE.finditer(commit_messages)}
+
+
+def identity_violations(
+    base: Mapping[Identity, int], head: Mapping[Identity, int], waivers: Mapping[str, str]
+) -> list[str]:
+    """One message per test identity defined at the base and missing at HEAD, unless waived.
+
+    A module's waiver covers the identities defined in that module. A test moved to another module
+    shows up here as a removal from its old module, so the old module needs the waiver.
+    """
+    problems: list[str] = []
+    for identity in sorted(base):
+        module, cls, method = identity
+        if module in waivers:
+            continue
+        missing = base[identity] - head.get(identity, 0)
+        if missing <= 0:
+            continue
+        label = f"{module}::{cls}.{method}" if cls else f"{module}::{method}"
+        elsewhere = sorted(
+            {m for (m, c, meth) in head if c == cls and meth == method and m != module}
+        )
+        note = ""
+        if elsewhere:
+            note = f" (now in {', '.join(elsewhere)}: a move is a removal from {module})"
+        times = f" x{missing}" if missing > 1 else ""
+        problems.append(f"{label}: defined at the base, missing at HEAD{times}{note}")
+    return problems
 
 
 def floor_violations(
@@ -104,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         base_counts = counts_at(args.base)
         head_counts = counts_at(args.head)
+        base_ids = identities_at(args.base)
+        head_ids = identities_at(args.head)
         messages = git("log", "--format=%B", f"{args.base}..{args.head}").decode(
             "utf-8", errors="replace"
         )
@@ -111,21 +220,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: cannot read the test tree or history: {exc}", file=sys.stderr)
         return 1
 
-    problems = floor_violations(base_counts, head_counts, removal_waivers(messages))
+    waivers = removal_waivers(messages)
+    problems = floor_violations(base_counts, head_counts, waivers)
+    problems += identity_violations(base_ids, head_ids, waivers)
     if problems:
         print(
-            "Test floor check FAILED: a test was removed or renamed, or a test module was removed."
+            "Test floor check FAILED: a test was removed, renamed or moved, or a test module was"
+            " removed."
         )
         for problem in problems:
             print(f"  - {problem}")
         print(
-            "Fix: restore the test. If the removal or rename is intended, add this trailer to a"
-            " commit in this PR, one line per module, with a reason:"
+            "Fix: restore the test. If the removal, rename or move is intended, add this trailer to"
+            " a commit in this PR, one line per module, with a reason:"
         )
         print("  Test-removal: <module>: <reason>")
-        print("The trailer waives only the named module's count. The reason is required.")
+        print(
+            "The trailer waives only the named module's counts and test identities. A move needs"
+            " the trailer for the OLD module. The reason is required."
+        )
         return 1
-    print(f"Test floor check passed: {len(base_counts)} modules at the base, none lowered.")
+    print(
+        f"Test floor check passed: {len(base_counts)} modules at the base, none lowered, "
+        f"{sum(base_ids.values())} test identities kept."
+    )
     return 0
 
 
