@@ -264,7 +264,7 @@ What the ordering proof checks (`acc_voice_records.py`, `evaluate_ordering`):
 Before any live call, the checker and the capture are dry-run without a site:
 `python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (78 cases: 48 for call 2 and 30 for
 call 3; each case runs the real `check-call` command and must match its expected status and exit code) and
-`node ordering-dry-run.mjs scenarios\call2.yaml` (harness capture, no browser).
+`node ordering-dry-run.mjs test\fixtures\ah-quiet.yaml` (harness capture, no browser; the scenario argument is required).
 
 Still required before a live call 2 or 3 (not solved by the checker; listed so they are not assumed):
 

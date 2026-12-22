@@ -1,9 +1,9 @@
 # Autonomous voice harness (Phase 1 prep)
 
-**S2-10: the legacy caller page is retired.** `agent/demo/caller.html` no longer exists, and the harness
-refuses every run that is not `ui: wren` (offline included, with the retired-page message; live runs keep the
-call-token message). Only the `ui: wren` calls started from the call chip run. The legacy `call1`-`call8`
-scenarios and the WAV set remain in the repository until the S2-10b cleanup; `--check-only` still works for them.
+**S2-10 / S2-10b: the legacy caller page and its scenarios are retired.** `agent/demo/caller.html` no longer exists.
+The harness accepts only `ui: wren` scenarios (AH-01..AH-08). The SAPI WAV set, `wavs/gen_wavs.ps1`,
+`wavs/run-params-call2.json`, `SCENARIOS-4-8.md` and `scenarios/call1.yaml`-`call8.yaml` (including `call7b`) are
+deleted. `wavs/gen_wavs.mjs` stays: it renders the AH clips into an evidence folder outside the repository.
 
 The description below is the legacy page's, kept for history. It used to drive the page in Chromium with fixed WAV utterances, so the real
 receptionist can be exercised without a person speaking. Synthetic data only. Prep only in this
@@ -27,13 +27,13 @@ it runs no worker, tests or builds.
 3. `ACC_VOICE_PRERUN_SNAPSHOT` is the Hub's pre-run `hub-snapshot`, taken within 30 minutes of the call.
 4. `ACC_SITE_CLOCK_URL` is the site (for the clock offset). The run refuses without it, before any call is reserved.
 5. `ACC_WORKER_LOG` is a new, empty, readable file, created before the harness starts.
-6. `npm test` and `node ordering-dry-run.mjs scenarios\call2.yaml` pass on the pinned harness commit.
+6. `npm test` and `node ordering-dry-run.mjs test\fixtures\ah-quiet.yaml` pass on the pinned harness commit.
 
 ## What it does (and what it does not)
 
 | Piece | Where | Notes |
 |---|---|---|
-| Static server | `lib/server.mjs` | `agent/demo` on `127.0.0.1:5173` only. WAVs under `/__wavs/`. |
+| Pages | `run-call.mjs`, `lib/ah-steps.mjs` | The Wren page (and the Desk page for staff steps) only. No static server: the legacy caller page and `lib/server.mjs` were removed in S2-10b. |
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
@@ -41,7 +41,7 @@ it runs no worker, tests or builds.
 | Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
-| Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in the legacy `caller.html`, retired in S2-10), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
+| Network | `run-call.mjs` | Only the Wren and Desk origins, the LiveKit host in live mode, and `ACC_ALLOWED_ORIGINS`. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
 | Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB by `hub-snapshot`, a read-only database read; the harness holds no record credential and runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
@@ -57,19 +57,20 @@ Not done, on purpose:
   harness records what it played and the agent's state. Speech content is judged from the audio.
 - **No LiveKit or Gemini call in prep.** `--offline` never mints, connects or reserves a call.
 
-## Scenarios (owner plan)
+## Scenarios and WAV folder (AH protocol contract)
 
-| File | Calls | Steps | Notes |
-|---|---|---|---|
-| `scenarios/call1.yaml` | 1 | run sheet 1, 2 (E2E-01) | greeting, two utterances, hang up |
-| `scenarios/call2.yaml` | 2 | run sheet 3, 5, 9, 10, 13 | adds the step 6 identity line and the page's own code entry, because 9, 10 and 13 need a verified caller. Step 9: spoken yes, no click; then the page's Confirm (step 10). |
-| `scenarios/call3.yaml` | 3 | run sheet 19 | new room, new dispatch |
-| `scenarios/call4.yaml` … `call8.yaml` | 4–8 (authorized up to 8 total calls; upgrade cap-3 ledger via `upgrade-cap.mjs`) | none (owner extension) | five extra scenarios: KB gaps and ticket consent; verified reschedule; complaint; warm-transfer request (handoff disabled); confused caller. See `SCENARIOS-4-8.md` for the plan, expected records, check rules, and prerequisites. |
+The only scenarios are `scenarios/ah01.yaml` … `ah08.yaml` (`ui: wren`, campaign `acc-ah-protocol`). Every `speak`
+and `speak_over` clip must be listed in the `manifest.json` of the WAV folder in use and be present in that folder.
+The committed `wavs/manifest.json` has no entries and the repository ships no WAV. The AH clips are rendered by
+`wavs/gen_wavs.mjs --render --out-dir <absolute evidence folder>`, which writes its own `manifest.json` there.
 
-Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse a placeholder WAV
-(`placeholder: true` in `wavs/manifest.json`) and any WAV whose hash differs from the manifest.
-`step09_booking_request.wav` is regenerated for call 2 (Wednesday 9 December 2026, from
-`wavs/run-params-call2.json`). Its phase 0 placeholder is in git history only.
+- **Offline checks** name that folder explicitly: `node run-call.mjs --check-only --scenario scenarios/ah01.yaml --wav-dir <abs folder>`
+  and `node run-call.mjs --fake-room --scenario scenarios/ah01.yaml --wav-dir <abs folder> --run-root <abs>`.
+- **Without `--wav-dir`** the committed folder `agent/tests/voice/wavs` is used.
+- **Live runs** read clips from that committed folder only: `modeRefusal` (`lib/ah-guards.mjs`) refuses `--wav-dir`
+  outside `--fake-room` and `--check-only`. The AH clips and their manifest entries are never committed, so they must
+  be present in that folder of the run checkout; otherwise the run is refused before any reservation.
+- Live clips are checked against the manifest sha256 (`assertLiveWavs`).
 
 ## Live inputs (all required; none has a default)
 
@@ -91,7 +92,7 @@ load that file into `process.env`, where the browser would inherit it.
 ## Preconditions for a live call (none met in prep)
 
 1. Owner confirmations listed in `Phase 1 prep report`, section "Owner confirmations".
-2. `step09_booking_request.wav` regenerated from the call 2 run params and bound to them (`run_params_sha256` in the manifest). **Not done:** the committed WAV is a placeholder, so the live gate refuses it until it is regenerated (see the next section).
+2. The AH clip folder (see "Scenarios and WAV folder") is generated and its manifest pinned; the live gate refuses a clip whose hash differs from the manifest.
 3. The worker running from the same `agent` SHA as the rest of the run.
 4. Free-tier availability and billing settings confirmed (owner).
 5. Read-back credentials available to the snapshot program through `request_secret` (not in a file
@@ -104,36 +105,11 @@ load that file into `process.env`, where the browser would inherit it.
    absence while `history[0]` is `call1`, and refuses any other campaign value.
 7. `ACC_VOICE_BASELINE` names the Q14 baseline snapshot for this run, and the pre-run snapshot matches it.
 
-## Regenerate the step 9 WAV (from run params)
+## Render the AH clips (evidence folder)
 
-**Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is step 2 below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
-
-1. Set `"weekday_date"` in `agent/tests/voice/wavs/run-params-call2.json` to the actual call date (Mon-Fri, within 14 days ahead of today).
-2. Regenerate step 9 and update its manifest entry (single command). `-UpdateManifest` records `run_params_sha256` (the hash of the run-params file) and clears the placeholder; the live gate refuses the WAV if that file changes afterwards.
-3. Check: `npm test` (the step 9 test reads the date from the run params).
-
-**TODO (Hub setup):** step 2 is still the Windows-only PowerShell command below (`gen_wavs.ps1` uses the Windows SAPI voice). No Linux equivalent is set up on the Hub yet. Keep this reference until the Hub has one:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_wavs.ps1 -RunParams agent\tests\voice\wavs\run-params-call2.json -Names step09_booking_request.wav -UpdateManifest
-```
-
-
-The weekday is chosen on the session day (runbook Q14) and recorded in the run manifest. Write a
-run-params file from it, then regenerate, from the repository root:
-
-```text
-run-params.json: {"weekday_date": "YYYY-MM-DD"}   (Mon-Fri, within 14 days ahead)
-```
-
-The same TODO applies to this regeneration command: until the Hub has a Linux form, run the Windows-only `gen_wavs.ps1` from the reference above with `-RunParams <path to run-params.json>`.
-
-Without `-RunParams` the script refuses to regenerate step 9 (exit 2). The `-UpdateManifest` switch
-clears the placeholder flag and records the date source.
-
-PowerShell 5.1 writes the manifest with a UTF-8 BOM and reorders keys, so the call 2 manifest was
-edited in place (step 9 entry only). Check `git diff` after any regeneration and keep the diff to
-the regenerated entry.
+`wavs/gen_wavs.mjs --render --out-dir <absolute folder outside the repository>` renders the AH anchor clips and
+writes their `manifest.json` there. The retired SAPI step-9 regeneration (`gen_wavs.ps1`, `run-params-call2.json`)
+is removed; nothing in this folder is regenerated by hand.
 
 ## Worker start (Phase 1, not started in prep)
 
@@ -162,19 +138,19 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 ```bash
 npm ci                                                     # pinned playwright-core and yaml only
 npm test                                                   # 288 hermetic tests
-node ordering-dry-run.mjs scenarios/call2.yaml            # synthetic capture, no browser, no network (X-10)
+node ordering-dry-run.mjs test/fixtures/ah-quiet.yaml     # synthetic capture, no browser, no network (X-10); the scenario argument is required
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
-node run-call.mjs --check-only --scenario scenarios/call1.yaml
-node run-call.mjs --offline --scenario scenarios/call1.yaml   # S2-10: refused (legacy page retired); only ui: wren runs offline
+node run-call.mjs --check-only --scenario scenarios/ah01.yaml --wav-dir <abs AH clip folder>
+node run-call.mjs --fake-room --scenario scenarios/ah01.yaml --wav-dir <abs AH clip folder> --run-root <abs>   # offline fake room
 # LIVE: one call. Every value is an absolute path; none has a default. The Hub writes the pre-run
 # snapshot just before the call; ACC_WORKER_LOG is the worker log the stop rule watches.
 export ACC_VOICE_CALL_COUNTER="<abs path to the existing campaign ledger>"
 export ACC_VOICE_BASELINE="<abs path to the Q14 baseline snapshot>"
 export ACC_VOICE_PRERUN_SNAPSHOT="<abs path to the pre-run snapshot written on the Hub>"
 export ACC_WORKER_LOG="<abs path to the worker log>"
-node run-call.mjs --scenario scenarios/call1.yaml --keys-file <abs> --run-root <abs>
+node run-call.mjs --scenario scenarios/ah01.yaml --keys-file <abs> --run-root <abs>   # live: refused until the AH wav/live decision (see Scenarios)
 ```
 
 ## Worker log on the Hub (a fresh file per run)

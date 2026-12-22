@@ -2,7 +2,7 @@
   "name": "acc-voice-harness",
   "version": "0.1.0",
   "private": true,
-  "description": "Autonomous voice harness for the AI Call Center receptionist (Phase 1 prep). Drives agent/demo/caller.html in Chromium with fixed WAV utterances. Synthetic data only.",
+  "description": "Autonomous voice harness for the AI Call Center receptionist (Phase 1 prep). Drives the ui: wren pages (AH protocol) in Chromium with clip utterances (S2-10b: the legacy caller page is retired). Synthetic data only.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -10,7 +10,6 @@
   "scripts": {
     "test": "node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/ah.test.mjs test/fake-room.test.mjs test/journeys.test.mjs test/guest-live-refusal.test.mjs test/suite-list.test.mjs test/context.test.mjs test/preflight.test.mjs",
     "journeys:plan": "node journeys/run-journeys.mjs --offline",
-    "offline": "node run-call.mjs --offline --scenario scenarios/call1.yaml",
     "preflight": "node preflight-report.mjs"
   },
   "dependencies": {

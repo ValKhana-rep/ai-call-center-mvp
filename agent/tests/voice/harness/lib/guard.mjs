@@ -10,12 +10,10 @@ export function debugRefusal(env = process.env) {
 
 // S1-3: a live call token comes only from the worker call-token endpoint. A live ui: wren run (S2-8) never
 // mints: the site asks the call-token endpoint and the harness injects only the campaign admission, so it
-// passes { wren: true }. S2-10: the legacy caller page is retired, so every other run (live or offline) is
-// refused; an offline legacy run gets LEGACY_PAGE_REFUSAL, a live one keeps LIVE_TOKEN_REFUSAL.
+// passes { wren: true }. S2-10b: the legacy caller page and its mint path are removed, so no other run gets a token.
 // Returns the reason for a refused run, or null when the run may go on.
 export const LIVE_TOKEN_REFUSAL = "live tokens come from the worker call-token endpoint";
-export const LEGACY_PAGE_REFUSAL = "the legacy caller page is retired; only ui: wren calls started from the call chip run";
-export function liveTokenRefusal(args, { wren = false } = {}) {
+export function liveTokenRefusal({ wren = false } = {}) {
   if (wren === true) return null;
-  return args && args.offline ? LEGACY_PAGE_REFUSAL : LIVE_TOKEN_REFUSAL;
+  return LIVE_TOKEN_REFUSAL;
 }

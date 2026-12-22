@@ -1,0 +1,5 @@
+# A legacy-shaped scenario (no ui: wren). The loader must refuse it (S2-10b).
+id: call1
+max_seconds: 60
+steps:
+  - {id: a, do: hangup}

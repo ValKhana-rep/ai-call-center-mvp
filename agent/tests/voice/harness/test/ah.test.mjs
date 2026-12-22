@@ -18,7 +18,6 @@ import {
 } from "../../wavs/gen_wavs.mjs";
 
 const SCENARIOS_DIR = fileURLToPath(new URL("../scenarios/", import.meta.url));
-const WAV_DIR = fileURLToPath(new URL("../../wavs/", import.meta.url));
 const ROOT = new URL("../../../../../", import.meta.url);
 const EXPECTED = fileURLToPath(new URL("docs/receptionist/contracts/expected-records.json", ROOT));
 const CONTRACT_MD = fileURLToPath(new URL("docs/receptionist/contracts/dom-contract.md", ROOT));
@@ -67,12 +66,10 @@ describe("scenario format (ui: wren)", () => {
     }
   });
 
-  test("T-A3 legacy scenarios still load with the real WAV folder", () => {
-    const wavDir = WAV_DIR;
-    for (let n = 1; n <= 8; n++) {
-      const file = join(SCENARIOS_DIR, `call${n}.yaml`);
-      assert.equal(loadScenario(file, wavDir).ui, undefined, `call${n} stays on the legacy path`);
-    }
+  test("T-A3 legacy scenarios are refused: only ui: wren loads", () => {
+    const file = join(tmp(), "call1.yaml");
+    writeFileSync(file, "id: call1\nmax_seconds: 60\nsteps:\n  - {id: a, do: hangup}\n");
+    assert.throws(() => loadScenario(file, sharedWavs), /legacy scenarios are retired/);
   });
 
   test("T-A4 every scenario is bound to expected-records.json (section 2.3)", () => {

@@ -21,23 +21,8 @@ import { EventEmitter } from "node:events";
 import { STOP_RULE_NAMES, createLogTail, createCallLogWatcher, createStopWatcher, createMultiWatcher, waitForCallLog } from "../lib/stoprules.mjs";
 import { createContainerLogReader } from "../lib/container-log.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
-import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
-import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
 
-test("per-scenario caps: AH scenarios take 6-10 minutes, legacy scenarios keep 1-180 seconds", () => {
-  assert.deepEqual(maxCallSecondsRange({ campaign: AH_CAMPAIGN.id }), [360, 600]);
-  assert.deepEqual(maxCallSecondsRange({}), [1, 180]);
-  const wavDir = dir();
-  writeFileSync(join(wavDir, "manifest.json"), JSON.stringify({ wavs: [] }));
-  const write = (name, doc) => { const p = join(wavDir, name); writeFileSync(p, doc); return p; };
-  const steps = "steps:\n  - id: s1\n    do: wait_agent\n    state: listening\n";
-  const ok = loadScenario(write("ok.yaml", `id: AH-01\ncampaign: acc-ah-protocol\nmax_seconds: 360\n${steps}`), wavDir);
-  assert.equal(ok.max_seconds, 360);
-  assert.throws(() => loadScenario(write("short.yaml", `id: AH-02\ncampaign: acc-ah-protocol\nmax_seconds: 300\n${steps}`), wavDir), /360\.\.600/);
-  assert.throws(() => loadScenario(write("long.yaml", `id: AH-03\ncampaign: acc-ah-protocol\nmax_seconds: 900\n${steps}`), wavDir), /360\.\.600/);
-  assert.throws(() => loadScenario(write("legacy.yaml", `id: L1\nmax_seconds: 300\n${steps}`), wavDir), /1\.\.180/);
-  assert.throws(() => loadScenario(write("unknown.yaml", `id: U1\ncampaign: other-campaign\nmax_seconds: 120\n${steps}`), wavDir), /not a known campaign/);
-});
+import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
 
 test("call-relative clock: T+mm:ss.mmm from one performance.now() anchor; site clock stays secondary", () => {
   assert.equal(formatT(0), "T+00:00.000");

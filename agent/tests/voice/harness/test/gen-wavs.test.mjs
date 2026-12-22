@@ -578,10 +578,9 @@ test("anchor texts carry no digit runs, so a verification code is never rendered
   assert.deepEqual(ANCHORS.map((a) => a.id), ["ah_anchor_opening", "ah_anchor_verification_entry", "ah_anchor_ah08_interrupt"]);
 });
 
-test("the shipped manifest still parses and carries no anchor entries (committed WAVs are not touched here)", () => {
-  const manifest = readManifest(join(WAVS, "manifest.json"));
-  assert.ok(Array.isArray(manifest.wavs) && manifest.wavs.length > 0);
-  assert.ok(!manifest.wavs.some((w) => w.file.startsWith("ah_anchor_")), "no anchor entry is committed by this change");
+test("the committed manifest has no entries and no speech clip is shipped (the SAPI set is retired, S2-10b)", () => {
+  assert.deepEqual(readManifest(join(WAVS, "manifest.json")).wavs, [], "no committed entry");
+  assert.deepEqual(readdirSync(WAVS).filter((f) => f.endsWith(".wav")), [], "no committed WAV");
 });
 
 test("no anchor clip is committed in the repository wavs folder", () => {
