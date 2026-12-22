@@ -41,7 +41,7 @@ Prefix `wren-call-` (following the site's `wren-*` test ids).
 
 ## 3. Desk ticket call panel
 
-Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visible while `call_panel.join_view` reports a call, while a Join is under way and while the call is live.
+Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visible while `call_panel.join_view` reports a call, while a Join is under way and while the call is live. Hold, Resume, Return to AI and Hang up wait at most 20 s for an answer; then a message is shown and the buttons work again. A Hang up that is not confirmed leaves locally, and `acc-call-ended` says that the caller may still be connected.
 
 | `data-testid` | Element | Contract |
 |---|---|---|

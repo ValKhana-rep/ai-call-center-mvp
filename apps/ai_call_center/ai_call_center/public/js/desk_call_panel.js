@@ -201,6 +201,7 @@
     let grantId = null; // the one grant this tab holds; release is bound to it
     let pageHiding = false;
     let busy = false;
+    let leaveText = null; // the end text of the Leave that is hanging up right now, or null
     let joining = false; // a Join is under way (busy also covers the call actions)
     let joinSeq = 0; // raised by every Join: a join_view answer asked for before it is out of date
     let readSeq = 0; // the number of the latest join_view read asked for
@@ -682,7 +683,7 @@
         endAction(); // an action still pending is about the call that has just ended
         releaseGrant();
         canPublish = false;
-        endText = TEXT.ended;
+        endText = leaveText || TEXT.ended; // a Leave says what it knows, never that the call ended
         setError(null);
         render();
       });
@@ -770,7 +771,13 @@
       try {
         if (call) {
           // The core drops a pending room token first (its attempt is cancelled), then the Join waits return.
-          const hanging = call.hangUp();
+          leaveText = text;
+          let hanging;
+          try {
+            hanging = call.hangUp(); // the core says "ended" before this returns
+          } finally {
+            leaveText = null;
+          }
           cancelWaits();
           releaseGrant(); // takes this call's grant now, before a new Join can hold another one
           await hanging;

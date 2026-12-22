@@ -1599,6 +1599,38 @@ test("Hang up that is not confirmed (no answer, or no server) leaves locally onc
   }
 });
 
+test("an unconfirmed Hang up never says that the call ended, also while the disconnect is still running", async () => {
+  const disconnecting = deferred();
+  const ctx = setup({ routes: { ISSUE: () => Promise.reject(new Error("offline")) } });
+  ctx.LK.Room = class extends FakeRoom {
+    async disconnect() {
+      await disconnecting.promise;
+      return super.disconnect();
+    }
+  };
+  const root = await joinCall(ctx, inState("transferred"));
+  const click = clickHangUp(root);
+  await settle();
+  const ended = () => byTestId(root, "acc-call-ended").text();
+  assert.doesNotMatch(ended(), /Call ended/, "while disconnecting");
+  assert.match(ended(), /caller may still be connected/, "while disconnecting");
+  disconnecting.resolve();
+  await click;
+  assert.match(ended(), /caller may still be connected/);
+});
+
+test("Hang up with no clear answer from the worker is unconfirmed too: a failed request, or a 500", async () => {
+  for (const when of ["failed request", "500"]) {
+    const ctx = setup();
+    const root = await joinCall(ctx, inState("transferred"));
+    if (when === "500") ctx.workerReplies.action = { status: 500, body: {} };
+    else ctx.workerReplies.actionGate = Promise.reject(new Error("offline"));
+    await clickHangUp(root);
+    assert.equal(ctx.panel.inCall, false, when);
+    assert.match(byTestId(root, "acc-call-ended").text(), /caller may still be connected/, when);
+  }
+});
+
 test("a late answer of an old call's action never touches a newer Join", async () => {
   for (const action of ["hang up", "return to AI"]) {
     const late = deferred();
