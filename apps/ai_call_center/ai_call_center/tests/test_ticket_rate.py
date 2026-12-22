@@ -147,10 +147,17 @@ class TestPortalTicketRate(FrappeTestCase):
 		values = {"doctype": "HD Ticket", "subject": subject, "description": "<p>test</p>"}
 		if ref is not None:
 			values[REF_FIELD] = ref
-		# The AI principal inserts inside the same scope the ticket tools use (``ai_call_center.api.ticket``).
-		scope = ticket_guard.ai_ticket_write() if user == self.ai else nullcontext()
+		scope = nullcontext()
+		if user == self.ai:
+			# The AI principal inserts the way the ticket tools do (``ai_call_center.api.ticket``): inside their scope,
+			# unlinked and with no description, so ``after_insert`` runs no step that needs native ``HD Ticket`` write.
+			del values["description"]
+			scope = ticket_guard.ai_ticket_write()
+		doc = frappe.get_doc(values)
+		if user == self.ai:
+			doc.flags.ai_ticket_intent = {"raised_by": "", "contact": None, "customer": None}
 		with scope:
-			inserted = frappe.get_doc(values).insert(ignore_permissions=True)
+			inserted = doc.insert(ignore_permissions=True)
 		self.tickets.append(inserted.name)
 		return inserted
 
