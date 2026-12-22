@@ -19,6 +19,7 @@ import frappe
 from frappe.utils import add_days, get_datetime, getdate
 
 from ai_call_center import booking, mis, service_catalogue
+from ai_call_center.api import ticket as ticket_api
 from ai_call_center.boundary import InvalidRequest
 from ai_call_center.tests.support import Response, events_for, http, unique
 from ai_call_center.tests.test_book03_3_tools import REASON, BookingToolsTestCase
@@ -338,6 +339,19 @@ class TestRequestBlock(BookingToolsTestCase):
 		sorrel = self.create(session, self.body(self.dining(day, hour=7, outlet="sorrel-and-sea-moss")))
 		self.assertEqual(sorrel.status, 200, sorrel.body)
 		self.addCleanup(self.remove_ticket, sorrel.message["data"]["ticket_id"])
+
+	def test_cascade_accepts_its_closing_minute_and_refuses_the_next(self) -> None:
+		day = next(self.slots).date()
+		session = self.verified_session()
+		last = self.create(session, self.body(self.dining(day, hour=22, minute=30)))
+		self.assertEqual(last.status, 200, last.body)
+		self.addCleanup(self.remove_ticket, last.message["data"]["ticket_id"])
+		late = self.create(session, self.body(self.dining(day, hour=22, minute=31)))
+		self.assertEqual(late.status, 400, late.body)
+		# The 400 body names no reason (boundary); the reason is checked on the parser itself.
+		with self.assertRaises(InvalidRequest) as refused:
+			ticket_api._dining(self.dining(day, hour=22, minute=31))
+		self.assertEqual(refused.exception.reason, "outside_outlet_hours")
 
 	def test_invalid_dining_blocks_are_400(self) -> None:
 		day = next(self.slots).date()
