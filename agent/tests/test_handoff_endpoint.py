@@ -24,12 +24,21 @@ from receptionist.config import (
     load_handoff_settings,
     load_settings,
 )
-from receptionist.handoff_endpoint import BODY_MAX, REFUSED_BODY, ROUTE, HandoffEndpoint, Reply
+from receptionist.handoff_endpoint import (
+    BODY_MAX,
+    REFUSED_BODY,
+    ROUTE,
+    ROUTE_MAX_REQUESTS,
+    HandoffEndpoint,
+    HandoffRouter,
+    Reply,
+)
 from receptionist.secrets import Secret
 from tests.contract_fake import FakeSite
 from tests.handoff_support import (
     ROOM_NAME,
     STAFF_USER,
+    UNISSUED_TOKEN,
     Harness,
     handoff_call,
     live_mic,
@@ -192,7 +201,7 @@ async def test_every_refusal_is_the_same_constant_response(
             "extra field": (ORIGIN, JSON, b'{"handoff_token":"x","room":"other"}'),
             "no token field": (ORIGIN, JSON, b"{}"),
             "token not a string": (ORIGIN, JSON, b'{"handoff_token":1}'),
-            "unknown token": (ORIGIN, JSON, body_of("unknown-token")),
+            "unknown token": (ORIGIN, JSON, body_of(UNISSUED_TOKEN)),
             "empty token": (ORIGIN, JSON, body_of("")),
         }
         replies: dict[str, Reply] = {}
@@ -209,7 +218,7 @@ async def test_every_refusal_is_the_same_constant_response(
         assert h.minter.minted == []  # no room token for any of them
         # The server was asked only about the one well-formed but unknown token.
         validates = [r for r in site.requests if r.path.endswith("handoff.validate")]
-        assert len(validates) == 1 and validates[0].params == {"handoff_token": "unknown-token"}
+        assert len(validates) == 1 and validates[0].params == {"handoff_token": UNISSUED_TOKEN}
         assert json.loads(REFUSED_BODY) == {"result": "refused"}
 
 
@@ -225,11 +234,15 @@ async def test_other_sessions_and_capped_presentations_get_the_same_refusal(
                 origin=ORIGIN, content_type=JSON, body=body_of(token)
             )
         endpoint = endpoint_for(h)
-        unknown = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of("nope"))
+        unknown = await endpoint.process(
+            origin=ORIGIN, content_type=JSON, body=body_of(UNISSUED_TOKEN)
+        )
         assert (foreign.status, foreign.body) == (unknown.status, unknown.body)
         assert (unknown.status, unknown.body) == (403, REFUSED_BODY)
         # The per-call attempt cap: a third presentation is refused even with the right token.
-        await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of("nope-2"))
+        await endpoint.process(
+            origin=ORIGIN, content_type=JSON, body=body_of(UNISSUED_TOKEN + "-2")
+        )
         capped = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of(token))
         assert (capped.status, capped.body) == (403, REFUSED_BODY)
         assert h.minter.minted == []
@@ -239,7 +252,7 @@ async def test_a_failure_inside_the_runtime_is_the_same_refusal() -> None:
     runtime = mock.AsyncMock()
     runtime.present.side_effect = RuntimeError("synthetic: boom MARKER-handoff-0001")
     endpoint = HandoffEndpoint(runtime, settings())
-    reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of("t"))
+    reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of(UNISSUED_TOKEN))
     assert (reply.status, reply.body) == (403, REFUSED_BODY)
 
 
@@ -293,10 +306,10 @@ async def test_a_listed_origin_is_echoed_and_an_unknown_origin_gets_no_cors_head
     runtime = mock.AsyncMock()
     runtime.present.return_value = None
     endpoint = HandoffEndpoint(runtime, settings(staff_origins=(ORIGIN, WEBSITE)))
-    listed = await endpoint.process(origin=WEBSITE, content_type=JSON, body=body_of("t"))
+    listed = await endpoint.process(origin=WEBSITE, content_type=JSON, body=body_of(UNISSUED_TOKEN))
     assert (listed.status, listed.allow_origin) == (403, WEBSITE)
     unknown = await endpoint.process(
-        origin="https://evil.example", content_type=JSON, body=body_of("t")
+        origin="https://evil.example", content_type=JSON, body=body_of(UNISSUED_TOKEN)
     )
     assert (unknown.status, unknown.body, unknown.allow_origin) == (403, REFUSED_BODY, None)
 
@@ -363,7 +376,7 @@ async def test_the_adapter_refuses_oversize_bodies_without_asking_the_server() -
 async def test_the_adapter_refuses_the_wrong_origin_without_cors_headers() -> None:
     runtime = mock.AsyncMock()
     endpoint = HandoffEndpoint(runtime, settings())
-    body = body_of("t")
+    body = body_of(UNISSUED_TOKEN)
     headers = {
         "Origin": "http://evil.example",
         "Content-Type": JSON,
@@ -415,3 +428,27 @@ async def test_the_listener_binds_only_the_configured_address_and_survives_a_bus
     busy = HandoffEndpoint(mock.AsyncMock(), settings())
     assert await busy.start() is False
     await busy.aclose()
+
+
+async def test_a_malformed_handoff_token_never_consumes_the_router_window() -> None:
+    """A token that is not of the server's shape is refused in process(), before the router: it
+    never takes one of the router's request slots, however many arrive."""
+    router = HandoffRouter(clock=lambda: 0.0)
+    endpoint = HandoffEndpoint(router, settings())
+    malformed = ["", "t", "unknown-token", "x" * 31, "x" * 257, "has space " + "x" * 40, "a/b" * 12]
+    for token in malformed:
+        for _ in range(ROUTE_MAX_REQUESTS + 1):
+            reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of(token))
+            assert (reply.status, reply.body) == (403, REFUSED_BODY)
+    assert router._admit() == []  # the window is untouched: no slot was taken
+
+
+async def test_a_well_shaped_handoff_token_still_consumes_the_router_window() -> None:
+    router = HandoffRouter(clock=lambda: 0.0)
+    endpoint = HandoffEndpoint(router, settings())
+    for _ in range(ROUTE_MAX_REQUESTS):
+        reply = await endpoint.process(
+            origin=ORIGIN, content_type=JSON, body=body_of(UNISSUED_TOKEN)
+        )
+        assert (reply.status, reply.body) == (403, REFUSED_BODY)  # refused by the router
+    assert router._admit() is None  # the window is full: the well-shaped requests were counted

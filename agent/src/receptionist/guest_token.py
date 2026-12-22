@@ -2,8 +2,10 @@
 
 ``POST /azure-haven/api/call-token`` on the worker's always-on handoff listener mints ONE guest
 token for ONE reserved call. The order of work is fixed: every cheap refusal first (method, query,
-origin, content type, body size), then the real client address and the rate limits, then the body
-and its schema, then the campaign admission and the reservation in one ``BEGIN IMMEDIATE``
+origin, content type, body size), then the real client address, the body and its schema, then the
+campaign admission's signature and claims (no ledger access). Only a request whose admission
+verifies is charged against the rate limits (the global and per-client buckets), so a malformed or
+unsigned request never consumes a shared bucket. Then the reservation in one ``BEGIN IMMEDIATE``
 transaction, and only then the token. A reservation exists before any usable token does (addendum
 A-1). A guest token can start billable work only through :func:`admit_job`, the ``on_request`` hook
 of the worker: a job is accepted only when its reservation is RESERVED, its room matches, its claim
@@ -422,10 +424,13 @@ class GuestTokenEndpoint:
             if request.content_length is not None and request.content_length > GUEST_BODY_MAX:
                 raise Reject(413, "body_too_large")
             key = self._client_key(request)
-            if not self._limiter.allow(key):
-                raise Reject(429, "rate_limited", retry_after=RETRY_AFTER_S)
             data = await self._read_json(request)
             admission, history, dropped = parse_request(data)
+            # A malformed or unsigned request is refused here, before any shared bucket is charged:
+            # only a request that carries a valid signature may use the global or per-client limit.
+            self._verify(admission)
+            if not self._limiter.allow(key):
+                raise Reject(429, "rate_limited", retry_after=RETRY_AFTER_S)
             block = self._context_block(history, dropped)
             reservation = await self._reserve_or_refuse(admission)
             return await self._mint_response(origin, reservation, block)
@@ -478,6 +483,20 @@ class GuestTokenEndpoint:
         except Exception as exc:
             logger.error("guest chat context dropped (%s)", type(exc).__name__)
             return ""
+
+    def _verify(self, admission: str) -> None:
+        """The HMAC check (constant time) and the claims, with no ledger access. A failure is
+        ``403 admission_invalid``; it is refused before the rate limits are charged."""
+        try:
+            verify_admission(
+                admission,
+                self._admission_key,
+                now=self.clock(),
+                campaign=self._settings.campaign,
+            )
+        except AdmissionInvalid as exc:
+            logger.debug("guest admission refused (%s)", exc)
+            raise Reject(403, "admission_invalid") from None
 
     async def _reserve_or_refuse(self, admission: str) -> Reservation:
         try:

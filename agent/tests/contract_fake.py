@@ -1187,7 +1187,9 @@ def _verification_state(call: Call) -> Result:
 
 # --- browser human handoff (HANDOFF-01; `handoff-01-server` api/handoff.py, docs/12 §1.10) -------
 
-HANDOFF_TOKEN_PREFIX = "MARKER-handoff-"  # every grant secret the fake issues
+# Every grant secret the fake issues. Padded to the server's token shape (32 to 256 characters
+# of letters, digits, "_" and "-"; handoff_endpoint.TOKEN_SHAPE), so it reaches the router.
+HANDOFF_TOKEN_PREFIX = "MARKER-handoff-" + "0" * 24 + "-"
 HANDOFF_TOKEN_MAX = 256
 GRANT_TTL = timedelta(minutes=5)  # `handoff.GRANT_TTL_MINUTES`
 STAFF_ROLES = ("Agent", "Agent Manager")

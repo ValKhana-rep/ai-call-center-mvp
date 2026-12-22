@@ -40,6 +40,7 @@ from tests.handoff_support import (
     OTHER_STAFF,
     ROOM_NAME,
     STAFF_USER,
+    UNISSUED_TOKEN,
     Harness,
     handoff_call,
     live_mic,
@@ -940,14 +941,14 @@ async def test_a_refused_presentation_costs_the_backend_at_most_one_validation(
         before = _validations(site)
         for _ in range(5):  # a guesser who knows a waiting call's ticket
             reply = await endpoint.process(
-                origin=ORIGIN, content_type=JSON, body=post("guess-token", ticket)
+                origin=ORIGIN, content_type=JSON, body=post(UNISSUED_TOKEN, ticket)
             )
             assert reply.status == 403
         assert _validations(site) - before == 5  # one per request, never one per waiting call
         before = _validations(site)
         for _ in range(5):  # ... and one who knows no ticket at all costs the backend nothing
             reply = await endpoint.process(
-                origin=ORIGIN, content_type=JSON, body=post("guess-token", "HD-TICKET-UNKNOWN")
+                origin=ORIGIN, content_type=JSON, body=post(UNISSUED_TOKEN, "HD-TICKET-UNKNOWN")
             )
             assert reply.status == 403
         assert _validations(site) == before
@@ -976,19 +977,21 @@ async def test_the_request_may_carry_only_a_token_and_a_ticket() -> None:
             seen.append((token, ticket_id))
 
     endpoint = HandoffEndpoint(Spy(), settings())
-    shapes = {
-        "both": (b'{"handoff_token":"t","ticket_id":"HD-1"}', 403),
-        "token only": (b'{"handoff_token":"t"}', 403),
-        "ticket not a string": (b'{"handoff_token":"t","ticket_id":1}', 403),
-        "ticket empty": (b'{"handoff_token":"t","ticket_id":""}', 403),
-        "ticket too long": (b'{"handoff_token":"t","ticket_id":"' + b"x" * 141 + b'"}', 403),
-        "extra field": (b'{"handoff_token":"t","ticket_id":"HD-1","room":"r"}', 403),
-        "ticket without token": (b'{"ticket_id":"HD-1"}', 403),
+    shapes: dict[str, dict[str, Any]] = {
+        "both": {"handoff_token": UNISSUED_TOKEN, "ticket_id": "HD-1"},
+        "token only": {"handoff_token": UNISSUED_TOKEN},
+        "ticket not a string": {"handoff_token": UNISSUED_TOKEN, "ticket_id": 1},
+        "ticket empty": {"handoff_token": UNISSUED_TOKEN, "ticket_id": ""},
+        "ticket too long": {"handoff_token": UNISSUED_TOKEN, "ticket_id": "x" * 141},
+        "extra field": {"handoff_token": UNISSUED_TOKEN, "ticket_id": "HD-1", "room": "r"},
+        "ticket without token": {"ticket_id": "HD-1"},
     }
-    for name, (body, status) in shapes.items():
+    for name, data in shapes.items():
+        body = json.dumps(data).encode()
         reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body)
-        assert reply.status == status and reply.body == b'{"result":"refused"}', name
-    assert seen == [("t", "HD-1"), ("t", None)]  # only the two valid shapes reach the router
+        assert reply.status == 403 and reply.body == b'{"result":"refused"}', name
+    # Only the two valid shapes (token alone, token with ticket) reach the router.
+    assert seen == [(UNISSUED_TOKEN, "HD-1"), (UNISSUED_TOKEN, None)]
 
 
 # --- the admission outcome is final once committed ------------------------------------------------

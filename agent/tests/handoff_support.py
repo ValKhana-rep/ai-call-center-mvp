@@ -28,6 +28,9 @@ STAFF_KEYS = {
 }
 ROOM_NAME = "room-synthetic-0001"
 HOLD = 0.05  # seconds: the test hold before `complete`
+# A handoff token of the server's shape (32 to 256 characters of letters, digits, "_" and "-") that
+# the server never issued: it passes the endpoint's shape check and reaches the router or server.
+UNISSUED_TOKEN = "unissued-handoff-token-" + "0" * 20
 
 REQUEST_GRANT = "/api/method/ai_call_center.api.handoff.request_grant"
 LIST_PENDING = "/api/method/ai_call_center.api.handoff.list_pending"
