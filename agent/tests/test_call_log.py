@@ -16,7 +16,7 @@ import pytest
 from receptionist.agent import external_ref
 from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
-from receptionist.contract import PUBLISHED_METHODS, CallOutcome
+from receptionist.contract import PUBLISHED_METHODS, CallOutcome, SessionOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.session_runtime import SessionEvidence
 from receptionist.tools import KeyLedger, create_ticket, escalate, search_kb
@@ -30,6 +30,8 @@ REF = "room-synthetic-0001"
 START_LOG_METHOD = "calls.start_call_log"
 END_LOG_METHOD = "calls.end_call_log"
 LOG_CALL = "/api/method/ai_call_center.api.calls.log_call"  # retired: never sent
+# The fixed text a summary that cannot be built falls back to (never a caller's words).
+FALLBACK_TEXT = "AI receptionist call (structured summary unavailable)."
 END_REASONS = (
     ("guest_hangup", "Completed"),
     ("staff_hangup", "Completed"),
@@ -552,3 +554,94 @@ async def test_log_call_is_never_sent(
         await call.runtime.close(disconnected=True)
     assert LOG_CALL not in paths(site)
     assert START_LOG in paths(site) and END_LOG in paths(site)
+
+
+# --- failure isolation (restored from the log_call era: S1-4c PR C review B2) ------------------
+# The finalizer's order, as tests run it: the call log end is retried while it is not confirmed
+# (a bounded number of times here; the finalizer's own window is tested in test_supervisor), then
+# close() runs whatever the log did.
+
+
+async def finalize_like(call: Call, writer: CallLogWriter, *, attempts: int = 3) -> SessionOutcome:
+    for _ in range(attempts):
+        try:
+            await writer.end(disconnected=False)
+            break
+        except CallLogNotConfirmed:
+            continue
+    return await call.runtime.close()
+
+
+@pytest.mark.parametrize("code", ["internal_error", "policy_refused", "forbidden", "unavailable"])
+async def test_a_refused_or_failed_log_never_prevents_end_session(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential, code: str
+) -> None:
+    site.method_errors["ai_call_center.api.calls.end_call_log"] = code
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        assert await finalize_like(call, writer) == "unknown"
+        assert writer.state in ("refused", "lost", "pending")
+    assert paths(site)[-1] == END and END_LOG in paths(site)
+    state = site.session_by_name("AIS-0001")
+    assert state is not None and state.state == "ended"
+
+
+async def test_a_log_transport_failure_never_prevents_end_session(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        # Every attempt of the end fails before reaching the server.
+        site.fail_before.extend([httpx2.ConnectError("down")] * 3)
+        assert await finalize_like(call, writer) == "unknown"
+        assert writer.state == "pending"  # not confirmed: the finalizer's window would retry it
+    assert paths(site)[-1] == END
+    state = site.session_by_name("AIS-0001")
+    assert state is not None and state.state == "ended"
+    (log,) = site.call_logs.values()
+    assert log.status == "In Progress"  # the start stands; the end never reached the server
+
+
+async def test_an_exception_while_building_the_summary_never_prevents_end_session(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(self: SessionEvidence, *args: object, **kwargs: object) -> str:
+        raise RuntimeError("synthetic summary failure")
+
+    monkeypatch.setattr(SessionEvidence, "summary", broken)
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        # The outcome is still the evidence's; only the text falls back, and the log is written.
+        assert await finalize_like(call, writer) == "unknown"
+        assert call.runtime.state == "ended" and call.client.session.ended
+    (end,) = requests_to(site, END_LOG)
+    assert end.params["summary"] == FALLBACK_TEXT and end.params["outcome"] == "unknown"
+    assert paths(site)[-1] == END
+    assert writer.state == "ended"
+
+
+async def test_a_summary_failure_does_not_make_the_log_end_retry_for_the_window(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(self: SessionEvidence, *args: object, **kwargs: object) -> str:
+        raise RuntimeError("synthetic summary failure")
+
+    monkeypatch.setattr(SessionEvidence, "summary", broken)
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)  # one call, no CallLogNotConfirmed
+    assert len(requests_to(site, END_LOG)) == 1 and writer.state == "ended"
