@@ -378,7 +378,6 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.session.start_session",  # SEC-02b
 		"ai_call_center.api.session.end_session",  # SEC-02b
 		"ai_call_center.api.verification.verify_customer",  # SEC-02e
-		"ai_call_center.api.verification.read_verification_token",  # SEC-02e
 		"ai_call_center.api.verification.complete_verification",  # SEC-02e
 		"ai_call_center.api.verification.list_test_messages",  # BL-01 (test-inbox user, no AI principal)
 		"ai_call_center.api.customer.get_my_profile",  # SEC-02f

@@ -46,7 +46,6 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "session.start_session": ("POST", True),
         "session.end_session": ("POST", False),
         "verification.verify_customer": ("POST", False),
-        "verification.read_verification_token": ("POST", False),
         "verification.complete_verification": ("POST", True),
         "customer.get_my_profile": ("GET", False),
         "customer.update_profile_field": ("POST", True),
@@ -61,7 +60,6 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
     # Headerless methods (docs/12 §1.4/§1.5) match the fake's unbound rows.
     assert {k for k, s in PUBLISHED_METHODS.items() if not s.session_header} == {
         "session.start_session",
-        "verification.read_verification_token",
         "verification.complete_verification",
     }
     # Every client method has a fake row with the same verb and keyed-ness.

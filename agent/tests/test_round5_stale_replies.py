@@ -147,7 +147,7 @@ async def test_a_lost_completion_reply_then_session_expired_ends_the_session_loc
 ) -> None:
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.raw_response = httpx2.Response(
             401,
             json={"message": {"status": "rejected", "code": "session_expired", "retryable": False}},
@@ -167,7 +167,7 @@ async def test_a_session_ended_while_a_completion_was_on_the_wire_does_not_raise
 ) -> None:
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         real_call = call.trusted.call
 
         async def ending(method: str, params: Any = None, **kwargs: Any) -> Any:

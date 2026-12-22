@@ -136,7 +136,7 @@ def _code_pattern(value: str) -> re.Pattern[str]:
 
 
 class IssuedCodes:
-    """The one-time codes issued to this call (the delivered code and every entered code)."""
+    """The one-time codes issued to this call (every code entered for it)."""
 
     def __init__(self) -> None:
         self._codes: list[Secret] = []

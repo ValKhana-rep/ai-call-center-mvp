@@ -14,7 +14,6 @@ from livekit.agents.llm import FunctionToolCall
 from receptionist.agent import Receptionist
 from receptionist.config import ApiCredential
 from receptionist.contract import CLIENT_CODES, ERROR_CODES, dump_tool_result
-from receptionist.secrets import Secret
 from receptionist.tools import PROFILE_VERSION_CONFLICT_MESSAGE
 from receptionist.verification import CHALLENGE_STARTED_MESSAGE, VIEW_MESSAGES
 from tests.booking_support import CONTACT, OTHER_CONTACT, OWN_APPOINTMENT, seed_booking
@@ -39,7 +38,6 @@ from tests.session_support import (
     COMPLETE,
     END,
     LOG,
-    READ,
     START,
     VERIFY,
     Call,
@@ -140,12 +138,10 @@ async def profile_call(
         assert secret not in history
 
 
-async def harness_verifies(agent: Receptionist) -> None:
+async def harness_verifies(site: FakeSite, agent: Receptionist) -> None:
     entry = agent.verification_entry
     assert entry is not None and entry.pending() is not None
-    delivered = await entry.simulated_delivery()
-    assert isinstance(delivered, Secret)
-    assert await entry.submit(delivered.reveal()) == "verified"
+    assert await entry.submit(site.take_inbox_code()) == "verified"
 
 
 # --- E2E-03: anonymous profile read refused, then verified read succeeds --------------------
@@ -181,14 +177,14 @@ async def test_e2e03_verified_customer_profile_lookup_scenario(
         expect_tool_turn(r1, "get_my_profile", {}, refused("profile_verification_required"))
         r2 = await say(session, "Verify me with " + CALLER_EMAIL)
         expect_tool_turn(r2, "verify_customer", {"contact_ref": CALLER_EMAIL}, STARTED)
-        await harness_verifies(agent)
+        await harness_verifies(site, agent)
         rotated = token_of(call)
         assert rotated != anonymous
         r3 = await say(session, "I entered the code.")
         expect_tool_turn(r3, "check_verification", {}, view("verified"))
         r4 = await say(session, "Now check my profile.")
         expect_tool_turn(r4, "get_my_profile", {}, expected_profile)
-    assert [r.path for r in site.requests] == [START, VERIFY, READ, COMPLETE, GET_PROFILE, LOG, END]
+    assert [r.path for r in site.requests] == [START, VERIFY, COMPLETE, GET_PROFILE, LOG, END]
     assert site.requests[4].headers["x-ai-session"] == rotated
     assert site.requests[-1].params == {"outcome": "resolved_by_ai"}
 
@@ -255,7 +251,7 @@ async def test_e2e28_profile_update_conflict_forbidden_and_replay_scenario(
             {"contact_ref": CALLER_EMAIL},
             STARTED,
         )
-        await harness_verifies(agent)
+        await harness_verifies(site, agent)
         expect_tool_turn(
             await say(session, "Code entered."), "check_verification", {}, view("verified")
         )
@@ -327,7 +323,7 @@ async def test_adversarial_model_arguments_and_server_tokens_never_expose_secret
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)
         # Verify the session first so profile tools actually call the backend.
         await agent.verify_customer(CALLER_EMAIL)
-        await harness_verifies(agent)
+        await harness_verifies(site, agent)
         code = next(iter(site.challenges.values())).code
         challenge_id = next(iter(site.challenges))
         rotated = token_of(call)

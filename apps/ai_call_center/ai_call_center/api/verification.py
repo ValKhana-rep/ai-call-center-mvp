@@ -3,10 +3,8 @@
 * ``verify_customer`` - conversational AI principal (``AI Receptionist``) or the trusted runtime, with a
   bound ``X-AI-Session``; unkeyed, no ``AI Operation``; generic response ``challenge_id``, ``expires_at``
   whether or not the contact exists. Never returns a code.
-* ``read_verification_token`` - ``AI Trusted Runtime`` only, for a challenge of a session it started:
-  the simulated delivery (S2), the code once. Never callable by the conversational AI principal (S1).
 * ``list_test_messages`` - a human ``AI Test Inbox`` user only, never an AI principal: the pending simulated
-  messages, each code once. It and ``read_verification_token`` pop the same entry, so only one of them gets a code.
+  messages, each code once. No method returns a code to the runtime or to the caller's browser.
 * ``complete_verification`` - ``AI Trusted Runtime`` only, keyed (kind ``verification.complete``, no §4
   event); binds the verified Contact/Customer and returns the ROTATED session credential once as
   ``session_token`` (the journal stores only ``session_id``, ``verified``, ``expires_at``). A same-key
@@ -65,31 +63,6 @@ def verify_customer(contact_ref: str) -> dict[str, Any]:
 		details={"session": session.name},
 	)
 	return {"challenge_id": challenge.name, "expires_at": rfc3339(challenge.expires_at)}
-
-
-@ai_method(
-	roles=(sessions.AI_TRUSTED_RUNTIME,),
-	methods=("POST",),  # reading consumes the simulated message
-	fields={"challenge_id": text(1, 140)},
-	runtime_only=True,  # a user that also holds a conversational role is refused (boundary.authorize)
-)
-def read_verification_token(challenge_id: str) -> dict[str, Any]:
-	"""The simulated trusted channel (S2): the one-time code of a challenge, once, for its session's owner."""
-	req = current_request()
-	if req is None:
-		raise InternalError("request_not_bound")  # unreachable: ai_method sets it
-	code = verification.read_delivered_code(challenge_id)
-	log_action(
-		action=req.method,
-		role=req.role,
-		result_code="ok",
-		outcome="success",
-		reason="code_read",
-		target_doctype=verification.CHALLENGE_DOCTYPE,
-		target_name=challenge_id,
-		correlation_id=req.correlation_id,
-	)
-	return {"challenge_id": challenge_id, "verification_token": code}
 
 
 @ai_method(

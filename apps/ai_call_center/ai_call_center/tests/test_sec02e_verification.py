@@ -49,9 +49,9 @@ from ai_call_center.tests.test_sec02b_session import (
 
 # docs/12 literals (§1, §1.8, §2, §2.1, §3).
 VERIFY = "ai_call_center.api.verification.verify_customer"
-READ = "ai_call_center.api.verification.read_verification_token"
 COMPLETE = "ai_call_center.api.verification.complete_verification"
-VERIFY_PATH, READ_PATH, COMPLETE_PATH = (f"/api/method/{m}" for m in (VERIFY, READ, COMPLETE))
+INBOX = "ai_call_center.api.verification.list_test_messages"
+VERIFY_PATH, COMPLETE_PATH = (f"/api/method/{m}" for m in (VERIFY, COMPLETE))
 CHALLENGE = "AI Verification Challenge"
 SESSION = "AI Session"
 COMPLETE_KIND = "verification.complete"
@@ -60,7 +60,6 @@ FAILURE_LIMIT = 5
 LOCK = timedelta(minutes=15)
 VERIFICATION_ABSOLUTE = timedelta(minutes=30)
 VERIFY_KEYS = {"challenge_id", "expires_at"}
-READ_KEYS = {"challenge_id", "verification_token"}
 COMPLETE_KEYS = {"session_id", "verified", "expires_at", "session_token"}
 STORED_KEYS = {"session_id", "verified", "expires_at", "verification_marker"}
 SEED_CUSTOMER = "Demo Clinic - Patient A"  # seed/04_customer.json
@@ -137,10 +136,6 @@ class VerificationTestCase(SessionTestCase):
 		headers = {**self.auth(who, self.ai), **(session or {}), **self.residue.correlation(label)}
 		return http("POST", path, headers=headers, json_body={"contact_ref": contact_ref, **(extra or {})})
 
-	def read(self, challenge_id: str, who: Auth = None, *, path: str = READ_PATH) -> Response:
-		headers = {**self.auth(who, self.runtime), **self.residue.correlation("read")}
-		return http("POST", path, headers=headers, json_body={"challenge_id": challenge_id})
-
 	def complete_headers(self, who: Auth, key: str | None, label: str) -> dict[str, str]:
 		return {
 			**self.auth(who, self.runtime),
@@ -167,10 +162,11 @@ class VerificationTestCase(SessionTestCase):
 		return response.message["data"]["challenge_id"]
 
 	def code_for(self, challenge_id: str) -> str:
-		response = self.read(challenge_id)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(set(response.message["data"]), READ_KEYS)
-		return response.message["data"]["verification_token"]
+		"""The pending message of one challenge, popped in-process: the code a person would read in the test
+		inbox, without consuming the other pending messages."""
+		code = verification._outbox_pop(challenge_id)
+		self.assertTrue(code, "no pending simulated message")
+		return str(code)
 
 	def verified(self, session: dict[str, str]) -> tuple[str, str, Response]:
 		"""(challenge, code, response) of a successful verification of the alpha contact."""
@@ -252,13 +248,13 @@ class TestChallengeIssue(VerificationTestCase):
 		self.assertEqual(shapes[0], [(VERIFY, "ok", "success", "challenge_issued", CHALLENGE)])
 		self.assertEqual(operations_for(self.ai.user), [])  # unkeyed: no AI Operation
 
-		# The server-generated code reaches only the owning trusted runtime, once.
+		# The server-generated code is delivered to the outbox only, once; nothing for an unknown contact.
 		code = self.code_for(known_id)
 		self.assertRegex(code, r"\A\d{6}\Z")
 		self.assertEqual(verification.code_hash(code, known_row.code_salt), known_row.code_hash)
 		self.assertEqual(deliveries[0][1], code)
-		self.assertRefused(self.read(known_id), 404, "not_found", "no_message", action=READ)
-		self.assertRefused(self.read(unknown_id), 404, "not_found", "no_message", action=READ)
+		self.assertFalse(verification._outbox_pop(known_id))
+		self.assertFalse(verification._outbox_pop(unknown_id))
 		for response in (known, unknown):
 			self.assertNotIn(code, frappe.as_json(response.body))
 		self.assertNowhere(code, logs)
@@ -274,7 +270,7 @@ class TestChallengeIssue(VerificationTestCase):
 
 
 class TestTrustedRuntimeBoundary(VerificationTestCase):
-	def test_s1_s2_only_the_owning_trusted_runtime_reads_and_completes(self) -> None:
+	def test_s1_s2_only_the_owning_trusted_runtime_completes(self) -> None:
 		_sid, session = self.session()
 		challenge = self.challenge(session, self.email)
 		staff = self.residue.user("staff", ["System Manager"])
@@ -285,20 +281,14 @@ class TestTrustedRuntimeBoundary(VerificationTestCase):
 				(staff, "forbidden", "role_missing"),
 				(admin, "forbidden", "administrator_not_ai_principal"),
 			):
-				self.assertRefused(self.read(challenge, who), 403, code, reason, action=READ)
 				self.assertRefused(
 					self.complete(challenge, "000000", who), 403, code, reason, action=COMPLETE
 				)
 			# Another trusted-runtime principal (not the session's owner) and an unknown challenge:
-			# identical refusals, nothing read, nothing counted.
+			# identical refusals, nothing counted.
 			other = self.residue.user("rt-other", [TRUSTED_ROLE])
-			foreign_read = self.read(challenge, other)
-			unknown_read = self.read(unique("nochallenge"))
 			foreign = self.complete(challenge, "000000", other)
 			unknown = self.complete(unique("nochallenge"), "000000")
-		self.assertRefused(foreign_read, 404, "not_found", "no_message", actor=other.user)
-		self.assertRefused(unknown_read, 404, "not_found", "no_message")
-		self.assertEqual(without_correlation(foreign_read.message), without_correlation(unknown_read.message))
 		self.assertRefused(foreign, 403, "policy_refused", "challenge_invalid", actor=other.user)
 		self.assertRefused(unknown, 403, "policy_refused", "challenge_invalid")
 		self.assertEqual(without_correlation(foreign.message), without_correlation(unknown.message))
@@ -306,25 +296,21 @@ class TestTrustedRuntimeBoundary(VerificationTestCase):
 		code = self.code_for(challenge)  # still undelivered to anyone else
 		self.assertNowhere(code, logs)
 
-	def test_a_user_that_is_also_conversational_cannot_read_or_complete(self) -> None:
+	def test_a_user_that_is_also_conversational_cannot_complete(self) -> None:
 		"""Main's trusted-runtime gate (``runtime_only``, docs/12 §1.5): a user holding both
-		``AI Receptionist`` and ``AI Trusted Runtime`` is refused on the two trusted-runtime methods, so the
-		conversational model's credentials never authorize them. Nothing is read, evaluated or counted."""
+		``AI Receptionist`` and ``AI Trusted Runtime`` is refused on the trusted-runtime method, so the
+		conversational model's credentials never authorize it. Nothing is evaluated or counted."""
 		_sid, session = self.session()
 		challenge = self.challenge(session, self.email)
 		dual = self.residue.user("dual", [AI_RECEPTIONIST, TRUSTED_ROLE])
 		with captured_logs() as logs:
-			read = self.read(challenge, dual)
 			complete = self.complete(challenge, "000000", dual)
-		self.assertRefused(
-			read, 403, "forbidden", "conversational_principal_refused", action=READ, actor=dual.user
-		)
 		self.assertRefused(
 			complete, 403, "forbidden", "conversational_principal_refused", action=COMPLETE, actor=dual.user
 		)
 		self.assertEqual(operations_for(dual.user), [])
 		self.assertEqual(self.challenge_row(challenge).failed_attempts, 0)
-		code = self.code_for(challenge)  # still undelivered: the owning runtime reads it once
+		code = self.code_for(challenge)  # still undelivered
 		self.assertNowhere(code, logs)
 
 	def test_verify_needs_a_session_bound_to_an_ai_or_trusted_caller(self) -> None:
@@ -422,12 +408,11 @@ class TestCompletion(VerificationTestCase):
 		self.assertNowhere(code, logs)
 		self.assertNowhere(new.split(".")[1], logs)
 
-	def test_expired_challenge_is_refused_unread_and_uncounted(self) -> None:
+	def test_expired_challenge_is_refused_and_uncounted(self) -> None:
 		_sid, session = self.session()
 		challenge = self.challenge(session, self.email)
 		frappe.db.set_value(CHALLENGE, challenge, "expires_at", add_to_date(now_datetime(), seconds=-1))
 		frappe.db.commit()
-		self.assertRefused(self.read(challenge), 404, "not_found", "no_message")
 		self.assertRefused(self.complete(challenge, "000000"), 403, "policy_refused", "challenge_expired")
 		self.assertEqual(self.challenge_row(challenge).failed_attempts, 0)
 
@@ -679,7 +664,7 @@ class TestFailureBudget(VerificationTestCase):
 		known = self.challenge(known_session, self.email)
 		unknown = self.challenge(unknown_session, unknown_ref)
 		known_code = self.code_for(known)
-		self.assertRefused(self.read(unknown), 404, "not_found", "no_message")  # nothing delivered
+		self.assertFalse(verification._outbox_pop(unknown))  # nothing delivered
 		for _ in range(FAILURE_LIMIT):
 			pair = (self.complete(known, wrong(known_code)), self.complete(unknown, wrong(known_code)))
 			self.assertEqual(pair[0].status, pair[1].status)
@@ -869,7 +854,7 @@ class TestConcurrencyAndRecovery(VerificationTestCase):
 
 
 class TestVerificationRoutes(VerificationTestCase):
-	"""E-01, E-02, E-03, E-09 for the three verification methods."""
+	"""E-01, E-02, E-03, E-09 for the two AI-called verification methods."""
 
 	def test_e09_served_and_rejected_aliases(self) -> None:
 		_sid, session = self.session()
@@ -877,18 +862,16 @@ class TestVerificationRoutes(VerificationTestCase):
 			verified = self.verify(session, self.email, path=f"{prefix}{VERIFY}{suffix}")
 			self.assertEqual(verified.status, 200, (prefix, suffix, verified.body))
 			challenge = verified.message["data"]["challenge_id"]
-			read = self.read(challenge, path=f"{prefix}{READ}{suffix}")
-			self.assertEqual(read.status, 200, read.body)
-			code = read.message["data"]["verification_token"]
+			code = self.code_for(challenge)
 			done = self.complete(challenge, code, path=f"{prefix}{COMPLETE}{suffix}")
 			self.assertEqual(done.status, 200, done.body)
 			session = header(done.message["data"]["session_token"])
-			for method in (VERIFY, READ, COMPLETE):
+			for method in (VERIFY, COMPLETE):
 				corr = self.residue.correlation("alias-anon")
 				response = http("POST", f"{prefix}{method}{suffix}", headers=corr, json_body={})
 				self.assertError(response, 401, "unauthenticated")
 				self.assertOneDenialRow(corr["X-Correlation-ID"], actor="Guest", action=method)
-		for method in (VERIFY, READ, COMPLETE):
+		for method in (VERIFY, COMPLETE):
 			for path, body in (
 				(f"/api/v2/method/{method}", {}),
 				(f"/api/method/{method}/extra", {}),
@@ -922,10 +905,9 @@ class TestVerificationRoutes(VerificationTestCase):
 		frappe.db.commit()
 		args = {
 			VERIFY: {"contact_ref": self.email},
-			READ: {"challenge_id": challenge},
 			COMPLETE: {"challenge_id": challenge, "verification_token": "000000"},
 		}
-		for method in (VERIFY, READ, COMPLETE):
+		for method in (VERIFY, COMPLETE):
 			for path in ("/api/v2/mcp", "/api/v2/mcp/"):
 				for principal, status in ((agent, 200), (self.runtime, 403), (self.ai, 403), (None, 401)):
 					corr = self.residue.correlation("mcp")
@@ -1026,7 +1008,7 @@ class TestVerificationRedaction(VerificationTestCase):
 		rows = self.residue.audit_by_correlation(response.message["correlation_id"])
 		self.assertEqual([(r.result_code, r.outcome) for r in rows], [("internal_error", "failed")])
 
-	def test_forced_errors_on_verify_and_read_leak_nothing(self) -> None:
+	def test_forced_errors_on_verify_and_inbox_leak_nothing(self) -> None:
 		marker = unique("s12-marker")
 		session_id, session = self.session()
 		# (1) Pre-dispatch binding failure; marker in the reference, the Referer and the message.
@@ -1066,7 +1048,8 @@ class TestVerificationRedaction(VerificationTestCase):
 		self.assertNowhere(codes[-1], logs)
 		self.assertNowhere(marker, logs)
 
-		# (3) read_verification_token fails after the code was read.
+		# (3) The test inbox fails after the code was read.
+		tester = self.residue.user("inbox", ["AI Test Inbox"])
 		challenge = self.challenge(session, self.email)
 		read_codes: list[str] = []
 		original_pop = verification._outbox_pop
@@ -1081,7 +1064,8 @@ class TestVerificationRedaction(VerificationTestCase):
 
 		with captured_logs() as logs, patch.object(verification, "_outbox_pop", side_effect=pop):
 			with patch.object(verification_api, "log_action", side_effect=fail_read_audit):
-				response = self.read(challenge)
+				headers = {**tester.auth, **self.residue.correlation("s12-inbox")}
+				response = http("POST", f"/api/method/{INBOX}", headers=headers, json_body={})
 		self.assertSanitizedFailure(response)
 		self.assertRegex(read_codes[-1], r"\A\d{6}\Z")
 		self.assertNowhere(read_codes[-1], logs)
