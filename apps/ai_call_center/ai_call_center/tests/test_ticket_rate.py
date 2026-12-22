@@ -1,4 +1,4 @@
-"""Portal HD Ticket creation is rate limited per Website User (acceptance: at most N per hour).
+"""Portal HD Ticket creation is rate limited per Website User (acceptance: N tickets per one-hour window).
 
 The budget is site config ``ai_call_center_ticket_rate_limit`` (default 10). These tests run with a budget of 3.
 A portal insert over HTTP (simulated by a request on ``frappe.local``) counts once; the (N+1)th raises Frappe's
@@ -12,7 +12,9 @@ Isolation: the counter is Frappe's native cache counter keyed by the session use
 counters are not rolled back with the database, so every test takes its own portal user from a pool created once per
 class with a random suffix; no count outlives a run or meets another test's count. Tickets the tests create are
 tracked and deleted in ``tearDown``. ``tearDownClass`` deletes the audit rows the users' role changes write, as
-``test_ticket_request_ref`` does, so CI's end-of-shard residue check passes.
+``test_ticket_request_ref`` does, so CI's end-of-shard residue check passes. ``tearDownClass`` also deletes
+the committed test users it created, with their ``Has Role`` rows and any Contact Frappe made for them, so no
+test user outlives the class.
 """
 
 from __future__ import annotations
@@ -73,10 +75,21 @@ def _user(stem: str, user_type: str, roles: list[str]) -> str:
 	return email
 
 
+def _delete_user(email: str) -> None:
+	"""Delete a test user with its ``Has Role`` rows and the Contacts Frappe made for its email, if any."""
+	frappe.set_user("Administrator")
+	for contact in frappe.get_all("Contact Email", filters={"email_id": email}, pluck="parent"):
+		if frappe.db.exists("Contact", contact):
+			frappe.delete_doc("Contact", contact, force=True, ignore_permissions=True)
+	if frappe.db.exists("User", email):
+		frappe.delete_doc("User", email, force=True, ignore_permissions=True)
+
+
 class TestPortalTicketRate(FrappeTestCase):
 	portal_pool: list[str]
 	staff: str
 	ai: str
+	_created_users: list[str]
 	_log_mark: Any
 
 	@classmethod
@@ -85,16 +98,23 @@ class TestPortalTicketRate(FrappeTestCase):
 		frappe.set_user("Administrator")
 		cls._log_mark = now_datetime()
 		suffix = frappe.generate_hash(length=6)
+		cls._created_users = []
 		cls.portal_pool = [
 			_user(f"rate-portal-{index}-{suffix}", "Website User", ["HD Customer"]) for index in range(POOL_SIZE)
 		]
-		cls.staff = _user(f"rate-staff-{suffix}", "System User", ["HD Agent"])
+		cls._created_users.extend(cls.portal_pool)
+		cls.staff = _user(f"rate-staff-{suffix}", "System User", ["Agent"])
+		cls._created_users.append(cls.staff)
 		cls.ai = _user(f"rate-ai-{suffix}", "Website User", [AI_RECEPTIONIST])
+		cls._created_users.append(cls.ai)
 		frappe.db.commit()
 
 	@classmethod
 	def tearDownClass(cls) -> None:
 		frappe.set_user("Administrator")
+		frappe.db.commit()
+		for email in cls._created_users:
+			_delete_user(email)
 		frappe.db.commit()
 		frappe.db.sql(
 			"DELETE FROM `tabAI Action Log` WHERE action = %s AND creation >= %s",

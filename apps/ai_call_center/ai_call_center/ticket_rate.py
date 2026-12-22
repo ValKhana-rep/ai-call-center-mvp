@@ -1,6 +1,6 @@
 """Per-user rate limit on portal (Website User) HD Ticket creation.
 
-A Website User may create at most N HD Tickets per hour (N = site config ``ai_call_center_ticket_rate_limit``,
+A Website User may create N HD Tickets per one-hour window (N = site config ``ai_call_center_ticket_rate_limit``,
 default 10). The count is a native ``frappe.rate_limiter`` counter keyed by the session user, so the limit holds
 for every HTTP path that inserts a ticket (Helpdesk ``new``, REST ``/api/resource/HD Ticket``,
 ``frappe.client.insert``), because it hangs off the ``HD Ticket`` ``before_insert`` doc event and not off one
