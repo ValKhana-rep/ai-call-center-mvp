@@ -453,8 +453,9 @@ async def escalate(
     :data:`TICKET_CATEGORIES`) sets the stored type of a new ticket on the server.
 
     ``on_warm_committed`` receives, for each warm transfer this call committed, the server's ticket
-    ID, escalation number ``n`` and ``live_recipients`` (each ``None`` when missing or malformed).
-    It is the runtime's observer only: the model-facing result never carries those values."""
+    ID (always a string), and its escalation number ``n`` and ``live_recipients``, each ``None``
+    when the server's value is missing or malformed. It is the runtime's observer only: the
+    model-facing result never carries those values."""
     summary_text = _bounded(summary, TICKET_SUMMARY_MAX)
     if (
         request_type not in ESCALATION_REQUEST_TYPES

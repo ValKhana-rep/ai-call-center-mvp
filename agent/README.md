@@ -670,12 +670,12 @@ The entrypoint (`receptionist_session`) binds the room to a claimed reservation 
 | `frappe.session_keepalive` | replay `call.requested` (same seq and data) |
 | `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
 | `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
-| `frappe.call_live_set` | S1-4c: after the T10 metadata epoch is confirmed (2 s, else audit only), `calls.set_call_live` with key `live-<call_key>-<n>-on`, retried with the same key; a tracked task, never blocks the queue |
-| `frappe.call_live_clear` | S1-4c, finalization only: `calls.set_call_live` with `live-<call_key>-<n>-off` for each activated escalation; raises only while unsettled, so the finalizer retries |
+| `frappe.call_live_set` | after a committed warm transfer, once the room metadata of its epoch is written (2 s at most; otherwise nothing is sent and the call goes on), `calls.set_call_live` with key `live-<call_key>-<n>-on`, retried with the same key until an answer settles it. Runs as a tracked task and never blocks the queue |
+| `frappe.call_live_clear` | finalization only. First marks every escalation as closing, so no activation request starts or continues; then sends `live-<call_key>-<n>-off` for each activation that was sent (answered or not) and is not yet cleared. Raises only while an answer is unsettled, so the finalizer retries the same key |
 
-The escalation map (`EscalationMap`, one per call) holds each committed warm transfer's ticket and the server's escalation number `n`, filled from the trusted `ticket.escalate` result only. Its `n` is not the machine's own count.
+The escalation map (`EscalationMap`, one per call) holds each committed warm transfer's ticket and the server's escalation number `n`. Only the trusted `ticket.escalate` result fills it, never the model's text and never the worker's own count. A committed transfer with no valid `n` forgets the latest entry, so an earlier escalation is never activated again.
 
-Not registered, so the adapter audits `effect.unhandled`. The S1-4c later slices add `frappe.mark_unanswered*`, `frappe.renotify` and `frappe.reset_after_recovery:*` (notifications and recovery), the call-log effects `frappe.call_log_start`/`end` (S1-7), and the `cap.*` route (S1-6). Their server rows are published now (`call_notify.*`, `handoff.reset_after_recovery`, `calls.start_call_log`, `calls.end_call_log`), with handlers that wait for those slices.
+Not registered yet, so the adapter audits `effect.unhandled`: the notification and recovery effects `frappe.mark_unanswered*`, `frappe.renotify` and `frappe.reset_after_recovery:*` (later S1-4c slices), the call-log effects `frappe.call_log_start` and `frappe.call_log_end` (S1-7), and the `cap.*` route (S1-6). The server methods for the notification and recovery effects are already published, with handlers that wait for their slices.
 
 Stated limitations of this wiring (L-n):
 

@@ -172,11 +172,17 @@ ACTIVATION_RETRY_MS: Final = (FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS)
 @dataclass
 class EscalationEntry:
     """One warm transfer this call committed: its ticket and the server's escalation number ``n``.
-    ``live_on`` is set when the activation committed; ``live_off`` when the clear settled."""
+
+    ``sent`` is set just before the activation's first request, so an answer that never came back
+    still counts: the clear then sends the ``-off`` key for it. ``live_on`` is set only by a
+    committed activation that the clear did not overtake. ``closing`` stops every further
+    activation request, and ``live_off`` is set once the clear has settled."""
 
     ticket_id: str
     n: int
+    sent: bool = False
     live_on: bool = False
+    closing: bool = False
     live_off: bool = False
 
 
@@ -207,6 +213,11 @@ class EscalationMap:
         return list(self._entries)
 
 
+def _closed(entry: EscalationEntry) -> bool:
+    """The clear has begun for this entry: no further activation request is sent for it."""
+    return entry.closing or entry.live_off
+
+
 def _unsettled(outcome: Any) -> bool:
     """A Frappe answer that does not yet settle a keyed write: retry it with the same key."""
     return bool(outcome.status in ("pending", "unknown") or outcome.retryable)
@@ -234,6 +245,9 @@ class SupervisorEscalationGate:
         recorded, and the activation audits ``call_live.no_escalation``."""
         if n is not None:
             self._escalations.record(ticket_id, n)
+        else:
+            # The latest entry is not this escalation: T10 must not activate the earlier one.
+            self._escalations.forget_current()
         result = await self._supervisor.escalate(live=True, recipients=recipients)
         if isinstance(result, Refused):
             self._ports.audit("escalation.not_live")
@@ -608,13 +622,16 @@ def build_effects(
             key = f"live-{binding.call_key}-{entry.n}-on"
             params = {"ticket_id": entry.ticket_id, "live": True, "n": entry.n, "epoch": epoch}
             delay, cap = retry_ms
-            while not entry.live_off and not supervisor.machine.ended:
+            while not _closed(entry) and not supervisor.machine.ended:
+                entry.sent = True  # set before the request: an unanswered -on is cleared with -off
                 try:
                     outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
                 except Exception as exc:
-                    logger.warning("call live not sent (%s)", type(exc).__name__)
+                    logger.warning("call live not confirmed (%s)", type(exc).__name__)
                     outcome = None
                 if outcome is not None:
+                    if _closed(entry):
+                        return  # a late answer after the clear reopens nothing
                     if outcome.status == "committed":
                         if outcome.data.get("changed") is True and outcome.data.get("live") is True:
                             entry.live_on = True
@@ -637,6 +654,8 @@ def build_effects(
         if entry is None:
             audit("call_live.no_escalation")
             return
+        if entry.closing:
+            return
         # The T10 step has already incremented the epoch: this is the epoch the metadata carries.
         spawn_tracked(activations, activate(entry, supervisor.machine.ctx.epoch))
 
@@ -644,9 +663,12 @@ def build_effects(
         """Finalization: clear each activated escalation not yet cleared, with its ``-off`` key.
         Raises while an answer is unsettled, so the finalizer retries the same keys."""
         del name
+        entries = escalations.entries()
+        for entry in entries:  # first: no entry may start or continue an activation request
+            entry.closing = True
         unsettled = False
-        for entry in escalations.entries():
-            if not entry.live_on or entry.live_off:
+        for entry in entries:
+            if not entry.sent or entry.live_off:  # never sent: nothing to clear
                 continue
             params = {"ticket_id": entry.ticket_id, "live": False, "n": entry.n}
             key = f"live-{binding.call_key}-{entry.n}-off"
