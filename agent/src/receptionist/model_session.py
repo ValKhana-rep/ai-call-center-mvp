@@ -56,6 +56,12 @@ class ModelSession:
     def closed(self) -> bool:
         return self._closed
 
+    def silence(self) -> None:
+        """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
+        only when its close went past the limit; the close itself goes on."""
+        self._session.input.set_audio_enabled(False)
+        self._session.output.set_audio_enabled(False)
+
     async def aclose(self) -> None:
         if self._closed:
             return
@@ -78,7 +84,9 @@ class ModelSessionFactory:
 
     ``new_model`` returns a new realtime model (or LLM) per call. ``make_agent(model, seed)``
     builds the agent that carries the instructions, tools and, when given, the seed chat context.
-    ``attach_usage`` and ``on_close`` are the call's existing listeners, attached to every session.
+    ``attach_usage`` is the call's usage listener, attached to every session. ``on_close`` is the
+    call's close listener; it receives the closing AgentSession as its second argument, so the
+    caller can tell which session closed (S1-4c F1).
     ``session_options`` are the ``AgentSession`` keyword arguments (empty for the realtime path).
     """
 
@@ -91,7 +99,7 @@ class ModelSessionFactory:
         make_agent: Callable[[Any, llm.ChatContext | None], Agent],
         session_options: Mapping[str, Any],
         attach_usage: Callable[[AgentSession[Any]], None],
-        on_close: Callable[[CloseEvent], None],
+        on_close: Callable[[CloseEvent, AgentSession[Any]], None],
         usage_sink: UsageSink,
         history_sink: HistorySink | None = None,
     ) -> None:
@@ -110,7 +118,7 @@ class ModelSessionFactory:
         model = self._new_model()
         session: AgentSession[None] = AgentSession(**self._session_options)
         self._attach_usage(session)
-        session.on("close", self._on_close)
+        session.on("close", lambda event, s=session: self._on_close(event, s))
         agent = self._make_agent(model, seed)
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.

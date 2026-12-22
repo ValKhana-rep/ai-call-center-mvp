@@ -84,7 +84,7 @@ def factory(
     def attach(session: Any) -> None:
         rec.attached.append(session)
 
-    def on_close(event: Any) -> None:
+    def on_close(event: Any, session: Any) -> None:
         return None
 
     def usage_sink(usage: Any) -> None:

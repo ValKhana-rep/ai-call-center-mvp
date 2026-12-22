@@ -76,6 +76,7 @@ END_REASONS: Final = (
     "floor_unverifiable",
     "no_show",
     "ai_unavailable",
+    "provider_error",
 )
 END_BY: Final = ("guest", "staff", "system")
 STAFF_LEFT_HOWS: Final = ("left", "lost")
@@ -381,6 +382,123 @@ def spawn_tracked(tasks: set[asyncio.Task[Any]], work: Awaitable[Any]) -> None:
     task = asyncio.ensure_future(work)
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
+# S1-4c F1: the backstop of a spend stop or a provider error (call-state.md section 4, "Backstop").
+END_BACKSTOP_MS: Final = 10_000
+# The states with an open AI session: the only states where a provider error ends the call (C15).
+SESSION_LOST_STATES: Final = frozenset(
+    {
+        "ai_active",
+        "escalation_requested",
+        "initial_hold",
+        "staff_admitting",
+        "ai_recovery",
+        "returned_to_ai",
+    }
+)
+_END_POLL_S: Final = 0.05
+
+
+def provider_error_ends_call(state: str, current: object | None, closed: object) -> bool:
+    """Whether a voice provider error of the session ``closed`` ends the call (row C15). Only the
+    call's CURRENT session counts, and only when the worker did not close it itself: our own close
+    clears the current session before it runs, so its error finds no current session. A late error
+    of an old session, a session in another state, and every state with no open AI session (the
+    staff's part, the end) leave the call alone."""
+    return (
+        current is not None
+        and agent_session_of(current) is closed
+        and not getattr(current, "closed", True)
+        and state in SESSION_LOST_STATES
+    )
+
+
+class CallEndTrigger:
+    """Ends the call from the worker's side: the spend guard's stop (``spend.stop``) and a voice
+    provider error with an open AI session (``session.lost``). The event goes to the state machine,
+    which runs the finalization (the same ``ended`` entry order as every other end). The job's
+    ``ctx.shutdown`` is only the backstop: when the submit raises, or the state is not ``ended``
+    within ``END_BACKSTOP_MS``. The backstop reads the state only, so a finalization that is running
+    (``ended``) is never cut off, and the job is shut down at most once.
+
+    :attr:`stopping` is set at once, before the submit, so no model turn starts after a stop: the
+    queued status notes and lines check it.
+    """
+
+    def __init__(
+        self,
+        *,
+        supervisor: Callable[[], Any],
+        shutdown: Callable[[str], None],
+        tasks: set[asyncio.Task[Any]],
+        audit: Callable[[str], None],
+        backstop_ms: int = END_BACKSTOP_MS,
+    ) -> None:
+        self._supervisor = supervisor
+        self._shutdown = shutdown
+        self._tasks = tasks
+        self._audit = audit
+        self._backstop_ms = backstop_ms
+        self._stopping = False
+        self._shut_down = False
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
+
+    def gate_speech(
+        self, speak: Callable[[str], Awaitable[None]]
+    ) -> Callable[[str], Awaitable[None]]:
+        """A line effect that speaks nothing once the call is stopping (a queued line)."""
+
+        async def gated(name: str) -> None:
+            if self._stopping:
+                self._audit("speech.skipped_after_end")
+                return
+            await speak(name)
+
+        return gated
+
+    def gate_status(self, status: Callable[[str], None]) -> Callable[[str], None]:
+        """A status note (a generated reply), dropped once the call is stopping."""
+
+        def gated(instructions: str) -> None:
+            if self._stopping:
+                self._audit("speech.skipped_after_end")
+                return
+            status(instructions)
+
+        return gated
+
+    def request(self, name: str) -> None:
+        """Submit ``name`` (``spend.stop`` or ``session.lost``) without blocking the caller."""
+        self._stopping = True
+        sup = self._supervisor()
+        task = asyncio.ensure_future(sup.submit(sup.event(name)))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        spawn_tracked(self._tasks, self._watch(sup, task))
+
+    async def _watch(self, sup: Any, task: asyncio.Task[Any]) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._backstop_ms / 1000
+        await asyncio.wait({task}, timeout=self._backstop_ms / 1000)  # never cancels the submit
+        if task.done() and not task.cancelled() and task.exception() is not None:
+            logger.warning("call end not submitted (%s)", type(task.exception()).__name__)
+            self._audit("end.submit_failed")
+            self._backstop(sup)
+            return
+        while not sup.machine.ended and loop.time() < deadline:
+            await asyncio.sleep(_END_POLL_S)
+        self._backstop(sup)
+
+    def _backstop(self, sup: Any) -> None:
+        if sup.machine.ended or self._shut_down:
+            return  # ended: the finalization runs to its own end, never cut off here
+        self._shut_down = True
+        self._audit("end.backstop")
+        self._shutdown("call end not reached the state machine")
 
 
 @dataclass
@@ -808,9 +926,7 @@ def build_effects(
             try:
                 # One send per check (condition h, S1-4c F1): the client's own transport retry
                 # would send after the window closed or the escalation closed. This loop owns them.
-                outcome = await trusted.call(
-                    method, params, idempotency_key=key, max_attempts=1
-                )
+                outcome = await trusted.call(method, params, idempotency_key=key, max_attempts=1)
             except Exception as exc:
                 logger.warning("keyed write not confirmed (%s)", type(exc).__name__)
                 outcome = None

@@ -47,6 +47,7 @@ from receptionist.call_events import RECORD_METHOD, CallEventRecorder
 from receptionist.call_log import CallLogWriter
 from receptionist.call_state import CallStateSettings, Event, Transition
 from receptionist.call_wiring import (
+    CallEndTrigger,
     CallShutdown,
     ConnectedOnce,
     CurrentSession,
@@ -58,6 +59,7 @@ from receptionist.call_wiring import (
     build_effects,
     build_first_seed,
     make_callback_promise,
+    provider_error_ends_call,
     route_joined,
     route_left,
     settle_escalations,
@@ -863,10 +865,12 @@ async def receptionist_session(ctx: JobContext) -> None:
     # usage ledger closes it once, after the last session is closed, before the final usage line.
     guard: CallSpendGuard | None = None
     if spend is not None:
+        # S1-4c F1: a stop is the spend.stop input (T06 / C16, end reason max_duration, no goodbye);
+        # the guard's own reason is in its log line. The job's shutdown is only the backstop.
         guard = CallSpendGuard(
             spend,
             ctx.room.name,
-            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+            end_call=lambda _reason: trigger.request(cc.EVENT_SPEND_STOP),
         )
     usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage_ledger = CallUsageLedger(usage)
@@ -926,6 +930,12 @@ async def receptionist_session(ctx: JobContext) -> None:
     endpoint: HandoffRegistration | None = None
     closing = CloseWatch()
     tasks: set[asyncio.Task[Any]] = set()
+    trigger = CallEndTrigger(
+        supervisor=lambda: supervisor_ref,
+        shutdown=lambda reason: ctx.shutdown(reason=reason),
+        tasks=tasks,
+        audit=_audit_line,
+    )
 
     def current_agent_session() -> Any:
         return agent_session_of(supervisor_ref.ai_session)
@@ -937,8 +947,9 @@ async def receptionist_session(ctx: JobContext) -> None:
     def say_status(instructions: str) -> None:
         current.generate_reply(instructions=instructions)
 
-    # No audible model turn from a caller-side event while a handoff holds the conversation.
-    notify = guard_notify(hold, say_status)
+    # No audible model turn from a caller-side event while a handoff holds the conversation. After
+    # a stop or a provider error (S1-4c F1) no status note starts a model turn either.
+    notify = guard_notify(hold, trigger.gate_status(say_status))
     warm = WarmTickets()
     lifecycle = LifecycleEvents(
         recorder=CallEventRecorder(lambda params: trusted.call(RECORD_METHOD, dict(params))),
@@ -958,7 +969,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         promise=make_callback_promise(escalations, lambda: frappe.session.ever_verified),
     )
 
-    def close_handler(event: CloseEvent) -> None:
+    def close_handler(event: CloseEvent, session: Any) -> None:
         closing(event)
         silence.stop()  # the session that was holding is closing
         if not log_voice_error(voice, event):
@@ -967,9 +978,15 @@ async def receptionist_session(ctx: JobContext) -> None:
             failed = supervisor_ref.event(cc.EVENT_SESSION_FAILED)
             spawn_tracked(tasks, supervisor_ref.submit(failed))
             return
-        current_ai = supervisor_ref.ai_session
-        if current_ai is not None and not getattr(current_ai, "closed", True):
-            ctx.shutdown(reason="voice provider error")  # L-4: no row covers a mid-call loss
+        # S1-4c F1 (row C15): only the call's CURRENT session, closed by the provider and not by the
+        # worker, ends the call. A late error of an old session, or of our own close, changes
+        # nothing.
+        if provider_error_ends_call(
+            supervisor_ref.machine.state, supervisor_ref.ai_session, session
+        ):
+            trigger.request(cc.EVENT_SESSION_LOST)
+        else:
+            _audit_line("session.late_error_ignored")
 
     def make_agent(model: Any, seed: Any) -> Receptionist:
         first = factory.starts == 0
@@ -1031,7 +1048,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         start_session=starter.start,
         effects=build_effects(
             hold=hold,
-            speaker=speaker,
+            speaker=trigger.gate_speech(speaker),
             current=current,
             supervisor=supervisor_ref,
             usage_ledger=usage_ledger,
@@ -1074,6 +1091,10 @@ async def receptionist_session(ctx: JobContext) -> None:
         settings=call_settings,
         on_transition=observe_transition,
         before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
+        # P-309: a session that did not close in time is charged at the guard's worst case, once.
+        on_close_timeout=lambda session: (
+            guard.charge_unfinished(agent_session_of(session)) if guard is not None else None
+        ),
     )
     supervisor_ref.set(supervisor)
     gate = SupervisorEscalationGate(supervisor, ports, escalations)
