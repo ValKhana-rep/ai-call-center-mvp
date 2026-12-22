@@ -449,7 +449,7 @@ the microphone. The agent appears as *Agent: … (listening)* once dispatched an
 - Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
 - Verification: "I'd like to book a Sunrise Sound Bath; my email is <the synthetic contact's email on
   the demo site>." The *Verification code* panel appears. A person holding `AI Test Inbox` reads the
-  code in the Desk page `ai-test-inbox` (BL-01); type it into the field and press *Submit code*
+  code in the Desk page `ai-test-inbox` (BL-01); the caller types it into the field and presses *Submit code*
   (`receptionist.verification.submit` → `verified`). Never say the code aloud.
 - Booking: "Which Sunrise Sound Bath times are free on <a weekday>?" then "Please book the 10 o'clock."
   The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
