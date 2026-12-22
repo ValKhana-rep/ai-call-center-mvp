@@ -40,6 +40,7 @@ COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bi
 COPY deploy/compose/acc-nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
 COPY --from=frappe_docker resources/core/nginx/security_headers.conf /etc/nginx/snippets/security_headers.conf
 COPY deploy/compose/nginx-acc-logging.conf /etc/nginx/snippets/acc_logging.conf
+COPY deploy/compose/nginx-acc-limits.conf /etc/nginx/conf.d/00-acc-limits.conf
 COPY deploy/compose/LICENSE.frappe_docker /usr/share/doc/frappe_docker/LICENSE
 COPY deploy/requirements-bench.txt /opt/pins/requirements-bench.txt
 
@@ -122,6 +123,16 @@ RUN set -eux; \
     sed -i '/^[[:space:]]*proxy_set_header Origin \$proxy_x_forwarded_proto:\/\/\${FRAPPE_SITE_NAME_HEADER};$/{n;s|^\([[:space:]]*\)proxy_set_header Host \$host;$|\1proxy_set_header Host ${FRAPPE_SITE_NAME_HEADER};|}' /templates/nginx/frappe.conf.template; \
     test "$(grep -c '^[[:space:]]*proxy_set_header Host \${FRAPPE_SITE_NAME_HEADER};$' /templates/nginx/frappe.conf.template)" = 1; \
     test "$(grep -c '^[[:space:]]*proxy_set_header Host \$host;$' /templates/nginx/frappe.conf.template)" = 1; \
+    # Request limits and extra response headers (nginx-acc-limits.conf): default mode is dry run; the \
+    # add_header values come from that file's maps (empty value = no header). nginx -t checks the result \
+    # through a temporary server block, because no server includes the headers snippet before start. \
+    printf 'limit_req_dry_run on;\n' > /etc/nginx/snippets/acc_limits_mode.conf; \
+    printf '%s\n' '' 'add_header Content-Security-Policy $acc_csp always;' \
+      'add_header Permissions-Policy $acc_permissions always;' \
+      'add_header Content-Disposition $acc_disposition always;' >> /etc/nginx/snippets/security_headers.conf; \
+    echo 'server { listen 8081; include /etc/nginx/snippets/security_headers.conf; }' > /etc/nginx/conf.d/zz-acc-check.conf; \
+    nginx -t; \
+    rm /etc/nginx/conf.d/zz-acc-check.conf; \
     ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log; \
     touch /run/nginx.pid; \
     chgrp -R 0 /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
