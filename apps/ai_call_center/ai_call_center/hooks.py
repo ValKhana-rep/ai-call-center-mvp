@@ -364,7 +364,11 @@ doc_events = {
 	"HD Ticket": {
 		"on_update": "ai_call_center.events.on_ticket_update",
 		# S3-9b: the per-guest idempotency key of the reserve form (acc_request_ref) is scoped at insert and fixed after it.
-		"before_insert": "ai_call_center.ticket_request_ref.scope_request_ref",
+		# Ticket rate: a bad reference is refused first (scope_request_ref), so a refused insert takes no slot.
+		"before_insert": [
+			"ai_call_center.ticket_request_ref.scope_request_ref",
+			"ai_call_center.ticket_rate.count_portal_ticket",
+		],
 		"before_save": "ai_call_center.ticket_request_ref.keep_request_ref",
 		"before_validate": "ai_call_center.ticket_guard.ticket_before_validate",
 		"validate": "ai_call_center.ticket_guard.ticket_validate",
