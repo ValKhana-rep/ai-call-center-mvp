@@ -19,6 +19,7 @@ from receptionist.call_wiring import (
     CallShutdown,
     ConnectedOnce,
     CurrentSession,
+    EscalationMap,
     SupervisorEscalationGate,
     build_effects,
     build_first_seed,
@@ -98,7 +99,7 @@ async def test_the_gate_capped_submits_the_escalation_that_reaches_the_cap_row()
     ports = FakePorts()
     sup = _supervisor(ports)
     await _connected(sup, ports)
-    gate = SupervisorEscalationGate(sup, ports)
+    gate = SupervisorEscalationGate(sup, ports, EscalationMap())
     assert gate.at_cap() is False
     # The call has used every live escalation: the next one is the cap row (T12, guard at_cap).
     sup.machine.ctx.escalations = sup.machine.settings.max_escalations
@@ -116,7 +117,9 @@ async def test_the_gate_records_each_recipient_count_on_the_right_row() -> None:
         sup = _supervisor(ports)
         await _connected(sup, ports)
         ports.now = 5_000
-        await SupervisorEscalationGate(sup, ports).escalated(recipients)
+        await SupervisorEscalationGate(sup, ports, EscalationMap()).escalated(
+            "ticket-1", 1, recipients
+        )
         await settle()
         assert "escalation.requested" in ports.audits, recipients
         assert ("escalation.unanswered" in ports.audits) is expect_unanswered, recipients
@@ -125,7 +128,7 @@ async def test_the_gate_records_each_recipient_count_on_the_right_row() -> None:
 async def test_a_refused_gate_escalation_audits_by_name_and_does_not_raise() -> None:
     ports = FakePorts()
     sup = _supervisor(ports)  # not connected: the catch-all row ignores ai.escalate (Z01)
-    await SupervisorEscalationGate(sup, ports).escalated(2)
+    await SupervisorEscalationGate(sup, ports, EscalationMap()).escalated("ticket-1", 1, 2)
     assert "event.ignored" in ports.audits
     assert "escalation.requested" not in ports.audits
 
@@ -135,7 +138,9 @@ async def test_a_refused_gate_escalation_audits_by_name_and_does_not_raise() -> 
             return Refused("no_row")
 
     refused_ports = FakePorts()
-    await SupervisorEscalationGate(Refusing(), refused_ports).escalated(2)
+    await SupervisorEscalationGate(Refusing(), refused_ports, EscalationMap()).escalated(
+        "ticket-1", 1, 2
+    )
     assert "escalation.not_live" in refused_ports.audits
 
 
@@ -146,7 +151,7 @@ async def test_the_gate_at_cap_follows_the_machine_and_the_refusal_flag() -> Non
 
     sup = SimpleNamespace(machine=Machine())
     ports = SimpleNamespace(tool_refused=lambda tool: False, audit=lambda name: None)
-    gate = SupervisorEscalationGate(sup, ports)
+    gate = SupervisorEscalationGate(sup, ports, EscalationMap())
     assert gate.at_cap() is False
     Machine.ctx = SimpleNamespace(escalations=2)
     assert gate.at_cap() is True
@@ -214,6 +219,8 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
         "transcript": None,
+        "trusted": None,
+        "escalations": EscalationMap(),
     }
     base.update(overrides)
     return build_effects(**base)
@@ -327,6 +334,8 @@ def test_the_effect_table_registers_the_handled_heads_only() -> None:
         "frappe.end_session",
         "frappe.end_session_if_started",
         "frappe.store_transcript",
+        "frappe.call_live_set",
+        "frappe.call_live_clear",
         "frappe.handoff_validate",
         "lk.mint_staff_token",
         "lk.mint_staff_rejoin_token",

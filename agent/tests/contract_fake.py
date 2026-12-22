@@ -66,6 +66,9 @@ ERRORS: dict[str, tuple[int, str, bool]] = {
     # BOOK-03 conflict rows (book-03-3 `booking.py` VersionConflict / SlotUnavailable).
     "slot_no_longer_available": (409, "rejected", True),
     "version_conflict": (409, "rejected", False),
+    # HANDOFF-01 / S1-4c: `handoff.request_grant` for an escalation that is not join-eligible
+    # (`call_not_live` in the server audit only; the response code is `conflict`).
+    "conflict": (409, "rejected", False),
 }
 
 
@@ -161,6 +164,28 @@ def true_only() -> FakeField:
     return FakeField(parse, required=True)
 
 
+def boolean_field() -> FakeField:
+    """A strict JSON boolean (the server's `_boolean`): a string or a number is refused."""
+
+    def parse(value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def whole_field(low: int, high: int, *, required: bool = True) -> FakeField:
+    """A whole number in [low, high] (the server's `integer_field`): a bool is never a number."""
+
+    def parse(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=required)
+
+
 def encode_cursor(offset: int) -> str:
     return base64.urlsafe_b64encode(json.dumps({"o": offset}).encode()).decode()
 
@@ -226,6 +251,8 @@ class FakeSessionState:
     # the server's `row.get("last_activity_at")` guard does.
     last_activity_at: datetime | None = None
     verified_at: datetime | None = None
+    # S1-4c: committed `warm_transfer` escalations of this call (the server's `escalation_number`).
+    warm_escalations: int = 0
 
 
 @dataclass
@@ -261,6 +288,11 @@ class FakeTicket:
     # (the call a staff member joins, docs/12 §1.10 "Pending handoff and the call it belongs to").
     handoff_status: str | None = None
     escalation_session: str | None = None
+    # S1-4c: `HD Ticket.acc_handoff_key` (the escalation that owns the ticket, `<call_key>:<n>`) and
+    # the activation fields that `calls.set_call_live` writes (`acc_call_live`, `acc_call_live_key`).
+    acc_handoff_key: str | None = None
+    acc_call_live: bool = False
+    acc_call_live_key: str | None = None
     # Naive site-local `modified` (Frappe); the API's `version` is `str(modified)`.
     modified: datetime = field(default_factory=lambda: datetime(2026, 12, 1, 10, 0))
 
@@ -559,6 +591,16 @@ def _escalate(call: Call) -> Result:
         "handoff_status": ticket.handoff_status,
     }
     if request_type == "warm_transfer":
+        # `api/ticket.py` `_own_warm_transfer` and `staff_handoff.take_ownership`: this escalation is
+        # n, the call's committed live transfers plus one. The ticket is taken for `<call_key>:<n>`,
+        # and a live activation of any other escalation is retired in the same write.
+        state.warm_escalations += 1
+        n = state.warm_escalations
+        ticket.acc_handoff_key = f"{state.external_session_ref or ''}:{n}"
+        if ticket.acc_call_live_key != ticket.acc_handoff_key:
+            ticket.acc_call_live, ticket.acc_call_live_key = False, None
+        data["n"] = n
+        data["live_recipients"] = site.live_recipients
         # The operation's creation time (`api/ticket.py`): with the operation ID, the server's order
         # of escalations. Strictly increasing here, in the order the site commits them.
         data["operation_creation"] = site.next_operation_creation()
@@ -1208,6 +1250,9 @@ class FakeGrant:
     expires_at: datetime
     status: str = "pending"  # pending | consumed | revoked
     participant: str | None = None
+    # The escalation the staff member asked to join (`request_grant` `call_key` and `n`).
+    call_key: str | None = None
+    escalation: int | None = None
 
 
 def _staff_ok(site: FakeSite, user: str) -> bool:
@@ -1251,6 +1296,11 @@ def _request_grant(call: Call) -> Result:
         raise Refusal("not_found")
     if not _live_transfer(ticket):
         raise Refusal("policy_refused")  # handoff_not_live_transfer
+    # `api/handoff.py` `request_grant` under the ticket lock: the named escalation must be
+    # join-eligible, else 409 (the server's `call_not_live`, audited only).
+    call_key, n = call.fields["call_key"], call.fields["n"]
+    if not _join_eligible(site, ticket, call_key, n):
+        raise Refusal("conflict")
     for older in site.grants.values():
         if (
             older.ticket == ticket.ticket_id
@@ -1266,6 +1316,8 @@ def _request_grant(call: Call) -> Result:
         staff_user=user,
         token=f"{HANDOFF_TOKEN_PREFIX}{site.grant_seq:04d}",
         expires_at=site.now + GRANT_TTL,
+        call_key=call_key,
+        escalation=n,
     )
     site.grants[grant.grant_id] = grant
     site.writes += 1
@@ -1295,9 +1347,98 @@ def _grant_for(call: Call, token: str) -> FakeGrant:
         raise Refusal("policy_refused")
     if not _live_transfer(ticket):
         raise Refusal("policy_refused")  # handoff_not_live_transfer
+    # `handoff.check`: the grant's escalation was replaced, retired or closed (GRANT_SUPERSEDED).
+    if not _join_eligible(site, ticket, grant.call_key or "", grant.escalation or 0):
+        raise Refusal("policy_refused")
     if not _staff_ok(site, grant.staff_user):
         raise Refusal("policy_refused")
     return grant
+
+
+# --- S1-4c: the escalation's activation (`calls.set_call_live`, api/calls.py; handoff.py) --------
+
+
+def _closed(site: FakeSite, call_key: str, n: int) -> bool:
+    """`handoff.escalation_closed`: a committed `live-<ck>-<n>-off`, `reset-<ck>-<n>` or
+    `unanswered-<ck>-<n>` operation closed escalation n (matched on the key only, any identity)."""
+    keys = {f"live-{call_key}-{n}-off", f"reset-{call_key}-{n}", f"unanswered-{call_key}-{n}"}
+    return any(
+        identity[3] in keys and operation.status == "committed"
+        for identity, operation in site.journal.items()
+    )
+
+
+def _join_eligible(site: FakeSite, ticket: FakeTicket, call_key: str, n: int) -> bool:
+    """`handoff.join_eligible`: the ticket is owned by `<ck>:<n>`, activated for it, its call is
+    active, its pending handoff is that call's live transfer and n is the call's latest."""
+    if not call_key or n < 1:
+        return False
+    key = f"{call_key}:{n}"
+    if ticket.acc_handoff_key != key or not ticket.acc_call_live or ticket.acc_call_live_key != key:
+        return False
+    state = site.session_by_name(ticket.escalation_session or "")
+    if state is None or state.external_session_ref != call_key or _session_expired(site, state):
+        return False
+    if ticket.handoff_status not in PENDING_HANDOFF or not _live_transfer(ticket):
+        return False
+    return state.warm_escalations == n
+
+
+def _activation_refusal(
+    site: FakeSite, state: FakeSessionState, ticket: FakeTicket, n: int
+) -> str | None:
+    """`api/calls.py` `_activation_refusal`: why escalation n may not be activated (guards a-d)."""
+    call_key = state.external_session_ref or ""
+    count = state.warm_escalations
+    if count < n or _closed(site, call_key, n):
+        return "escalation_closed"
+    if ticket.acc_handoff_key != f"{call_key}:{n}" or count != n:
+        return "superseded"
+    return None
+
+
+def _set_call_live(call: Call) -> Result:
+    """`calls.set_call_live` (S1-4c): activate or clear escalation n of this call on one of its
+    tickets. A committed refusal or no-op carries `changed: false` and a reason, and sends no ping."""
+    site = call.site
+    state = _session(call)
+    ticket_id, live, n = call.fields["ticket_id"], call.fields["live"], call.fields["n"]
+    own = [
+        operation
+        for identity, operation in site.journal.items()
+        if identity[1] == call.session_name
+        and operation.status == "committed"
+        and operation.data.get("ticket_id") == ticket_id
+    ]
+    ticket = next((t for t in site.tickets if t.ticket_id == ticket_id), None)
+    if ticket is None or not own:
+        raise Refusal("policy_refused")  # ticket_out_of_scope
+    if live and call.fields["epoch"] is None:
+        raise Refusal("invalid_request")  # epoch_required
+    call_key = state.external_session_ref or ""
+    key = f"{call_key}:{n}"
+    if live:
+        reason = _activation_refusal(site, state, ticket, n)
+        if reason is not None:
+            refused = {"ticket_id": ticket_id, "live": ticket.acc_call_live}
+            return Result("committed", {**refused, "changed": False, "reason": reason})
+        ticket.acc_call_live, ticket.acc_call_live_key = True, key
+        site.writes += 1
+        if _join_eligible(site, ticket, call_key, n):
+            site.pings.append({"ticket_id": ticket_id, "n": n, "epoch": call.fields["epoch"]})
+        return Result("committed", {"ticket_id": ticket_id, "live": True, "changed": True, "n": n})
+    changed = ticket.acc_call_live_key == key
+    if changed:
+        ticket.acc_call_live, ticket.acc_call_live_key = False, None
+        site.writes += 1
+    return Result(
+        "committed", {"ticket_id": ticket_id, "live": bool(live), "changed": changed, "n": n}
+    )
+
+
+def _not_yet_implemented(call: Call) -> Result:
+    """The S1-9 / S1-7 rows that a later slice (PR B, PR C) lands; no worker code calls them yet."""
+    raise AssertionError("not implemented before its slice")
 
 
 def _display_name(user: str) -> str:
@@ -2064,7 +2205,92 @@ METHODS: dict[str, FakeMethod] = {
     # HANDOFF-01 rows (`api/handoff.py`): the staff method has no AI session; the three runtime
     # methods are `AI Trusted Runtime` only (never the receptionist) and session-bound.
     "ai_call_center.api.handoff.request_grant": FakeMethod(
-        "POST", STAFF_ROLES, {"ticket_id": text(1, 140)}, _request_grant, session=UNBOUND
+        "POST",
+        STAFF_ROLES,
+        {
+            "ticket_id": text(1, 140),
+            "call_key": text(1, 140),
+            "n": whole_field(1, 1_000_000),
+        },
+        _request_grant,
+        session=UNBOUND,
+    ),
+    # S1-4c rows (docs/12 §2.1; desk-methods.md §1-§4). `calls.set_call_live` lands here (PR A); the
+    # other five are registered so the client publishes them, and their handlers wait for PR B / C.
+    "ai_call_center.api.calls.set_call_live": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "ticket_id": text(1, 140),
+            "live": boolean_field(),
+            "n": whole_field(1, 1_000_000),
+            "epoch": whole_field(1, 1_000_000, required=False),
+        },
+        _set_call_live,
+        keyed=True,
+        kind="calls.set_call_live",
+    ),
+    "ai_call_center.api.calls.start_call_log": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {"direction": choice("inbound"), "started_at": text(1, 64)},
+        _not_yet_implemented,
+        keyed=True,
+        kind="calls.start_call_log",
+    ),
+    "ai_call_center.api.calls.end_call_log": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "ended_at": text(1, 64),
+            "status": choice("Completed", "Failed"),
+            "outcome": choice(*SESSION_OUTCOMES),
+            "summary": text(1, 2000),
+            "started_at": text(1, 64),
+            "ticket_id": text(1, 140, required=False),
+            "staff_user": text(1, 140, required=False),
+        },
+        _not_yet_implemented,
+        keyed=True,
+        kind="calls.end_call_log",
+    ),
+    "ai_call_center.api.call_notify.renotify": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "ticket_id": text(1, 140),
+            "n": whole_field(1, 1_000_000),
+            "epoch": whole_field(1, 1_000_000),
+        },
+        _not_yet_implemented,
+        keyed=True,
+        kind="call_notify.renotify",
+    ),
+    "ai_call_center.api.call_notify.mark_unanswered": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "ticket_id": text(1, 140),
+            "reason": choice("unanswered", "guest_left"),
+            "n": whole_field(1, 1_000_000, required=False),
+        },
+        _not_yet_implemented,
+        keyed=True,
+        kind="call_notify.unanswered",
+    ),
+    "ai_call_center.api.handoff.reset_after_recovery": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "ticket_id": text(1, 140),
+            "n": whole_field(1, 1_000_000),
+            "reason": choice(
+                "no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai"
+            ),
+        },
+        _not_yet_implemented,
+        keyed=True,
+        kind="handoff.reset",
     ),
     "ai_call_center.api.session.verification_state": FakeMethod(
         "GET", (AI_TRUSTED_RUNTIME,), {}, _verification_state
@@ -2151,6 +2377,10 @@ class FakeSite:
     versions: int = 0
     write_status: str = "committed"  # "pending"/"unknown": the write happened, unfinalized
     handoff_status: str | None = None  # override the handoff outcome (e.g. evidenced transfer)
+    # S1-4c: the `waiting` pings a committed activation sent (ticket, escalation, epoch), and the
+    # `live_recipients` a warm transfer reports (the staff members the server would notify).
+    pings: list[dict[str, Any]] = field(default_factory=list)
+    live_recipients: int = 1
     # Fault injection: raise a transport error before (``fail_before``) or after
     # (``fail_after``: the request was processed, the response is lost) handling.
     fail_before: list[Exception] = field(default_factory=list)

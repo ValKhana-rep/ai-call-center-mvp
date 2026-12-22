@@ -155,8 +155,18 @@ async def staff_post(site: FakeSite, user: str, path: str, body: dict[str, Any])
 
 
 async def request_grant(site: FakeSite, ticket_id: str, user: str = STAFF_USER) -> str:
-    """The staff member's ``handoff.request_grant``; returns the handoff token."""
-    envelope = await staff_post(site, user, REQUEST_GRANT, {"ticket_id": ticket_id})
+    """The staff member's ``handoff.request_grant``; returns the handoff token. The escalation
+    it joins is the ticket's latest one, and the ticket is first marked live for it, as the
+    worker's ``calls.set_call_live`` leaves it once committed (S1-4c). Tests of the refusal
+    before activation post to the method directly."""
+    ticket = next(t for t in site.tickets if t.ticket_id == ticket_id)
+    state = site.session_by_name(ticket.escalation_session or "")
+    assert state is not None, ticket_id
+    call_key = state.external_session_ref or ""
+    n = state.warm_escalations
+    ticket.acc_call_live, ticket.acc_call_live_key = True, f"{call_key}:{n}"
+    body = {"ticket_id": ticket_id, "call_key": call_key, "n": n}
+    envelope = await staff_post(site, user, REQUEST_GRANT, body)
     assert envelope["status"] == "ok", envelope
     return str(envelope["data"]["handoff_token"])
 
