@@ -1794,3 +1794,29 @@ def test_create_site_leaves_the_compose_list_alone_when_missing(tmp_path: Path) 
     lines = result.stdout.splitlines()
     assert lines[-1] == "/base/compose.yaml", lines
     assert "compose.nginx-header" not in result.stdout
+
+
+# ---- Demo Wren edge overlay (deploy/README.md section 13)
+#
+# refresh.sh appends the frontend overlay to HDR_OVERLAY_ARGS after the shared header block,
+# so every compose call (dc_run and the direct frontend calls) includes it when the file
+# exists in the checkout. The shared block itself stays identical in every script.
+
+
+def test_wren_edge_overlay_is_appended_when_present_after_the_header_block() -> None:
+    assert TEXT.count("WREN_EDGE_OVERLAY=") == 1
+    header_end = TEXT.index(HDR_END)
+    wren = TEXT.index('WREN_EDGE_OVERLAY="')
+    assert header_end < wren < TEXT.index("dc_run() {")
+    assert 'WREN_EDGE_OVERLAY="$REPO/deploy/compose/compose.wren-frontend.yaml"' in TEXT
+    assert 'if [ -f "$WREN_EDGE_OVERLAY" ]; then' in TEXT
+    assert 'HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")' in TEXT
+    assert "refuse" not in TEXT[wren : TEXT.index("dc_run() {")].lower()
+
+
+def test_wren_edge_overlay_block_prints_no_path() -> None:
+    block = TEXT[TEXT.index('WREN_EDGE_OVERLAY="') : TEXT.index("dc_run() {")]
+    printed = [line for line in block.splitlines() if "printf" in line]
+    assert printed and all(
+        "$WREN_EDGE_OVERLAY" not in line and "$REPO" not in line for line in printed
+    )

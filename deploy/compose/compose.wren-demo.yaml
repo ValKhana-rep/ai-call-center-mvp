@@ -1,8 +1,10 @@
 # Demo Wren sidecar (S1-13, deploy/README.md section 13). Answers the connected website's Wren chat.
-# The Demo ingress reaches it at http://wren-demo:8787. It joins the Frappe network only so that nginx
-# can proxy to it by service name. It holds no Frappe credential and never calls Frappe. Its only
-# outbound call is to the Anthropic API, with the separate Demo key mounted as a file secret.
-# Published on 127.0.0.1 only, for GET /usage (P-16). Start the Frappe stack first (the network must exist).
+# The Demo ingress reaches it at http://wren-demo:8787. Its only network is wren_edge, which the Frappe
+# frontend also joins (compose.wren-frontend.yaml), so nginx can proxy to it by service name. Nothing else
+# shares it. It holds no Frappe credential and never calls Frappe. Its only outbound call is to the
+# Anthropic API, with the separate Demo key mounted as a file secret (wren_edge is not internal).
+# Published on 127.0.0.1 only, for GET /usage (P-16). Start the Frappe stack with compose.wren-frontend.yaml
+# first (the network must exist).
 services:
   wren-demo:
     build:
@@ -23,7 +25,7 @@ services:
     ports:
       - "127.0.0.1:${WREN_DEMO_PORT:-8787}:8787"
     networks:
-      - frappe
+      - wren_edge
     environment:
       - WREN_MODEL=${WREN_DEMO_MODEL:?WREN_DEMO_MODEL must be set}
       - WREN_PRICE_INPUT_USD_PER_MTOK=${WREN_DEMO_PRICE_INPUT_USD_PER_MTOK:?WREN_DEMO_PRICE_INPUT_USD_PER_MTOK must be set}
@@ -47,8 +49,8 @@ services:
       start_period: 10s
 
 networks:
-  frappe:
-    name: ${WREN_DEMO_FRAPPE_NETWORK:-frappe_default}
+  wren_edge:
+    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}
     external: true
 
 secrets:

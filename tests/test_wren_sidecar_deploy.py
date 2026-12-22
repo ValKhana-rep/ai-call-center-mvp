@@ -191,3 +191,45 @@ def test_package_has_exact_sdk_pin_and_engines() -> None:
     assert list(dependencies) == ["@anthropic-ai/sdk"]
     assert SDK_VERSION_RE.match(dependencies["@anthropic-ai/sdk"]) is not None
     assert (SIDECAR / "package-lock.json").is_file()
+
+
+FRONTEND_OVERLAY = ROOT / "deploy" / "compose" / "compose.wren-frontend.yaml"
+
+
+def test_sidecar_does_not_join_the_frappe_network() -> None:
+    text = _without_comments(_text(COMPOSE))
+    assert "frappe_default" not in text
+    assert "frappe" not in [line.strip().rstrip(":") for line in text.splitlines()]
+    assert "WREN_DEMO_FRAPPE_NETWORK" not in _text(ENV_EXAMPLE)
+
+
+def test_sidecar_service_has_only_the_wren_edge_network() -> None:
+    text = _without_comments(_text(COMPOSE))
+    service_part = text.split("\nnetworks:\n", 1)[0]
+    service_networks = _block_lines(service_part, "networks")
+    assert service_networks == ["      - wren_edge"], service_networks
+
+
+def test_wren_edge_is_external_and_not_internal() -> None:
+    text = _without_comments(_text(COMPOSE))
+    top = text.split("\nnetworks:\n", 1)[1].split("\nsecrets:", 1)[0]
+    assert top.splitlines() == [
+        "  wren_edge:",
+        "    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}",
+        "    external: true",
+    ], top
+    assert "internal" not in text
+
+
+def test_frontend_overlay_attaches_only_the_frontend_to_wren_edge() -> None:
+    text = _without_comments(_text(FRONTEND_OVERLAY))
+    assert "services:\n  frontend:\n    networks:\n      - default\n      - wren_edge\n" in text
+    top = text.split("\nnetworks:\n", 1)[1].splitlines()
+    assert top[:3] == [
+        "  wren_edge:",
+        "    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}",
+        "    driver: bridge",
+    ], top
+    assert "internal" not in text
+    assert "external" not in text
+    assert "wren-demo" not in text
