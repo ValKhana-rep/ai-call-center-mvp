@@ -5,9 +5,12 @@ An AI treatment occupies ``[start, start + minutes)`` (``booking.require_free``,
 global ``appointment_duration`` on START times. So a staff save can overlap a running 90-minute treatment
 and still succeed. ``booking_guard.appointment_validate`` checks AI principals and protected fields only.
 
-Every staff write here goes through the real ``frappe.desk.form.save.savedocs`` route, run in-process as a
-Sales User on its own connection. Cases 1 to 3 are the BUG PROOFS: they must FAIL on current main (the
-save succeeds). They are not ``expectedFailure``. Cases 4 to 6 pin behaviour that must keep passing.
+Every write under test goes through the real ``frappe.desk.form.save.savedocs`` route, run in-process on its
+own connection, with the document shaped as the Desk sends it (:meth:`new_form`, :meth:`desk_doc`).
+
+Expected on current main: cases 1, 2, 3, 8 and 9 are BUG PROOFS and must FAIL because the capacity check does
+not refuse (the save succeeds). They are not ``expectedFailure``. Cases 4 to 7 pin behaviour that passes on
+main and must keep passing.
 
 The AI treatment is written inside ``booking_guard.ai_booking_write()`` with a 90-minute ``ai_service_code``,
 as ``booking.insert_appointment`` does. Times are on the first future working day whose availability covers
@@ -16,8 +19,9 @@ as ``booking.insert_appointment`` does. Times are on the first future working da
 
 from __future__ import annotations
 
+import contextvars
 import datetime
-import json
+import threading
 from typing import Any
 
 import frappe
@@ -25,19 +29,23 @@ from frappe.desk.form.save import savedocs
 from frappe.utils import add_days, cint, getdate, to_timedelta
 
 from ai_call_center import booking_guard, service_catalogue
+from ai_call_center.tests.support import SITE
 from ai_call_center.tests.test_book03_capacity import (
 	CAPACITY_ERROR,
 	POOL,
 	SETTINGS,
 	TAG,
 	BookingCapacityTestCase,
+	Outcome,
 	appointment,
 	booked,
 	in_connection,
 	insert_action,
 	is_capacity_error,
+	isolation_settings,
 	run_action,
 	set_pool,
+	wait_for_capacity_lock_statements,
 )
 
 AI_CODE = "salt-and-cedar-ritual"  # a 90-minute treatment in service_catalogue
@@ -67,19 +75,23 @@ def working_day() -> datetime.date:
 class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 	def setUp(self) -> None:
 		super().setUp()
-		self.assertEqual(service_catalogue.service(AI_CODE).minutes, 90, "the scenarios need a 90-minute treatment")
+		minutes = service_catalogue.service(AI_CODE).minutes
+		self.assertEqual(minutes, 90, "the scenarios need a 90-minute treatment")
 		self.day = working_day()
 		self.staff = self.residue.user("book03-desk", ["Sales User"], keys=False)
 
 	def at(self, hour: int, minute: int = 0) -> datetime.datetime:
 		return datetime.datetime.combine(self.day, datetime.time(hour, minute))
 
+	def ai_values(self, hour: int, label: str) -> dict[str, Any]:
+		return appointment(self.at(hour), label, ai_service_code=AI_CODE)
+
 	def ai_treatment(self, hour: int) -> str:
 		"""An AI-booked 90-minute treatment at ``hour``:00, written inside ``ai_booking_write`` like the AI path."""
 
 		def act() -> str:
 			with booking_guard.ai_booking_write():
-				doc = frappe.get_doc(appointment(self.at(hour), "ai-treatment", ai_service_code=AI_CODE))
+				doc = frappe.get_doc(self.ai_values(hour, "ai-treatment"))
 				doc.insert()
 			return str(doc.name)
 
@@ -92,24 +104,51 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		self.assertTrue(ok, value)
 		return value
 
-	def desk_doc(self, name: str) -> dict[str, Any]:
-		"""The form document the Desk loads for ``name`` (committed state, fresh read)."""
-		frappe.db.rollback()
-		return frappe.get_doc("Appointment", name).as_dict()
+	def existing_overlap(self, label: str) -> str:
+		"""An OPEN staff row at 11:00 that already overlaps an AI treatment at 10:00 (capacity 1). The staff row
+		is written while no AI treatment exists; the treatment is then added while the pool holds two agents."""
+		set_pool(POOL[:1])
+		name = self.staff_insert(11, 0, label)
+		set_pool(POOL[:2])
+		self.ai_treatment(10)
+		set_pool(POOL[:1])
+		self.assertEqual(frappe.db.get_value("Appointment", name, "status"), "Open")
+		return name
 
-	def desk_save(self, form: dict[str, Any]) -> tuple[bool, Any]:
-		"""Save ``form`` through the Desk ``savedocs`` route as the staff user, on its own connection."""
-		payload = json.dumps(form, default=str)
-		return in_connection(lambda: savedocs(payload, "Save"), user=self.staff.user)
+	def desk_doc(self, name: str) -> dict[str, Any]:
+		"""An existing document as the Desk posts it: the full ``as_dict()`` of a fresh read (with ``modified``
+		for ``check_if_latest``), plus ``_assign``.
+
+		``as_dict()`` leaves ``_assign`` out, and ERPNext's ``Appointment.on_update`` reads ``self._assign``
+		unconditionally for a saved row, so without the key ``savedocs`` raises ``AttributeError`` before any
+		capacity outcome can be observed. The stored value is carried so these cases test capacity only."""
+		frappe.db.rollback()
+		doc = frappe.get_doc("Appointment", name)
+		return {**doc.as_dict(), "_assign": doc.get("_assign")}
 
 	def new_form(self, hour: int, minute: int, label: str) -> dict[str, Any]:
-		return {"__islocal": 1, **appointment(self.at(hour, minute), label)}
+		"""A new document as the Desk posts it: ``new_doc`` defaults, ``__islocal`` and a ``new-...`` name."""
+		doc = frappe.new_doc("Appointment")
+		doc.update(appointment(self.at(hour, minute), label))
+		return {**doc.as_dict(), "__islocal": 1, "name": f"new-appointment-{frappe.generate_hash(length=10)}"}
 
-	def assert_refused(self, outcome: tuple[bool, Any]) -> None:
+	def desk_save(self, form: dict[str, Any], *, user: str | None = None) -> Outcome:
+		"""Save ``form`` through the Desk ``savedocs`` route (staff user by default), on its own connection."""
+		payload = frappe.as_json(form)
+		return in_connection(lambda: savedocs(payload, "Save"), user=user or self.staff.user)
+
+	def assert_allowed(self, outcome: Outcome) -> None:
 		ok, value = outcome
-		self.assertFalse(ok, "the staff save must be refused: it overlaps the running AI treatment")
-		self.assertTrue(is_capacity_error(value), value)
-		self.assertIn(CAPACITY_ERROR, str(value))
+		if not ok:
+			raise AssertionError(f"savedocs must save, but raised {value!r}") from value
+
+	def assert_refused(self, outcome: Outcome) -> None:
+		ok, value = outcome
+		if ok:
+			self.fail("capacity check did not refuse: savedocs saved a row that overlaps the AI treatment")
+		if not is_capacity_error(value):
+			message = f"savedocs raised something other than {CAPACITY_ERROR!r}: {value!r}"
+			raise AssertionError(message) from value
 
 	def test_1_capacity_one_refuses_new_staff_save_inside_ai_treatment(self) -> None:
 		"""BUG PROOF (must fail on main). Capacity 1. AI 90-minute treatment at 10:00 (ends 11:30). A staff
@@ -118,7 +157,6 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		set_pool(POOL[:1])
 		self.ai_treatment(10)
 		self.assert_refused(self.desk_save(self.new_form(11, 0, "staff-new-11")))
-		frappe.db.rollback()
 		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
 
 	def test_2_capacity_one_refuses_staff_move_into_ai_treatment(self) -> None:
@@ -141,8 +179,7 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		name = self.staff_insert(11, 0, "staff-reopen")
 		closed = self.desk_doc(name)
 		closed["status"] = "Closed"
-		ok, value = self.desk_save(closed)
-		self.assertTrue(ok, value)
+		self.assert_allowed(self.desk_save(closed))
 		self.ai_treatment(10)
 		form = self.desk_doc(name)
 		form["status"] = "Open"
@@ -151,37 +188,116 @@ class TestDeskAppointmentCapacity(BookingCapacityTestCase):
 		self.assertEqual(frappe.db.get_value("Appointment", name, "status"), "Closed")
 
 	def test_4_capacity_one_allows_staff_save_at_treatment_end(self) -> None:
-		"""Capacity 1. AI 90-minute treatment at 10:00 ends at 11:30 (end-exclusive), so a staff save at 11:30 is free."""
+		"""Passes on main. Capacity 1. AI 90-minute treatment at 10:00 ends at 11:30 (end-exclusive), so a staff
+		save at 11:30 is free."""
 		set_pool(POOL[:1])
 		self.ai_treatment(10)
-		ok, value = self.desk_save(self.new_form(11, 30, "staff-at-end"))
-		self.assertTrue(ok, value)
-		frappe.db.rollback()
+		self.assert_allowed(self.desk_save(self.new_form(11, 30, "staff-at-end")))
 		self.assertEqual(len(booked(self.at(11, 30))), 1)
 
 	def test_5_capacity_two_allows_staff_save_inside_ai_treatment(self) -> None:
-		"""Capacity 2. The AI treatment takes one agent, so a staff save at 11:00 inside it still has a free agent."""
+		"""Passes on main. Capacity 2. The AI treatment takes one agent, so a staff save at 11:00 inside it still
+		has a free agent."""
 		set_pool(POOL[:2])
 		self.ai_treatment(10)
-		ok, value = self.desk_save(self.new_form(11, 0, "staff-two-agents"))
-		self.assertTrue(ok, value)
-		frappe.db.rollback()
+		self.assert_allowed(self.desk_save(self.new_form(11, 0, "staff-two-agents")))
 		self.assertEqual(len(booked(self.at(11))), 1)
 
-	def test_6_plain_edit_of_overlapping_row_is_allowed(self) -> None:
-		"""Capacity 1. The overlap already exists: a staff row at 11:00 (Closed, created while no AI treatment
-		existed) overlaps the AI treatment at 10:00. Editing an unrelated plain field by savedocs is not a
-		capacity change and must still be allowed."""
-		set_pool(POOL[:1])
-		name = self.staff_insert(11, 0, "staff-overlap")
-		closed = self.desk_doc(name)
-		closed["status"] = "Closed"
-		ok, value = self.desk_save(closed)
-		self.assertTrue(ok, value)
-		self.ai_treatment(10)
+	def test_6_plain_edit_of_existing_open_overlap_is_allowed(self) -> None:
+		"""Passes on main. Capacity 1. An OPEN staff row at 11:00 already overlaps the AI treatment at 10:00.
+		Editing an unrelated plain field by savedocs is not a capacity change and must still be allowed."""
+		name = self.existing_overlap("staff-overlap")
 		form = self.desk_doc(name)
 		form["customer_name"] = f"{TAG} renamed"
-		ok, value = self.desk_save(form)
-		self.assertTrue(ok, value)
+		self.assert_allowed(self.desk_save(form))
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.get_value("Appointment", name, "customer_name"), f"{TAG} renamed")
+
+	def test_7_closing_existing_open_overlap_is_allowed(self) -> None:
+		"""Passes on main. Capacity 1. The existing open overlapping row can always be closed by savedocs."""
+		name = self.existing_overlap("staff-close")
+		form = self.desk_doc(name)
+		form["status"] = "Closed"
+		self.assert_allowed(self.desk_save(form))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value("Appointment", name, "status"), "Closed")
+
+	def test_8_desk_save_waiting_on_the_capacity_lock_is_refused_after_the_ai_commit(self) -> None:
+		"""BUG PROOF (must fail on main). Capacity 1, two real connections. A (the AI path) takes the native
+		capacity lock, inserts a 90-minute treatment at 10:00 and holds its transaction. B, a staff savedocs at
+		11:00, waits on that lock. After A commits, B must be refused with the capacity error. On main B is
+		saved.
+
+		B runs with ``innodb_snapshot_isolation`` OFF, as the host stack does: under ON (the CI server default) a
+		waiter that read before A committed can end in MariaDB 1020 instead of reaching a capacity outcome."""
+		from erpnext.crm.doctype.appointment.appointment import lock_booking_capacity
+
+		set_pool(POOL[:1])
+		payload = frappe.as_json(self.new_form(11, 0, "staff-race"))
+		ai_values = self.ai_values(10, "ai-race")
+		site, sites_path, staff = SITE(), frappe.local.sites_path, self.staff.user
+		holding, release, saving = threading.Event(), threading.Event(), threading.Event()
+		connections: dict[str, int] = {}
+		results: dict[str, Outcome] = {}
+
+		def run(key: str, user: str, act: Any, started: threading.Event) -> None:
+			try:
+				frappe.init(site, sites_path=sites_path)
+				frappe.connect()
+				try:
+					frappe.set_user(user)
+					connections[key] = int(frappe.db.sql("SELECT CONNECTION_ID()")[0][0])
+					act()
+					frappe.db.commit()
+					results[key] = (True, None)
+				finally:
+					frappe.db.rollback()
+					frappe.destroy()
+			except BaseException as exc:  # surfaced by the test thread
+				results[key] = (False, exc)
+			finally:
+				started.set()
+
+		def ai_write() -> None:
+			lock_booking_capacity()
+			with booking_guard.ai_booking_write():
+				frappe.get_doc(ai_values).insert()
+			holding.set()
+			release.wait(120)
+
+		def desk_write() -> None:
+			if isolation_settings()[0]:
+				frappe.db.sql("SET SESSION innodb_snapshot_isolation = OFF")
+			saving.set()
+			savedocs(payload, "Save")
+
+		ai_args = ("ai", "Administrator", ai_write, holding)
+		desk_args = ("desk", staff, desk_write, saving)
+		ai = threading.Thread(target=run, args=ai_args, context=contextvars.Context())
+		desk = threading.Thread(target=run, args=desk_args, context=contextvars.Context())
+		ai.start()
+		try:
+			self.assertTrue(holding.wait(60), "the AI path never wrote its treatment")
+			self.assertNotIn("ai", results, results)  # A is still inside its transaction
+			desk.start()
+			self.assertTrue(saving.wait(60), "the Desk save never started")
+			self.assertNotIn("desk", results, results)
+			wait_for_capacity_lock_statements({connections["desk"]}, connections["ai"])
+		finally:
+			release.set()
+			ai.join(60)
+			if desk.ident is not None:
+				desk.join(60)
+		self.assertFalse(ai.is_alive() or desk.is_alive(), "a race thread did not finish")
+		self.assert_allowed(results["ai"])
+		self.assert_refused(results["desk"])
+		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
+		self.assertEqual(len(booked(self.at(10))), 1)
+
+	def test_9_administrator_save_inside_ai_treatment_is_refused(self) -> None:
+		"""BUG PROOF (must fail on main). Capacity 1. Non-AI writers get the same check: ``Administrator`` saving
+		a new appointment at 11:00 over the AI treatment must be refused."""
+		set_pool(POOL[:1])
+		self.ai_treatment(10)
+		self.assert_refused(self.desk_save(self.new_form(11, 0, "admin-new-11"), user="Administrator"))
+		self.assertEqual(booked(self.at(11)), [], "a refused save writes no row")
