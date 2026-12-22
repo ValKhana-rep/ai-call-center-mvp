@@ -113,6 +113,18 @@ class GuardedAppointment(Appointment):
 		elif permtype == "email":
 			refuse_agent_appointment_email(self.get("name"))
 
+	def sync_calendar_event(self) -> None:
+		"""AI-booked rows: move the Event's end with its start, then run the native sync."""
+		code = self.get("ai_service_code")
+		if code and self.calendar_event and self.has_value_changed("scheduled_time"):
+			# Imported here: booking imports this module.
+			from ai_call_center.booking import service_of
+
+			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=service_of(code).minutes)
+			# Set before the native save, which re-reads the Event and validates the new start against this end.
+			frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+		super().sync_calendar_event()
+
 
 def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
 	"""True when ``user`` holds the Helpdesk ``Agent`` role and lacks the ``ptype`` right (``write``, ``print`` or
