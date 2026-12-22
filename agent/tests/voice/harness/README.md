@@ -36,11 +36,11 @@ it runs no worker, tests or builds.
 | Pages | `run-call.mjs`, `lib/ah-steps.mjs` | The Wren page (and the Desk page for staff steps) only. No static server: the legacy caller page and `lib/server.mjs` were removed in S2-10b. |
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
-| Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
+| Turn-taking | `lib/ah-steps.mjs`, `lib/panels.mjs` | Before each utterance, waits until the agent state reads `listening` for 800 ms (`agentStateOf`, read through the panel monitor). The page's own code is not changed. |
 | Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; the harness runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
 | Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
-| Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
-| Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
+| Token | `lib/mint.mjs`, `lib/call-token-route.mjs` | `lib/mint.mjs` holds the `lk token create --join --room --identity --valid-for 15m --token-only` helper. For `ui: wren` the browser POST to the site call-token route is intercepted and the harness adds its admission. The token is never printed or written. |
+| Deadline | `run-call.mjs` | Hard limit per call: the scenario max_seconds (360 s for AH-01..AH-04, 480 s for AH-05, AH-06 and AH-08, 540 s for AH-07; `maxSecondsFor` in `lib/ah-scenario.mjs`). A bounded hard close of the browser follows the limit. |
 | Network | `run-call.mjs` | Only the Wren and Desk origins, the LiveKit host in live mode, and `ACC_ALLOWED_ORIGINS`. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
@@ -55,7 +55,7 @@ Not done, on purpose:
   fallback, 2026-12-08).
 - **No agent transcript.** The worker keeps none (`record` policy in `agent/README.md`). The
   harness records what it played and the agent's state. Speech content is judged from the audio.
-- **No LiveKit or Gemini call in prep.** `--offline` never mints, connects or reserves a call.
+- **No LiveKit or Gemini call from the offline run.** `--offline` never mints, connects or reserves a call.
 
 ## Scenarios and WAV folder (AH protocol contract)
 
@@ -116,19 +116,13 @@ is removed; nothing in this folder is regenerated by hand.
 The worker's log file for `ACC_WORKER_LOG` (fresh for each run, on the Hub) is set up as in "Worker log on the Hub" below.
 
 
-From the `agent` folder on the Hub (worker host), with the repository venv:
-
-```bash
-uv sync --locked
-export PYTHONPATH=src
-uv run python -m receptionist.agent dev      # registers as agent name ai-receptionist
-```
+Start the worker on the Hub from the `agent` folder as described in `agent/README.md`. The harness does not start it.
 
 - The worker is dispatched explicitly: every room needs the `--agent ai-receptionist` token
   (the harness mints it that way).
 - The worker reads `agent/.env.local`. Names needed are in `agent/.env.example`.
 - **Fixed handoff port:** `HANDOFF_ENDPOINT_PORT` in `agent/.env.local` (name present; value not
-  recorded here). Calls 1–3 do not use the staff handoff, so the endpoint is not needed for Phase 1.
+  recorded here).
   `HANDOFF_STAFF_ORIGIN` is checked by `check-origin.mjs` (MATCH against `http://127.0.0.1:5173`).
 
 ## Commands
@@ -191,24 +185,22 @@ printed.**
 
 ## Tests
 
-`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/suite-list.test.mjs`
-(288 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation, 4 suite-list). `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is not in that list. Add every new test file (for example the S2-8 offline AH run) to the script. The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
-purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
-alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
-format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
-the baseline file, the baseline gate order, the DEBUG and NODE_DEBUG refusals at each entry point,
-the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader, the
-placeholder flag and the run_params binding of the regenerated step 9 WAV, the stop rules (realistic SDK lines,
-the worker `stop_reason` field, provider fixtures, local-line exclusions, benign negatives, case, the full-text
-scan), the one rule registry (every rule persists FAILED-STOP, refuses the next reservation and exits 2), the
-in-progress reservation and finalize-by-id, the halt marker, the settle rule (DONE only with log coverage), the
-operator exit codes (the ledger failure takes precedence over the leak refusal), the worker log tail (history
-ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
-larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
-report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
-freshness. The campaign and portable files cover the acc-ah-protocol ledger, the dispatch gates and the docker log
-reader's record model (one record per line per stream, stream tails as final records, no merging across streams or
-polls, commit evidence only from a poll that exits 0). No network, browser or site is used.
+`npm test` runs every file listed in the `test` script of `package.json`. The list is explicit (no glob).
+`test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is missing from the list, so a new test file must be added to the script.
+
+| File | Covers |
+|---|---|
+| `test/unit.test.mjs` | Harness logic: dotenv and redaction, the call ledger, snapshot and baseline gates, token claims, scenario validation, stop rules, the live WAV gate (`assertLiveWavs`), the booking window, and the `run-call.mjs` wiring checks |
+| `test/ah.test.mjs` | The `ui: wren` scenario format (AH-01..AH-08), the clip table, the round manifest, call-token interception, and the live WAV gate refusals |
+| `test/campaign.test.mjs` | The acc-ah-protocol ledger, dispatch gates, spend cap, and the docker log reader |
+| `test/portable.test.mjs` | Hub portability: `ACC_CHROME_PATH`, POSIX permission step, `ACC_ALLOWED_ORIGINS` |
+| `test/gen-wavs.test.mjs` | The AH clip renderer in `wavs/gen_wavs.mjs` (mocked fetch) and its manifest |
+| `test/fake-room.test.mjs` | The offline fake-room run against the fake site |
+| `test/journeys.test.mjs` | The web-journey suite (S3-8), with fakes only |
+| `test/guest-live-refusal.test.mjs` | A run without `ui: wren` is refused before any browser, token or reservation |
+| `test/context.test.mjs` | The recovery context check (`lib/context.mjs`) |
+| `test/preflight.test.mjs` | The preflight kit: media probe and control, evidence rows, model allow-list |
+| `test/suite-list.test.mjs` | The guard that every `test/*.test.mjs` file is listed in the `test` script |
 
 ## Ordering proof (council X-10)
 
@@ -344,7 +336,7 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Owner resolution.** To resume after a reviewed halt, run `node run-call.mjs --clear-campaign-halt "<note>"` (needs `ACC_VOICE_CALL_COUNTER`; it runs nothing else, charges no call, and refuses while the `<ledger>.halt` marker exists or a reservation is `IN_PROGRESS`). It sets `owner_resolution` to the note (at least 8 characters, for example `"owner reviewed the stop report 2026-12-19; proceed"`). The owner may instead edit the file and set `owner_resolution` by hand. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
 - **Provider stop before any reservation persists.** A stop observed before the reservation (quota, rate limit, permission, model access, auth) is written as `campaign_halt` (`kind: provider-stop`, `rule`) with no call slot charged. Every later invocation refuses at reservation until the owner clears it with `--clear-campaign-halt`.
 - **Spend cap (S2-7 Sol r12).** Every acc-ah-protocol reservation is `R = C + shared` = US$1.56 (`C` = US$1.54 per-call Gemini ceiling; `shared` = the Wren reserve US$0.02 plus TTS US$0). Admission needs `est + R < 6.50` (stop-and-report, persisted as `campaign_halt`) and `est + R + A <= 7.50` (hard cap), where `A` is two worst-case turns at the model's full input window: US$0.835584 at 131,072 tokens. `AH_SPEND.modelContextTokens` is **131072**, cited from the AI Studio gemini-3.8-live page ("Input token limit", read 2026-12-18; re-check the live page before any live call). A null value refuses every reservation. The campaign stops and reports once settled spend reaches about US$4.94.
-  - **Enforced twice.** The worker meters each usage event and ends a call at its ceiling, a context breach, the turn or time limit, or a missing usage event (worker `spend.py`, `CALL_*` settings; the Hub needs the redeploy and `CALL_MODEL_CONTEXT_TOKENS`). The harness meters the room-bound `call usage turn` lines, ends the call on the same rules (`endCallSpend`), deletes the room, and requires a matching `call budget` line within 20 s.
+  - **Enforced twice.** The worker meters each usage event and ends a call at its ceiling, a context breach, the turn or time limit, or a missing usage event (worker `spend.py`, `CALL_*` settings; the Hub needs the redeploy and `CALL_MODEL_CONTEXT_TOKENS`). The harness meters the room-bound `call usage turn` lines, ends the call on the same rules (`endCallSpend`), and requires the worker's matching `call budget` line (`lib/usage.mjs`).
   - **Room binding.** Usage, budget, spend-stop and call-log records count only for the dispatched room; other records are dropped and counted (`foreign_usage_records`).
   - **Settlement.** One locked write charges `max(measured call usage, minutes x US$0.023)` plus the shared reserve, and records the halt and an evidence summary. Missing evidence charges `R`. A measured cost above C halts as `ceiling-breach`.
   - **Canary gate.** Until round-1 `AH-01` passes, only that call (or its authorised infra/harness re-run) reserves. A failed canary with work started halts as `canary-failed`; `--accept-canary "<note>"` is the owner action after Council review.
