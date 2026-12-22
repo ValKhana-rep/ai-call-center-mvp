@@ -764,8 +764,9 @@ def set_callback_details(ticket_id: str, name: str, number: str) -> Outcome:
 	spaces, ' . -; 7-15 digits with an optional ``+``) run before the claim and refuse with
 	``name_invalid`` or ``number_invalid``."""
 	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+	from ai_call_center.api.calls import _ticket_in_session  # local: calls imports this module's helpers
 
-	req = current_request()
+	req = boundary.current_request()
 	if req is None or not req.session_id:
 		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
 	session_id = str(req.session_id)

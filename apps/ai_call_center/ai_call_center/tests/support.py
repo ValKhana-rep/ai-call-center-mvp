@@ -104,6 +104,11 @@ PUBLISHED_METHODS = {
 		"kind": "ticket.assign_ticket",
 		"events": ("ticket.assigned",),
 	},
+	"ai_call_center.api.ticket.set_callback_details": {
+		"keyed": True,
+		"kind": "ticket.set_callback_details",
+		"events": (),
+	},
 	"ai_call_center.api.calls.log_call": {"keyed": True, "kind": "calls.log_call", "events": ()},
 	"ai_call_center.api.transcripts.store_transcript": {"keyed": True, "kind": "transcripts.store", "events": ()},
 	"ai_call_center.api.calls.start_call_log": {"keyed": True, "kind": "calls.start_call_log", "events": ()},

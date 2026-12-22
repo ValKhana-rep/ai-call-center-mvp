@@ -29,6 +29,12 @@ SCHEDULED_JOBS: Final[tuple[ScheduledJob, ...]] = (
         purpose="Keep the business holiday list present.",
     ),
     ScheduledJob(
+        path="ai_call_center.callback_details.purge",
+        frequency="daily",
+        interval_seconds=86400,
+        purpose="Empty the caller's name and number 30 days after saving or 7 after resolution.",
+    ),
+    ScheduledJob(
         path="ai_call_center.management.sweep_proposals",
         frequency="hourly",
         interval_seconds=3600,

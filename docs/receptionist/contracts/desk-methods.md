@@ -61,6 +61,46 @@ Role `AI Trusted Runtime` only, `runtime_only=True`, bound `X-AI-Session` this r
 
 **Ticket scope.** Every runtime method that takes `ticket_id` accepts only a ticket that a committed `AI Operation` of the bound session targets (the `calls._ticket_in_session` rule); any other ticket is 403 `policy_refused` (`ticket_out_of_scope`), identically for a missing one.
 
+## 4a. Caller's name and callback number (S1-4c G1, server part)
+
+Owner decision 2026-12-22 (PR G): the AI may take a name and number from an **unverified** caller, for a requested
+callback only. This is the server contract that the worker (G2) must use. G1 adds no worker code.
+
+**`ticket.set_callback_details`** (`ai_call_center.api.ticket.set_callback_details`, `POST`, keyed, `session=REQUIRED`,
+`runtime_only`):
+
+- Caller: `AI Trusted Runtime` only, with the `X-AI-Session` it started. A conversational principal (`AI Receptionist`,
+  `AI Automation`, or the configured receptionist user) is refused even when it also holds the runtime role.
+- Request body: `ticket_id` (1-140), `name`, `number`. Send the values in the body only, with an `Idempotency-Key`
+  header. Nothing in the URL.
+- `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, `'`, `.`, `-`;
+  no digits, no `@`, no `://`, no `www.`, no dot between two letters (reads as a domain). Refused as `name_invalid`.
+- `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
+  normalised form. Refused as `number_invalid`.
+- Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
+  stored result. The same key with other values is `409 request_mismatch` (journal rule).
+- Refused as `403 policy_refused` (the reason stays on the server, never in the body): `ticket_out_of_scope` (not a
+  ticket of this session), `session_verified` (the session was verified at any time), `not_requested_callback`
+  (`ai_callback` is not 1, `ai_handoff_type` is not `callback`, or `ai_handoff_status` is not `requested`),
+  `ticket_not_open` (resolved or closed), `callback_details_already_saved` (any earlier committed save on this ticket,
+  in any session, with any values: one save per ticket, ever).
+- Nothing is saved on a refusal, and nothing is saved when the write fails (the operation rolls back, `500`).
+- Storage: three `HD Ticket` fields, permission level 9, written by a direct field update (no `save`, so no Version
+  row, no assignment, no e-mail, no realtime ping). No Contact, Customer or Lead is read or created.
+- The journal and the audit: the operation fingerprint and payload carry only HMAC-SHA256 digests of the normalised
+  values (`AI Settings.pepper_secret`, domain-separated per field); the operation result and the audit `allowed_diff`
+  carry `true`/`false` only; no event row is written.
+- Retention: a daily job empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever
+  is first, and writes one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`) per run that clears
+  a ticket. A reopened ticket does not get the values back.
+
+| Check | Where | Test |
+|---|---|---|
+| Runtime role only; receptionist refused | `api/ticket.py` `set_callback_details` decorator (`roles`, `runtime_only`) | G1 role test |
+| Refusals by reason (function level) | `api/ticket.py` `set_callback_details` / `execute` | G1 `test_s1_4c_g1_callback_details.py` |
+| Shape (`name_invalid`, `number_invalid`) before the claim | `callback_details.name_field`, `number_field` | G1 shape tests |
+| Canary: no raw value in any stored row or log | all of the above | G1 canary test |
+
 ## 5. Roles summary
 
 | Principal | May call |

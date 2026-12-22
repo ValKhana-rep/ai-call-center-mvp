@@ -143,7 +143,7 @@ def custom_fields() -> dict[str, list[dict]]:
 				"description": "<call_key>:<n> of the escalation that owns the handoff",
 			},
 			# S1-4c G1 (owner decision 2026-12-22, PR G): caller's name and callback number, unverified.
-			# Level 9 = the level of HD Ticket contact and raised_by (nod_access.PROTECTED_LEVEL), no new right.
+			# Level 9 = the level of HD Ticket contact and raised_by (nod_access.PROTECTED_LEVEL), no new right
 			# Out of list view, global search and print. Written only by api.ticket.set_callback_details.
 			{
 				**common,
