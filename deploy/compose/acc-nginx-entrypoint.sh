@@ -23,6 +23,10 @@
 #   ACC_DNS_POLL_SECONDS           poll interval, non-negative integer (default 1; 0 polls without
 #                                  delay and is meant for tests)
 #   ACC_NGINX_UPSTREAM_ENTRYPOINT  original entrypoint path (default /usr/local/bin/nginx-entrypoint.upstream.sh)
+#   ACC_NGINX_LIMIT_DRY_RUN        "off" enforces the request limits; unset, empty or anything else keeps
+#                                  the dry run (deploy/README.md section 15)
+#   ACC_NGINX_LIMIT_MODE_FILE      include that holds the mode (default
+#                                  /etc/nginx/snippets/acc_limits_mode.conf; written only if it exists)
 set -eu
 
 UPSTREAM_ENTRYPOINT="${ACC_NGINX_UPSTREAM_ENTRYPOINT:-/usr/local/bin/nginx-entrypoint.upstream.sh}"
@@ -75,6 +79,21 @@ POLL_SECONDS="$(seconds_setting ACC_DNS_POLL_SECONDS "$DEFAULT_POLL_SECONDS")"
 if [ ! -f "$UPSTREAM_ENTRYPOINT" ] || [ ! -x "$UPSTREAM_ENTRYPOINT" ]; then
   echo "nginx-entrypoint: upstream entrypoint '$UPSTREAM_ENTRYPOINT' is missing or not executable; exiting 1" >&2
   exit 1
+fi
+
+# Request-limit mode (nginx-acc-limits.conf), written before nginx reads it. Only "off" enforces.
+LIMIT_MODE_FILE="${ACC_NGINX_LIMIT_MODE_FILE:-/etc/nginx/snippets/acc_limits_mode.conf}"
+if [ -f "$LIMIT_MODE_FILE" ]; then
+  case "${ACC_NGINX_LIMIT_DRY_RUN:-on}" in
+    on) dry_run=on ;;
+    off) dry_run=off ;;
+    *)
+      echo "nginx-entrypoint: warning: ACC_NGINX_LIMIT_DRY_RUN is not 'on' or 'off'; using on" >&2
+      dry_run=on
+      ;;
+  esac
+  printf 'limit_req_dry_run %s;\n' "$dry_run" >"$LIMIT_MODE_FILE"
+  echo "nginx-entrypoint: request limit dry run is $dry_run"
 fi
 
 wait_hosts=()

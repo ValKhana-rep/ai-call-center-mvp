@@ -71,6 +71,7 @@ SPDX-License-Identifier = "AGPL-3.0-or-later AND MIT"
 path = [
   "deploy/compose/Containerfile.ai-call-center.dockerignore",
   "deploy/compose/nginx-acc-logging.conf",
+  "deploy/compose/nginx-acc-limits.conf",
   "deploy/compose/acc-nginx-entrypoint.sh",
   "deploy/build-image.sh",
   "deploy/lib/pins.py",

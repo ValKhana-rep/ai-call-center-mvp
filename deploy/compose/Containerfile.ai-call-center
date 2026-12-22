@@ -40,6 +40,7 @@ COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bi
 COPY deploy/compose/acc-nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
 COPY --from=frappe_docker resources/core/nginx/security_headers.conf /etc/nginx/snippets/security_headers.conf
 COPY deploy/compose/nginx-acc-logging.conf /etc/nginx/snippets/acc_logging.conf
+COPY deploy/compose/nginx-acc-limits.conf /etc/nginx/conf.d/00-acc-limits.conf
 COPY deploy/compose/LICENSE.frappe_docker /usr/share/doc/frappe_docker/LICENSE
 COPY deploy/requirements-bench.txt /opt/pins/requirements-bench.txt
 
@@ -122,6 +123,29 @@ RUN set -eux; \
     sed -i '/^[[:space:]]*proxy_set_header Origin \$proxy_x_forwarded_proto:\/\/\${FRAPPE_SITE_NAME_HEADER};$/{n;s|^\([[:space:]]*\)proxy_set_header Host \$host;$|\1proxy_set_header Host ${FRAPPE_SITE_NAME_HEADER};|}' /templates/nginx/frappe.conf.template; \
     test "$(grep -c '^[[:space:]]*proxy_set_header Host \${FRAPPE_SITE_NAME_HEADER};$' /templates/nginx/frappe.conf.template)" = 1; \
     test "$(grep -c '^[[:space:]]*proxy_set_header Host \$host;$' /templates/nginx/frappe.conf.template)" = 1; \
+    # Request limits and extra response headers (nginx-acc-limits.conf): default mode is dry run; the \
+    # add_header values come from that file's maps (empty value = no header). The \
+    # server template is rendered as at start into a temporary conf.d file for nginx -t and a check. nginx \
+    # drops the inherited add_header lines in a block that has its own, so the server block and every \
+    # location with an add_header (the /files/ one) must include the snippet; /azure-haven/ inherits it. \
+    printf 'limit_req_dry_run on;\n' > /etc/nginx/snippets/acc_limits_mode.conf; \
+    printf '%s\n' '' 'add_header Content-Security-Policy $acc_csp always;' \
+      'add_header Permissions-Policy $acc_permissions always;' \
+      'add_header Content-Disposition $acc_disposition always;' >> /etc/nginx/snippets/security_headers.conf; \
+    BACKEND=127.0.0.1:8000 SOCKETIO=127.0.0.1:9000 NGINX_LISTEN_PORT=8081 UPSTREAM_REAL_IP_ADDRESS=127.0.0.1 \
+      UPSTREAM_REAL_IP_HEADER=X-Forwarded-For UPSTREAM_REAL_IP_RECURSIVE=off FRAPPE_SITE_NAME_HEADER=site.invalid \
+      PROXY_READ_TIMEOUT=120 CLIENT_MAX_BODY_SIZE=50m \
+      envsubst '${BACKEND} ${SOCKETIO} ${NGINX_LISTEN_PORT} ${UPSTREAM_REAL_IP_ADDRESS} ${UPSTREAM_REAL_IP_HEADER} ${UPSTREAM_REAL_IP_RECURSIVE} ${FRAPPE_SITE_NAME_HEADER} ${PROXY_READ_TIMEOUT} ${CLIENT_MAX_BODY_SIZE}' \
+      < /templates/nginx/frappe.conf.template > /etc/nginx/conf.d/zz-acc-check.conf; \
+    nginx -t; \
+    test "$(grep -c '^[[:space:]]*location ~ \^/files/' /etc/nginx/conf.d/zz-acc-check.conf)" = 1; \
+    awk '{ sub(/#.*/, "") } \
+      /[{]/ { d++; name[d] = $0; add[d] = 0; inc[d] = 0 } \
+      /^[ \t]*add_header[ \t]/ { add[d] = 1 } \
+      /include \/etc\/nginx\/snippets\/security_headers\.conf;/ { inc[d] = 1 } \
+      /[}]/ { if (!inc[d] && (add[d] || name[d] ~ /^[ \t]*server[ \t]*[{]/)) { print "security_headers.conf not included: " name[d]; bad = 1 }; d-- } \
+      END { exit bad }' /etc/nginx/conf.d/zz-acc-check.conf; \
+    rm /etc/nginx/conf.d/zz-acc-check.conf; \
     ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log; \
     touch /run/nginx.pid; \
     chgrp -R 0 /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \

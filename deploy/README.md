@@ -495,3 +495,32 @@ Do not run a plain `up -d` while the layer is still in the wrapper after a rollb
 **Health alarm.** `ai_call_center.flow_watchdog` (every 5 minutes) writes one Error Log row per hour while Flow is enabled and the socket does not answer. It starts nothing. A missing alarm means the daemon answered, or Flow is not enabled.
 
 **Status.** The cutover path, the callback migration and the compose changes are not yet run on Preview or Demo. The checks above are the acceptance evidence to collect there.
+
+## 15. Request limits, response headers and the real client IP
+
+The frontend image adds these through [`compose/nginx-acc-limits.conf`](compose/nginx-acc-limits.conf) and lines appended to `security_headers.conf`. The server template is not changed for them, so a bind-mounted template copy that includes the snippet gets them too.
+
+| Limit (per client IP) | Requests | Rate, burst |
+|---|---|---|
+| Sign-in and password reset | `POST /`, and `POST` of `login`, `reset_password` or `update_password` under `/api/method/` (also `v1`, `v2`) | 10 per minute, 10 |
+| API | everything under `/api/` | 20 per second, 100 |
+| Website chat | `POST /azure-haven/api/wren` | 10 per minute, 5 |
+
+**The limits start in dry-run mode: they are counted, nothing is refused.** When enforced, a refused request gets 429. To enforce them, set `ACC_NGINX_LIMIT_DRY_RUN=off` in the Compose environment file and recreate `frontend`. The variable reaches the container through `compose/compose.noproxy-local.yaml`; a stack that does not use that file needs its own `environment:` entry. Limit messages are not written to the error log, because they would hold query strings.
+
+Pages under `/azure-haven/` get a `Content-Security-Policy` (framing by the same origin only, no plugins, same-origin base and forms) and a `Permissions-Policy` (microphone for the same origin, no camera). Uploaded `/files/` with active content (HTML, SVG, XML, XSL and MHTML extensions, any letter case) are sent as attachments.
+
+### Real client IP (before enforcement)
+
+Enforce only after `$remote_addr` is shown to be the real client. If it is a proxy or Docker gateway address, all clients share one limit.
+
+1. Open the site from a client whose address you know, then read the first field of that request's line in the `frontend` container log.
+2. If it is that client's address, nothing needs to change.
+3. If it is the address of the proxy or gateway in front of nginx, set `UPSTREAM_REAL_IP_ADDRESS` in the environment file to that address (or the narrowest range that holds it), keep `UPSTREAM_REAL_IP_HEADER` as the header that proxy sets (default `X-Forwarded-For`), and recreate `frontend`. With more than one trusted proxy, also set `UPSTREAM_REAL_IP_RECURSIVE=on`. Trust only a proxy that sets or appends that header itself.
+4. Repeat step 1, then send a request with a made-up `X-Forwarded-For` value: the log must still show the real address.
+
+### Own `add_header` in a location
+
+nginx drops the inherited `add_header` lines in any block that has its own. A location that adds a header must also `include /etc/nginx/snippets/security_headers.conf;`, or its responses lose the headers above. The image build checks this on the rendered server template: its only such location (the attachment rule for `/files/`) includes the snippet, and the pages under `/azure-haven/` are served by locations that inherit it.
+
+The build cannot see what is added on a host. **The Hub's hand-added `^~ /azure-haven/` location is Hub-only: it must include `security_headers.conf`.** The same applies to a bind-mounted template copy. After a change, check the response headers of a page under `/azure-haven/` and of an uploaded `/files/` file.
