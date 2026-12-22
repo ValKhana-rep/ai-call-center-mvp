@@ -17,6 +17,8 @@ tracked by ``TicketResidue`` and the FND-02 ``Residue``.
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import frappe
 from frappe.desk.form import assign_to
 
@@ -158,7 +160,7 @@ class StaffLoopTestCase(BoundaryTestCase):
 		self.assertEqual(set(response_by), set(ROUTING_PRIORITIES))
 		self.assertEqual(set(resolution_by), set(ROUTING_PRIORITIES))
 		for label, dates in (("response_by", response_by), ("resolution_by", resolution_by)):
-			for earlier, later in zip(ROUTING_PRIORITIES, ROUTING_PRIORITIES[1:]):
+			for earlier, later in pairwise(ROUTING_PRIORITIES):
 				self.assertLess(dates[earlier], dates[later], f"{label}: {earlier} must precede {later}")
 
 	def test_front_desk_agent_lists_claims_replies_and_resolves(self) -> None:
