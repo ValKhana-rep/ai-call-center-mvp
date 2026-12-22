@@ -247,6 +247,29 @@ class LifecycleWriteTests(FrappeTestCase):
 			self._record(1, "staff.invited", {"attempt": 1}, _now() + datetime.timedelta(hours=1))
 		self.assertEqual(self._rows(), [])
 
+	def test_call_ended_provider_error_by_system_is_accepted_and_recorded(self) -> None:
+		"""The server knows ``provider_error`` before the worker sends it; an unknown reason is still refused."""
+		data = {
+			"reason": "provider_error",
+			"by": "system",
+			"duration_ms": 60000,
+			"ai_ms": 60000,
+			"staff_ms": 0,
+			"hold_ms": 0,
+			"escalations": 0,
+			"recovered": 0,
+			"model_sessions": 1,
+		}
+		self.assertEqual(lifecycle.check_data("call.ended", data), data)
+		self._record(1, "call.ended", data)
+		rows = self._rows()
+		self.assertEqual([row["reason"] for row in rows], ["call.ended"])
+		self.assertEqual(json.loads(rows[0]["details"])["data"], data)
+		with self.assertRaises(boundary.InvalidRequest) as refused:
+			self._record(2, "call.ended", {**data, "reason": "provider_down"})
+		self.assertEqual(refused.exception.reason, "event_data")
+		self.assertEqual(len(self._rows()), 1)
+
 	def test_worker_log_only_names_are_refused_and_never_recorded(self) -> None:
 		"""events.md §2: the 23 worker-log-only names are disjoint from the Frappe-recorded names and each is refused."""
 		self.assertEqual(len(lifecycle.WORKER_LOG_ONLY_EVENTS), 23)

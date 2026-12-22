@@ -40,6 +40,7 @@ END_REASONS = (
 	"floor_unverifiable",
 	"no_show",
 	"ai_unavailable",
+	"provider_error",
 )
 END_BY = ("guest", "staff", "system")
 STAFF_LEFT_HOWS = ("left", "lost")
