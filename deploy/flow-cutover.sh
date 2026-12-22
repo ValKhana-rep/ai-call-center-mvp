@@ -52,6 +52,13 @@ elif [ -e "$HDR_REQUIRED" ]; then
   exit 1
 fi
 # END hub-https header overlay
+# The Demo Wren edge overlay (deploy/README.md section 13): the frontend joins wren_edge so nginx reaches wren-demo.
+# Same block as deploy/refresh.sh. The frontend recreate below goes through dc_run, so it must carry the overlay too.
+WREN_EDGE_OVERLAY="$SCRIPT_DIR/compose/compose.wren-frontend.yaml"
+if [ -f "$WREN_EDGE_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")
+  printf 'Wren edge overlay present (compose.wren-frontend.yaml): included in every compose call\n'
+fi
 # Every compose call goes through this wrapper, so the overlay (when present) is always in the file list.
 dc_run() { "$DC" "${HDR_OVERLAY_ARGS[@]}" "$@"; }
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--project must match ^[a-z0-9][a-z0-9_-]*$"

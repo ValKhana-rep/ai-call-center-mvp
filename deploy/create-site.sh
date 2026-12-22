@@ -65,6 +65,14 @@ elif [ -e "$HDR_REQUIRED" ]; then
   exit 1
 fi
 # END hub-https header overlay
+# The Demo Wren edge overlay (deploy/README.md section 13): the frontend joins wren_edge so nginx reaches wren-demo.
+# Same block as deploy/refresh.sh. It is appended to the same list, so every compose call includes it. Absent file:
+# nothing changes, no refusal.
+WREN_EDGE_OVERLAY="$REPO_ROOT/deploy/compose/compose.wren-frontend.yaml"
+if [ -f "$WREN_EDGE_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")
+  printf 'Wren edge overlay present (compose.wren-frontend.yaml): included in every compose call\n'
+fi
 FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
 
