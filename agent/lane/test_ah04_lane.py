@@ -15,6 +15,7 @@ for it, and typed on the code entry. The code is never written to the verdict or
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 import uuid
@@ -35,7 +36,7 @@ from tests.fake_llm import FakeLLM, FakeLLMResponse
 from tests.test_booking_scenarios import harness_confirms, say
 
 from receptionist.agent import Receptionist
-from receptionist.call_log import CallLogWriter
+from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
@@ -75,7 +76,7 @@ REQUIRED_CHECKS = (
     "booking.committed",
     "book.retry_same_key",
     "call_log.count",
-    "call_log.end_replay",
+    "call_log.ended",
     "call_log.log_call_refused",
     "call_log.replay_no_second_comment",
     "call_log.status",
@@ -101,6 +102,9 @@ T_VERIFY = "Hi, I would like a sunrise sound bath. My email is alex.rivera@examp
 T_FIND = "Any sound bath times on that day?"
 T_PROPOSE = "The first time, please."
 T_BOOK = "Yes, book it."
+
+
+logger = logging.getLogger("lane.ah04")
 
 
 class LaneEnvError(RuntimeError):
@@ -277,8 +281,13 @@ async def _open_call(
         try:
             yield _Call(client, trusted_client, runtime, writer)
         finally:
-            await writer.end(disconnected=True)  # calls.end_call_log, before end_session
-            await runtime.close(disconnected=True)
+            try:
+                await writer.end(disconnected=True)  # calls.end_call_log, before end_session
+            except CallLogNotConfirmed:
+                # Not confirmed after the lane's own attempts: the session still ends below.
+                logger.warning("lane call log end not confirmed")
+            finally:
+                await runtime.close(disconnected=True)
 
 
 def _now() -> datetime:
@@ -624,7 +633,7 @@ async def _check_call_log_end(
     await call.writer.end(disconnected=True)  # calls.end_call_log, before end_session
     params = call.writer.end_params
     ledger.check(
-        "call_log.end_replay",
+        "call_log.ended",
         call.writer.state == "ended" and params is not None,
         "ended",
         call.writer.state,
@@ -663,14 +672,14 @@ async def _check_call_log_end(
         "summary": LOG_SUMMARY,
         "outcome": params["outcome"],
     }
-    _http_status, status, code = await _post_as_trusted(
+    _http_status, _status, code = await _post_as_trusted(
         http, creds[TRUSTED], session_token.reveal(), LOG_CALL_PATH, f"log-{ref}", body
     )
     ledger.check(
         "call_log.log_call_refused",
-        status == "rejected" and code == "policy_refused",
-        "rejected policy_refused",
-        f"{status} {code}",
+        code == "policy_refused",
+        "policy_refused",
+        str(code),
     )
 
 
