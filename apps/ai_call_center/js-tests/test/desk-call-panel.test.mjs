@@ -1332,6 +1332,76 @@ test("after a refused Join whose re-read shows no call, the panel and the sectio
   assert.equal(lastShown(ctx), false, "the section follows");
 });
 
+test("a refused grant re-reads join_view, so Join is not left enabled for a call that is gone", async () => {
+  // A ping's "no call" answer is dropped because a Join has started since; the refusal must read the view again.
+  const pinged = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? pinged.promise : REFUSED_VIEW;
+      },
+      GRANT: () => ({ status: "refused", code: "not_found", data: null }),
+    },
+  });
+  const root = await mountWithView(ctx);
+  const ping = ctx.panel.ping();
+  const click = byTestId(root, "acc-call-join").click();
+  pinged.resolve(REFUSED_VIEW);
+  await ping;
+  await click;
+  await settle();
+  assert.equal(root.hidden, true, "the panel hides");
+  assert.equal(lastShown(ctx), false, "the section hides");
+});
+
+test("a call action that gets no answer does not keep the section shown after the call ended", async () => {
+  const never = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW), ISSUE: () => never.promise },
+  });
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  byTestId(root, "acc-call-hold").click();
+  await settle();
+  lastRoom().emit(ctx.LK.RoomEvent.Disconnected);
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(ctx.panel.inCall, false);
+  assert.equal(lastShown(ctx), false, "the section hides");
+});
+
+test("an old join_view answer is not applied during a second Join, also when that Join then fails", async () => {
+  const oldView = deferred();
+  const secondGrant = deferred();
+  const never = deferred();
+  let views = 0;
+  let grants = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? oldView.promise : never.promise;
+      },
+      GRANT: () => (++grants === 1 ? never.promise : secondGrant.promise),
+    },
+  });
+  const root = await mountWithView(ctx);
+  const first = byTestId(root, "acc-call-join").click();
+  advance(ctx, WAIT_MS.grant);
+  await first;
+  const second = byTestId(root, "acc-call-join").click();
+  oldView.resolve(REFUSED_VIEW);
+  await settle();
+  advance(ctx, WAIT_MS.grant);
+  await second;
+  assert.equal(byTestId(root, "acc-call-join").hidden, false, "the old answer did not remove the call");
+  assert.equal(root.hidden, false);
+});
+
 test("no wait timer is left running after a join, a leave or a destroy", async () => {
   const ctx = setup();
   const root = await joinCall(ctx, { epoch: 1, state: "transferred" });

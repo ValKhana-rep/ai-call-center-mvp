@@ -196,6 +196,7 @@
     let grantId = null; // the one grant this tab holds; release is bound to it
     let pageHiding = false;
     let busy = false;
+    let joining = false; // a Join is under way (busy also covers the call actions)
     let joinSeq = 0; // raised by every Join: a join_view answer asked for before it is out of date
     let shown = false; // the visibility last given to the host section; null: give it again at the next render
     let destroyed = false;
@@ -472,7 +473,7 @@
 
       // Never hidden while a Join is under way or the call is live, whatever join_view answered: the controls
       // (Leave above all) must stay in reach. The host section follows every change, not only a re-read.
-      const visible = callVisible() || isLive || busy;
+      const visible = callVisible() || isLive || joining;
       refs.element.hidden = !visible;
       if (visible !== shown) {
         shown = visible;
@@ -688,6 +689,7 @@
       if (!target) return;
       endText = null;
       joinSeq += 1;
+      joining = true;
       busy = true;
       render();
       let handoffToken = null;
@@ -731,13 +733,15 @@
             // The server is not answering: the release and the re-read are sent, and Join does not wait for them.
             followUp(refreshView());
           } else {
+            // Any other refusal: the grant is released, and join_view is re-read so the panel shows the server's
+            // state. An answer asked for before this Join was not used, so nothing else would correct the view.
             await releasing;
-            // A refused room token: the grant is released; re-read join_view so the panel shows the server's state.
-            if (code === "room_token_refused") await followUp(refreshView());
+            await followUp(refreshView());
           }
         }
       } finally {
         handoffToken = null;
+        joining = false;
         busy = false;
         render();
       }
