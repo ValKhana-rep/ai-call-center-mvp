@@ -20,7 +20,7 @@ from frappe.utils import add_days, now_datetime
 
 from ai_call_center import boundary, callback_details, journal
 from ai_call_center.api import ticket as ticket_api  # registers the ticket tools
-from ai_call_center.boundary import AI_RECEPTIONIST, InvalidRequest
+from ai_call_center.boundary import AI_AUTOMATION, AI_RECEPTIONIST, InvalidRequest
 from ai_call_center.tests.callback_details_support import (
 	CANARY_NAME,
 	CANARY_NUMBER,
@@ -98,9 +98,18 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def test_receptionist_and_automation_cannot_call_it(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
+		automation = self.residue.user("automation", [AI_AUTOMATION])
 		self.assert_logged_in(self.ai)
-		response, _corr = self.raw_set(session, ticket, principal=self.ai)
-		self.assert_refused(response, "forbidden")
+		# AI Automation is refused get_logged_user too (api.automation.confine_principal), so its live key is
+		# shown by the refusal's audit row, written for that user (a dead key is 401 and its row is Guest's).
+		for principal in (self.ai, automation):
+			with self.subTest(user=principal.user):
+				response, correlation = self.raw_set(session, ticket, principal=principal)
+				self.assert_refused(response, "forbidden")
+				rows = self.residue.audit_by_correlation(correlation)
+				self.assertEqual(
+					[(row.actor, row.reason) for row in rows], [(principal.user, "role_missing")]
+				)
 		self.assertTrue(self.empty(ticket))
 
 	def test_runtime_that_is_also_a_receptionist_is_refused(self) -> None:
@@ -339,11 +348,21 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def test_no_contact_lead_customer_or_comment_is_created_or_read_by_the_save(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
-		doctypes = ("Contact", "Lead", "Customer", "HD Customer", "Comment", "Version", "ToDo")
-		before = {dt: frappe.db.count(dt) for dt in doctypes}
+		# Rows that name a ticket are counted for this ticket only, so another job cannot turn the test red.
+		# The four party doctypes carry no ticket: counted site-wide; CI starts no worker or scheduler.
+		counted: dict[str, dict[str, str]] = {
+			"Contact": {},
+			"Lead": {},
+			"Customer": {},
+			"HD Customer": {},
+			"Comment": {"reference_doctype": TICKET, "reference_name": ticket},
+			"Version": {"ref_doctype": TICKET, "docname": ticket},
+			"ToDo": {"reference_type": TICKET, "reference_name": ticket},
+		}
+		before = {dt: frappe.db.count(dt, filters) for dt, filters in counted.items()}
 		self.assertEqual(self.set_details(session, ticket).status, 200)
 		frappe.db.rollback()  # fresh snapshot: the save committed in another connection
-		self.assertEqual({dt: frappe.db.count(dt) for dt in doctypes}, before)
+		self.assertEqual({dt: frappe.db.count(dt, filters) for dt, filters in counted.items()}, before)
 
 	# --- retention -------------------------------------------------------------------------------------
 
@@ -628,9 +647,8 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
-		self.assertEqual(
-			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
-		)  # no outbound
+		mail = {"reference_doctype": TICKET, "reference_name": ticket}
+		self.assertEqual(frappe.db.count("Email Queue", mail), 0)  # no outbound for this ticket
 		row = self.row(ticket)
 		self.assertEqual((row[NAME], row[NUMBER]), (CANARY_NAME, CANARY_NUMBER_STORED))
 		self.assertIsNotNone(row[SAVED_AT])
@@ -835,9 +853,8 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
-		self.assertEqual(
-			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
-		)  # no outbound
+		mail = {"reference_doctype": TICKET, "reference_name": ["in", [source, target]]}
+		self.assertEqual(frappe.db.count("Email Queue", mail), 0)  # no outbound for either ticket
 		row = self.row(target)
 		self.assertTrue(self.empty(target))
 		self.assertEqual(
