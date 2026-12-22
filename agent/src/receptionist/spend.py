@@ -262,7 +262,12 @@ class CallSpendGuard:
         self.observe(getattr(event, "metrics", event))
 
     def _on_state(self, event: Any) -> None:
-        """The reply finished (speaking or thinking -> listening): start every deadline afresh.
+        """Track reply boundaries: a reply starts (speaking, or thinking from outside a reply)
+        and then finishes (speaking or thinking -> listening).
+
+        When a reply starts, its serial is recorded, so a generation armed later (a guest who
+        talks over the playback tail) belongs to the next reply. When it finishes, the usage
+        watchdog of every unmetered generation of that reply is armed afresh.
 
         Gemini reports usage at turn_complete, after the whole spoken reply, so the usage
         deadline of an unmetered generation can only start counting once that reply is over.
