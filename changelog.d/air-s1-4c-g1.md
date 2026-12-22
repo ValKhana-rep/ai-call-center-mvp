@@ -5,7 +5,7 @@
   save is refused, including the same values under a new key. Refused: another session's ticket, a session verified at
   any time, a ticket that is not a requested callback or is resolved.
 - Three `HD Ticket` fields (`acc_callback_name`, `acc_callback_number`, `acc_callback_details_at`) at permission
-  level 8. This deviates from the spec's level 9 (owner-approved on the coordinator's word): level 9 is read by the
+  level 8. This deviates from the spec's level 9 (approved by the coordinator): level 9 is read by the
   customer roles through the existing level-7 copy, while level 8 is read and written only by System Manager, Agent and
   Agent Manager. No DocPerm, role or nod_access grant changed. The fields are read-only, not in list view, global
   search or print.
