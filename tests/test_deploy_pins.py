@@ -229,3 +229,119 @@ def test_insights_is_installed_after_its_frappe_floor_with_security_section() ->
     )
     for required in required_terms:
         assert required in section, required
+
+
+def _frappe_only() -> dict[str, Any]:
+    data = copy.deepcopy(pins.load())
+    data["sources"] = data["sources"][:1]
+    return data
+
+
+def _git_failure(code: int = 128) -> subprocess.CalledProcessError:
+    return subprocess.CalledProcessError(code, ["git", "fetch"], stderr="fatal: 403")
+
+
+def _install_fake_git(
+    monkeypatch: pytest.MonkeyPatch,
+    fetch_outcomes: list[BaseException | None],
+    head: str,
+) -> list[tuple[str, ...]]:
+    """Replace the git call: fetches follow fetch_outcomes in order, rev-parse returns head."""
+    calls: list[tuple[str, ...]] = []
+    outcomes = list(fetch_outcomes)
+
+    def fake_git(*args: str, cwd: Path | None = None) -> str:
+        calls.append(args)
+        if "fetch" in args:
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
+            return ""
+        if "rev-parse" in args:
+            return head
+        return ""
+
+    monkeypatch.setattr(pins, "_git", fake_git)
+    return calls
+
+
+def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    sleeps: list[int] = []
+    monkeypatch.setattr(pins.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def _fetch_calls(calls: list[tuple[str, ...]]) -> int:
+    return sum(1 for call in calls if "fetch" in call)
+
+
+def test_fetch_retries_network_failure_and_succeeds_on_third_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = _frappe_only()
+    sha = data["sources"][0]["commit_sha"]
+    calls = _install_fake_git(monkeypatch, [_git_failure(), _git_failure(), None], head=sha)
+    sleeps = _record_sleeps(monkeypatch)
+
+    pins.fetch(data, tmp_path / "verified")
+
+    assert _fetch_calls(calls) == 3
+    assert sleeps == [5, 15]
+    err_lines = capsys.readouterr().err.splitlines()
+    assert len(err_lines) == 2
+    assert all(line.startswith("frappe: fetch attempt") for line in err_lines)
+    assert all("https://" not in line for line in err_lines)
+
+
+def test_fetch_raises_original_error_after_four_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _frappe_only()
+    sha = data["sources"][0]["commit_sha"]
+    failures: list[BaseException | None] = [_git_failure(), _git_failure(), _git_failure()]
+    failures.append(_git_failure(code=128))
+    calls = _install_fake_git(monkeypatch, failures, head=sha)
+    sleeps = _record_sleeps(monkeypatch)
+
+    with pytest.raises(subprocess.CalledProcessError) as info:
+        pins.fetch(data, tmp_path / "verified")
+
+    assert info.value.returncode == 128
+    assert _fetch_calls(calls) == 4
+    assert sleeps == [5, 15, 45]
+
+
+def test_fetch_success_on_first_attempt_does_not_sleep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = _frappe_only()
+    sha = data["sources"][0]["commit_sha"]
+    calls = _install_fake_git(monkeypatch, [None], head=sha)
+    sleeps = _record_sleeps(monkeypatch)
+
+    pins.fetch(data, tmp_path / "verified")
+
+    assert _fetch_calls(calls) == 1
+    assert sleeps == []
+    assert capsys.readouterr().err == ""
+
+
+def test_head_mismatch_after_successful_fetch_is_not_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _frappe_only()
+    wrong_head = "0" * 40
+    calls = _install_fake_git(monkeypatch, [None, None, None, None], head=wrong_head)
+    sleeps = _record_sleeps(monkeypatch)
+
+    with pytest.raises(pins.PinError, match="!= pinned"):
+        pins.fetch(data, tmp_path / "verified")
+
+    assert _fetch_calls(calls) == 1
+    assert sleeps == []
