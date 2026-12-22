@@ -162,8 +162,10 @@ async def request_grant(site: FakeSite, ticket_id: str, user: str = STAFF_USER) 
     ticket = next(t for t in site.tickets if t.ticket_id == ticket_id)
     state = site.session_by_name(ticket.escalation_session or "")
     assert state is not None, ticket_id
-    call_key = state.external_session_ref or ""
-    n = state.warm_escalations
+    # A ticket with no committed warm transfer still gets a well-formed body (the fields are
+    # required); the server then refuses it on its own rules, so `n` is at least 1 here.
+    call_key = state.external_session_ref or "acc-call-unbound"
+    n = max(state.warm_escalations, 1)
     ticket.acc_call_live, ticket.acc_call_live_key = True, f"{call_key}:{n}"
     body = {"ticket_id": ticket_id, "call_key": call_key, "n": n}
     envelope = await staff_post(site, user, REQUEST_GRANT, body)

@@ -9,10 +9,9 @@ where the retries matter. Every Frappe failure is audited by name and never rais
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -93,7 +92,7 @@ COMMITTED = outcome("committed", changed=True, live=True, n=1)
 
 
 class StubSupervisor:
-    """The supervisor's read side for the activation: the epoch, the end and the metadata confirm."""
+    """The supervisor's read side for the activation: the epoch, the end and the metadata."""
 
     def __init__(self, *, epoch: int = 5, ended: bool = False, written: bool = True) -> None:
         self.machine = SimpleNamespace(ctx=SimpleNamespace(epoch=epoch), ended=ended)
@@ -137,7 +136,7 @@ def build(
     audit: Callable[[str], None],
     **timing: Any,
 ) -> dict[str, Any]:
-    binding = SimpleNamespace(reservation_id="res", call_key=CALL_KEY)
+    binding: Any = SimpleNamespace(reservation_id="res", call_key=CALL_KEY)
     return build_effects(
         hold=SimpleNamespace(hold=lambda: None, release=lambda: None),
         speaker=lambda name: asyncio.sleep(0),
@@ -146,7 +145,7 @@ def build(
         usage_ledger=None,
         binder=None,
         binding=binding,
-        lifecycle=None,
+        lifecycle=cast(Any, None),
         runtime=None,
         closing=SimpleNamespace(disconnected=False),
         end_flush_ms=500,
@@ -185,7 +184,7 @@ async def test_the_fake_refuses_each_s1_4c_method_for_the_conversational_role(
         assert (result.status, result.code) == ("rejected", "forbidden"), name
 
 
-# --- the escalation map ----------------------------------------------------------------------------
+# --- the escalation map -------------------------------------------------------------
 
 
 def test_the_map_keeps_each_server_n_and_forgets_only_the_current_one() -> None:
@@ -252,7 +251,7 @@ async def test_with_no_escalation_the_activation_is_audited_and_sends_nothing() 
     assert ports.audits == ["call_live.no_escalation"]
 
 
-# --- the activation (T10) ----------------------------------------------------------------------------
+# --- the activation (T10) -----------------------------------------------------------
 
 
 async def test_the_activation_waits_for_the_t10_metadata_write_of_its_epoch() -> None:
@@ -376,7 +375,7 @@ async def test_a_call_that_has_ended_sends_no_activation() -> None:
     assert trusted.calls == []
 
 
-# --- the clear (finalization) -------------------------------------------------------------------------
+# --- the clear (finalization) -------------------------------------------------------
 
 
 def _activated(escalations: EscalationMap, ticket: str = TICKET, n: int = 1) -> None:
@@ -443,3 +442,45 @@ async def test_metadata_written_waits_for_the_epoch_and_times_out() -> None:
     ports.gate.set()
     assert await sup.metadata_written(epoch, 2_000) is True
     assert await sup.metadata_written(epoch, 1) is True  # already written: no wait
+
+
+async def test_a_hanging_activation_does_not_block_the_queue() -> None:
+    hang = asyncio.Event()
+    ports = Wired()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    escalations = EscalationMap()
+    trusted = Scripted(COMMITTED, hang=hang)  # the activation's Frappe call never answers
+    spoken: list[str] = []
+
+    async def speaker(name: str) -> None:
+        spoken.append(name)
+
+    binding: Any = SimpleNamespace(reservation_id="res", call_key=CALL_KEY)
+    ports.handlers = build_effects(
+        hold=SimpleNamespace(hold=lambda: None, release=lambda: None),
+        speaker=speaker,
+        current=CurrentSession(lambda: None),
+        supervisor=sup,
+        usage_ledger=None,
+        binder=None,
+        binding=binding,
+        lifecycle=cast(Any, None),
+        runtime=None,
+        closing=SimpleNamespace(disconnected=False),
+        end_flush_ms=500,
+        audit=ports.audit,
+        silence=SilenceKeepalive(),
+        transcript=None,
+        trusted=trusted,
+        escalations=escalations,
+    )
+    await SupervisorEscalationGate(sup, ports, escalations).escalated(TICKET, 1, 2)
+    await settle()
+    # The transition's line still plays while the activation hangs; the queue takes events.
+    assert "ai.say:transition" in spoken
+    assert sup.machine.state == cc.STATE_ESCALATION_REQUESTED
+    later = await asyncio.wait_for(sup.escalate(live=True, recipients=0), timeout=1)
+    assert later is not None
+    hang.set()
+    await settle()

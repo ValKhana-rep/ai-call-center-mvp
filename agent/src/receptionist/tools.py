@@ -263,6 +263,22 @@ ESCALATION_CAP_RESULT: Final = dump_tool_result(
 )
 
 
+# The server's escalation number `n` is a whole number 1..1000000 (api/ticket.py; calls.py `n`).
+ESCALATION_N_MAX: Final = 1_000_000
+
+
+def live_n_of(data: Mapping[str, Any] | None) -> int | None:
+    """The server's escalation number ``n`` from a committed warm transfer, or ``None`` when it is
+    missing or not a whole number in 1..1000000 (a boolean is not a number here). Only the trusted
+    result carries it: the model's text never does, and the worker's own count is not used."""
+    if data is None:
+        return None
+    value = data.get("n")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= ESCALATION_N_MAX else None
+
+
 def live_recipients_of(data: Mapping[str, Any] | None) -> int | None:
     """The server's ``live_recipients`` from a committed escalation, or ``None`` when it is missing
     or not a whole number in 0..1000 (a boolean is not a number here)."""
@@ -282,7 +298,7 @@ class EscalationGate(Protocol):
 
     async def capped(self) -> None: ...
 
-    async def escalated(self, recipients: int | None) -> None: ...
+    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> None: ...
 
 
 def _escalation_data(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -428,7 +444,7 @@ async def escalate(
     *,
     handoff_enabled: bool = True,
     category: str = "ambiguous",
-    on_warm_committed: Callable[[int | None], None] | None = None,
+    on_warm_committed: Callable[[str, int | None, int | None], None] | None = None,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
@@ -436,9 +452,9 @@ async def escalate(
     nothing is sent (OC-23; the server enforces the same rule). ``category`` (one of
     :data:`TICKET_CATEGORIES`) sets the stored type of a new ticket on the server.
 
-    ``on_warm_committed`` receives the server's ``live_recipients`` (or ``None`` when unknown) of
-    each warm transfer this call committed. It is the runtime's observer only: the model-facing
-    result never carries that value."""
+    ``on_warm_committed`` receives, for each warm transfer this call committed, the server's ticket
+    ID, escalation number ``n`` and ``live_recipients`` (each ``None`` when missing or malformed).
+    It is the runtime's observer only: the model-facing result never carries those values."""
     summary_text = _bounded(summary, TICKET_SUMMARY_MAX)
     if (
         request_type not in ESCALATION_REQUEST_TYPES
@@ -478,7 +494,8 @@ async def escalate(
             else:
                 warm_tickets.add(ticket_id)
             if on_warm_committed is not None:
-                on_warm_committed(live_recipients_of(outcome.data))
+                n = live_n_of(outcome.data)
+                on_warm_committed(ticket_id, n, live_recipients_of(outcome.data))
         else:
             warm_tickets.discard(ticket_id)
 

@@ -289,7 +289,7 @@ class FakeTicket:
     handoff_status: str | None = None
     escalation_session: str | None = None
     # S1-4c: `HD Ticket.acc_handoff_key` (the escalation that owns the ticket, `<call_key>:<n>`) and
-    # the activation fields that `calls.set_call_live` writes (`acc_call_live`, `acc_call_live_key`).
+    # the activation fields `calls.set_call_live` writes (`acc_call_live`, `acc_call_live_key`).
     acc_handoff_key: str | None = None
     acc_call_live: bool = False
     acc_call_live_key: str | None = None
@@ -591,7 +591,8 @@ def _escalate(call: Call) -> Result:
         "handoff_status": ticket.handoff_status,
     }
     if request_type == "warm_transfer":
-        # `api/ticket.py` `_own_warm_transfer` and `staff_handoff.take_ownership`: this escalation is
+        # `api/ticket.py` `_own_warm_transfer` and `staff_handoff.take_ownership`: this escalation
+        # is
         # n, the call's committed live transfers plus one. The ticket is taken for `<call_key>:<n>`,
         # and a live activation of any other escalation is retired in the same write.
         state.warm_escalations += 1
@@ -1399,7 +1400,8 @@ def _activation_refusal(
 
 def _set_call_live(call: Call) -> Result:
     """`calls.set_call_live` (S1-4c): activate or clear escalation n of this call on one of its
-    tickets. A committed refusal or no-op carries `changed: false` and a reason, and sends no ping."""
+    tickets. A committed refusal or no-op carries `changed: false` and a reason, and sends no
+    ping."""
     site = call.site
     state = _session(call)
     ticket_id, live, n = call.fields["ticket_id"], call.fields["live"], call.fields["n"]

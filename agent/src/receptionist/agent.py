@@ -49,6 +49,7 @@ from receptionist.call_wiring import (
     CallShutdown,
     ConnectedOnce,
     CurrentSession,
+    EscalationMap,
     LateRef,
     LifecycleEvents,
     SupervisorEscalationGate,
@@ -475,7 +476,7 @@ class Receptionist(Agent):
             # T12: past the call's live-escalation cap no Frappe call is made at all.
             await self._gate.capped()
             return tools.ESCALATION_CAP_RESULT
-        committed: list[int | None] = []
+        committed: list[tuple[str, int | None, int | None]] = []
         result = await tools.escalate(
             self._frappe,
             self._keys,
@@ -485,11 +486,13 @@ class Receptionist(Agent):
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
             category=category,
-            on_warm_committed=committed.append,
+            on_warm_committed=lambda ticket, n, recipients: committed.append(
+                (ticket, n, recipients)
+            ),
         )
         if committed and self._gate is not None:
             try:
-                await self._gate.escalated(committed[0])
+                await self._gate.escalated(*committed[0])
             except Exception as exc:  # the tool result is returned unchanged
                 logger.warning("escalation gate not updated (%s)", type(exc).__name__)
         self._note_escalation(str(request_type), summary)
@@ -978,6 +981,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         if handoff is not None:
             await handoff.withdraw_pending()
 
+    escalations = EscalationMap()  # this call's committed warm transfers (S1-4c)
     ports = LiveKitSupervisorPorts(
         ctx.api,
         ctx.room.name,
@@ -998,6 +1002,9 @@ async def receptionist_session(ctx: JobContext) -> None:
             audit=_audit_line,
             silence=silence,
             transcript=transcript_writer,
+            trusted=trusted,
+            escalations=escalations,
+            tasks=tasks,
         ),
         revoke_grants=revoke_grants,
         audit=_audit_line,
@@ -1024,7 +1031,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_transition=observe_transition,
     )
     supervisor_ref.set(supervisor)
-    gate = SupervisorEscalationGate(supervisor, ports)
+    gate = SupervisorEscalationGate(supervisor, ports, escalations)
     shutdown = CallShutdown(
         supervisor=supervisor,
         usage_ledger=usage_ledger,

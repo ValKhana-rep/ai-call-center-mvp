@@ -27,9 +27,7 @@ class _Gate:
     async def capped(self) -> None:
         self.capped_calls += 1
 
-    async def escalated(
-        self, ticket_id: str | None, n: int | None, recipients: int | None
-    ) -> None:
+    async def escalated(self, ticket_id: str | None, n: int | None, recipients: int | None) -> None:
         self.escalated_with.append((ticket_id, n, recipients))
 
 

@@ -1,7 +1,7 @@
-"""The contract fake's `calls.set_call_live` (S1-4c) and the handoff guards it feeds, checked the way
-the server (`api/calls.py`, `handoff.py`) decides them: the agent's fake-backed tests are only as
-good as these refusals. Refusals are asserted by status and code; the reason of a committed no-op is
-in the data (the server keeps it in the audit only for the refused grant)."""
+"""The contract fake's `calls.set_call_live` (S1-4c) and the handoff guards it feeds, checked
+the way the server (`api/calls.py`, `handoff.py`) decides them: the agent's fake-backed tests are
+only as good as these refusals. Refusals are asserted by status and code; the reason of a committed
+no-op is in the data (the server keeps it in the audit only for the refused grant)."""
 
 from __future__ import annotations
 

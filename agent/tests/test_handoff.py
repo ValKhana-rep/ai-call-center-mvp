@@ -501,7 +501,12 @@ async def test_a_non_agent_cannot_obtain_a_grant_and_the_runtime_lists_without_t
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         site.staff_authorized.discard(OTHER_STAFF)
-        denied = await staff_post(site, OTHER_STAFF, REQUEST_GRANT, {"ticket_id": ticket})
+        denied = await staff_post(
+            site,
+            OTHER_STAFF,
+            REQUEST_GRANT,
+            {"ticket_id": ticket, "call_key": "acc-call-x", "n": 1},
+        )
         assert denied["code"] == "forbidden"
         token = await request_grant(site, ticket)
         listed = await h.call.trusted.call("handoff.list_pending")
