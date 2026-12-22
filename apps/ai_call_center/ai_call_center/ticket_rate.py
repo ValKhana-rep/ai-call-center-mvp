@@ -14,6 +14,7 @@ insert raises Frappe's ``RateLimitExceededError`` (HTTP 429) before any row is w
 from __future__ import annotations
 
 import frappe
+from frappe import _
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint
 
@@ -44,10 +45,25 @@ def _has_request() -> bool:
 
 
 def count_portal_ticket(doc, method: str | None = None) -> None:
-	"""HD Ticket ``before_insert``: count one insert against the session user when it is a portal user over HTTP."""
+	"""HD Ticket ``before_insert``: count one insert against the session user when it is a portal user over HTTP.
+
+	An AI principal (an AI service role holder) is exempt even though its ``user_type`` is ``Website User``: the AI
+	roles have no desk access, so Frappe stores that type for them. A refused insert gets a fixed, human-readable
+	message in place of Frappe's own wording.
+	"""
 	if not _has_request():
 		return
 	user = frappe.session.user
-	if not user or frappe.get_cached_value("User", user, "user_type") != WEBSITE_USER:
+	if not user:
 		return
-	_count_portal_ticket()
+	from ai_call_center.boundary import is_ai_role_holder
+
+	if is_ai_role_holder(user) or frappe.get_cached_value("User", user, "user_type") != WEBSITE_USER:
+		return
+	try:
+		_count_portal_ticket()
+	except frappe.RateLimitExceededError:
+		frappe.throw(
+			_("You have sent too many requests. Please try again later."),
+			frappe.RateLimitExceededError,
+		)

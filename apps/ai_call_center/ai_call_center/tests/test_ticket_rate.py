@@ -2,20 +2,23 @@
 
 The budget is site config ``ai_call_center_ticket_rate_limit`` (default 10). These tests run with a budget of 3.
 A portal insert over HTTP (simulated by a request on ``frappe.local``) counts once; the (N+1)th raises Frappe's
-``RateLimitExceededError`` (429) and writes no row. A second portal user has its own budget, an agent (System
-User) is exempt, and an insert with no request (a background job, inbound mail) is not counted. A reference that
-the scope check refuses takes no slot, because the scope check runs first in the ``before_insert`` list.
+``RateLimitExceededError`` (429) with a fixed, human-readable message and writes no row. A second portal user has its
+own budget. These bypass the limit: a staff session (System User), an AI principal (an AI service role holder, whose
+``user_type`` is ``Website User`` because its roles have no desk access), and any insert with no request, such as a
+background job or inbound mail processed by the worker. A reference that the scope check refuses takes no slot,
+because the scope check runs first in the ``before_insert`` list.
 
-Isolation: the counter is Frappe's native cache counter keyed by the session user and window (one hour). Every
-test user is created once per class with a random suffix, so no count outlives a run or meets another test's
-count. Tickets the tests create are tracked and deleted in ``tearDown``. ``tearDownClass`` deletes the audit rows
-the users' role changes write, as ``test_ticket_request_ref`` does, so CI's end-of-shard residue check passes.
+Isolation: the counter is Frappe's native cache counter keyed by the session user and window (one hour). Cache
+counters are not rolled back with the database, so every test takes its own portal user from a pool created once per
+class with a random suffix; no count outlives a run or meets another test's count. Tickets the tests create are
+tracked and deleted in ``tearDown``. ``tearDownClass`` deletes the audit rows the users' role changes write, as
+``test_ticket_request_ref`` does, so CI's end-of-shard residue check passes.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -24,11 +27,14 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import now_datetime
 
-from ai_call_center import hooks, ticket_rate
+from ai_call_center import hooks, ticket_guard, ticket_rate
+from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.ticket_request_ref import REF_FIELD
 
 BUDGET = 3
 BUDGET_KEY = "ai_call_center_ticket_rate_limit"
+POOL_SIZE = 8
+REFUSED_MESSAGE = "You have sent too many requests. Please try again later."
 
 
 @contextmanager
@@ -39,8 +45,15 @@ def http_request() -> Iterator[None]:
 		yield
 
 
-def _portal_user(stem: str) -> str:
-	"""A Website User with Helpdesk's customer role, created as Administrator (the caller's session is restored)."""
+@contextmanager
+def background_job() -> Iterator[None]:
+	"""No request on ``frappe.local``: a worker job, or inbound mail that the scheduler pulls and processes."""
+	with patch.object(frappe.local, "request", None, create=True):
+		yield
+
+
+def _user(stem: str, user_type: str, roles: list[str]) -> str:
+	"""A committed test user with the given type and roles, created as Administrator (the caller's session is restored)."""
 	email = f"{stem}@example.test"
 	frappe.set_user("Administrator")
 	try:
@@ -50,22 +63,20 @@ def _portal_user(stem: str) -> str:
 					"doctype": "User",
 					"email": email,
 					"first_name": stem,
-					"user_type": "Website User",
+					"user_type": user_type,
 					"send_welcome_email": 0,
+					"roles": [{"role": role} for role in roles],
 				}
 			).insert(ignore_permissions=True)
-		user = frappe.get_doc("User", email)
-		if "HD Customer" not in [row.role for row in user.roles]:
-			user.add_roles("HD Customer")
 	finally:
 		frappe.set_user("Administrator")
 	return email
 
 
 class TestPortalTicketRate(FrappeTestCase):
-	alice: str
-	bob: str
-	carol: str
+	portal_pool: list[str]
+	staff: str
+	ai: str
 	_log_mark: Any
 
 	@classmethod
@@ -74,9 +85,11 @@ class TestPortalTicketRate(FrappeTestCase):
 		frappe.set_user("Administrator")
 		cls._log_mark = now_datetime()
 		suffix = frappe.generate_hash(length=6)
-		cls.alice = _portal_user(f"rate-alice-{suffix}")
-		cls.bob = _portal_user(f"rate-bob-{suffix}")
-		cls.carol = _portal_user(f"rate-carol-{suffix}")
+		cls.portal_pool = [
+			_user(f"rate-portal-{index}-{suffix}", "Website User", ["HD Customer"]) for index in range(POOL_SIZE)
+		]
+		cls.staff = _user(f"rate-staff-{suffix}", "System User", ["HD Agent"])
+		cls.ai = _user(f"rate-ai-{suffix}", "Website User", [AI_RECEPTIONIST])
 		frappe.db.commit()
 
 	@classmethod
@@ -105,12 +118,19 @@ class TestPortalTicketRate(FrappeTestCase):
 		frappe.db.commit()
 		super().tearDown()
 
+	def portal(self) -> str:
+		"""A portal user no other test uses, so its counter starts at zero."""
+		return self.__class__.portal_pool.pop()
+
 	def _insert(self, user: str, subject: str, ref: str | None = None) -> Any:
 		frappe.set_user(user)
 		values = {"doctype": "HD Ticket", "subject": subject, "description": "<p>test</p>"}
 		if ref is not None:
 			values[REF_FIELD] = ref
-		inserted = frappe.get_doc(values).insert(ignore_permissions=True)
+		# The AI principal inserts inside the same scope the ticket tools use (``ai_call_center.api.ticket``).
+		scope = ticket_guard.ai_ticket_write() if user == self.ai else nullcontext()
+		with scope:
+			inserted = frappe.get_doc(values).insert(ignore_permissions=True)
 		self.tickets.append(inserted.name)
 		return inserted
 
@@ -118,53 +138,91 @@ class TestPortalTicketRate(FrappeTestCase):
 		return frappe.db.count("HD Ticket", {"subject": subject})
 
 	def test_the_insert_after_the_budget_is_refused_with_a_429_and_writes_no_row(self) -> None:
+		user = self.portal()
 		subject = f"rate-limit-{frappe.generate_hash(length=8)}"
 		with http_request():
 			for _ in range(BUDGET):
-				self._insert(self.alice, subject)
+				self._insert(user, subject)
 			with self.assertRaises(frappe.RateLimitExceededError) as caught:
-				self._insert(self.alice, subject)
+				self._insert(user, subject)
 		self.assertEqual(caught.exception.http_status_code, 429)
 		self.assertEqual(self._count(subject), BUDGET)
 
+	def test_the_refused_guest_gets_a_plain_message_not_a_traceback(self) -> None:
+		user = self.portal()
+		subject = f"rate-message-{frappe.generate_hash(length=8)}"
+		with http_request():
+			for _ in range(BUDGET):
+				self._insert(user, subject)
+			with self.assertRaises(frappe.RateLimitExceededError) as caught:
+				self._insert(user, subject)
+		self.assertEqual(str(caught.exception), REFUSED_MESSAGE)
+		self.assertNotIn("Traceback", str(caught.exception))
+
 	def test_a_second_portal_user_has_its_own_budget(self) -> None:
+		first, second = self.portal(), self.portal()
 		subject = f"rate-other-{frappe.generate_hash(length=8)}"
 		with http_request():
 			for _ in range(BUDGET):
-				self._insert(self.alice, subject)
+				self._insert(first, subject)
 			with self.assertRaises(frappe.RateLimitExceededError):
-				self._insert(self.alice, subject)
+				self._insert(first, subject)
 			for _ in range(BUDGET):
-				self._insert(self.bob, subject)
+				self._insert(second, subject)
 		self.assertEqual(self._count(subject), 2 * BUDGET)
 
-	def test_an_agent_session_is_exempt(self) -> None:
+	def test_a_staff_system_user_is_exempt(self) -> None:
+		subject = f"rate-staff-{frappe.generate_hash(length=8)}"
+		with http_request():
+			for _ in range(BUDGET + 2):
+				self._insert(self.staff, subject)
+		self.assertEqual(self._count(subject), BUDGET + 2)
+
+	def test_an_administrator_session_is_exempt(self) -> None:
 		subject = f"rate-agent-{frappe.generate_hash(length=8)}"
 		with http_request():
 			for _ in range(BUDGET + 2):
 				self._insert("Administrator", subject)
 		self.assertEqual(self._count(subject), BUDGET + 2)
 
-	def test_an_insert_without_a_request_is_not_counted(self) -> None:
+	def test_an_ai_principal_is_exempt(self) -> None:
+		subject = f"rate-ai-{frappe.generate_hash(length=8)}"
+		with http_request():
+			for _ in range(BUDGET + 2):
+				self._insert(self.ai, subject)
+		self.assertEqual(self._count(subject), BUDGET + 2)
+
+	def test_a_background_job_is_not_counted(self) -> None:
+		user = self.portal()
 		subject = f"rate-job-{frappe.generate_hash(length=8)}"
-		for _ in range(BUDGET + 2):
-			self._insert(self.carol, subject)
+		with background_job():
+			for _ in range(BUDGET + 2):
+				self._insert(user, subject)
 		self.assertEqual(self._count(subject), BUDGET + 2)
 		# The uncounted inserts took no slot: the same user still has its full budget over HTTP.
 		with http_request():
 			for _ in range(BUDGET):
-				self._insert(self.carol, subject)
+				self._insert(user, subject)
 			with self.assertRaises(frappe.RateLimitExceededError):
-				self._insert(self.carol, subject)
+				self._insert(user, subject)
+
+	def test_inbound_email_processing_is_not_counted(self) -> None:
+		user = self.portal()
+		subject = f"rate-mail-{frappe.generate_hash(length=8)}"
+		with background_job():
+			for _ in range(BUDGET + 2):
+				self._insert(user, subject)
+		self.assertEqual(self._count(subject), BUDGET + 2)
 
 	def test_a_refused_reference_takes_no_slot(self) -> None:
+		user = self.portal()
 		subject = f"rate-ref-{frappe.generate_hash(length=8)}"
 		with http_request():
 			for _ in range(BUDGET + 2):
 				with self.assertRaises(frappe.ValidationError):
-					self._insert(self.alice, subject, ref="x")
+					self._insert(user, subject, ref="x")
 			for _ in range(BUDGET):
-				self._insert(self.alice, subject)
+				self._insert(user, subject)
 		self.assertEqual(self._count(subject), BUDGET)
 
 	def test_the_reference_check_runs_before_the_count(self) -> None:
