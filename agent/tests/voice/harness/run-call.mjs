@@ -511,7 +511,7 @@ async function main(args) {
 
     // The code is read from the simulated test inbox, never from the caller's page (BL-01). It is never logged.
     const inboxCode = async () => {
-      if (!testInbox) throw new Error("no test inbox session: a live run needs ACC_DESK_URL and the test inbox login; an offline run needs --fake-room");
+      if (!testInbox) throw new Error("no test inbox session: a live run needs ACC_DESK_URL and the test inbox login");
       let code = null;
       await waitFor(async () => (code = await testInbox.newestCode()) !== null, 15, "delivered code");
       return code;
