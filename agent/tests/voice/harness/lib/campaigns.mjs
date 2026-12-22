@@ -18,7 +18,7 @@ export const AH_CAMPAIGN = Object.freeze({
   hardCalls: 34,            // absolute maximum dispatches: 32 protocol calls + 2 re-runs; failed stops included
   protocolCalls: 32,        // protocol calls (AH-01 canary included); a non-re-run reservation is refused beyond this
   rerunReserve: 2,          // re-runs allowed, each only for an infra/harness failure with no scenario work
-  roundSubCap: 8,           // calls per round for rounds 1-3; round 4 may use the remainder of the hard cap
+  roundSubCap: 8,           // protocol calls per round, enforced on every round 1-4 (lib/counter.mjs); the hard cap applies on top
   rounds: 4,
   geminiMinutesCap: 300,    // Gemini-active minutes, cumulative
   stopAndReportUsd: 6.5,    // reservations that would reach this line are refused: stop and report

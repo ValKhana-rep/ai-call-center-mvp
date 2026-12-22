@@ -786,7 +786,7 @@ async function main(args) {
   let ledgerFailure = null;
   if (haltMarkerFailed) ledgerFailure = { ledgerMessage: "provider stop NOT persisted to the halt marker; do not run again until the ledger is checked", halted: false, haltMarker: null };
   if (reservation) {
-    // AH: minutes = time since the reservation, capped at the reserved worst case (never an under-count).
+    // AH: minutes = time since the reservation, not capped at the reserved worst case (so never an under-count).
     // The minutes are the real elapsed time, never clamped to the reservation: an overrun is HALTED by the ledger (finding 1).
     // The room-bound measured usage is charged in the SAME locked write that finalizes the entry (lib/counter.mjs settleAhRun).
     // S2-7 Sol r12: one locked write per outcome. The charge is the larger of the room-bound measured usage and the minutes, plus
