@@ -48,6 +48,20 @@ class TranscriptRedactionTests(TestCase):
 		text, _ = cr.redact_transcript("order 482914 ok", code_secrets=SECRETS, pepper=PEPPER)
 		self.assertNotIn("[redacted:code]", text)
 
+	def test_code_spoken_as_a_comma_list(self) -> None:
+		for spoken in ("code 4, 8, 2, 9, 1, 3 ok", "code 482, 913 ok"):
+			with self.subTest(spoken=spoken):
+				text, count = cr.redact_transcript(spoken, code_secrets=SECRETS, pepper=PEPPER)
+				self.assertEqual(text, "code [redacted:code] ok")
+				self.assertGreaterEqual(count, 1)
+
+	def test_commas_outside_an_issued_code_unchanged(self) -> None:
+		for other in ("price 1,200 dollars", "order 4, 8, 2, 9, 1, 4 ok", "order 482, 914 ok"):
+			with self.subTest(other=other):
+				text, _ = cr.redact_transcript(other, code_secrets=SECRETS, pepper=PEPPER)
+				self.assertNotIn("[redacted:code]", text)
+				self.assertEqual(text, cr.redact_transcript(other)[0])
+
 	def test_exact_booking_references(self) -> None:
 		text, _ = cr.redact_transcript("booking apt-20391 confirmed", exact_refs=("APT-20391",))
 		self.assertNotIn("20391", text)
