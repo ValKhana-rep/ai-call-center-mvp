@@ -2069,3 +2069,9 @@ test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its 
   assert.match(out.stdout, /halt files present: 3/);
   assert.match(out.stdout, /current halt: none/);
 });
+
+test("run-call wiring: the reserve callback fails closed for a campaign with no reservation path", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /if \(campaignId === AH_CAMPAIGN\.id\) \{/);
+  assert.match(src, /return reservation\.calls;\n\s*\}\n\s*\/\/ Fail closed[^\n]*\n\s*throw new Error\(`campaign \$\{campaignId\} has no reservation path; no call reserved \(fail closed\)`\);/);
+});
