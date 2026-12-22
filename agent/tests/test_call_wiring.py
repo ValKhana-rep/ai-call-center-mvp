@@ -203,6 +203,19 @@ async def _no_op(name: str) -> None:
     return None
 
 
+class _NoCallLog:
+    """A call log writer that records nothing (the call-log effects are tested in test_call_log)."""
+
+    def start(self) -> None:
+        return None
+
+    async def end(self, *, disconnected: bool) -> None:
+        return None
+
+    async def end_at_shutdown(self, *, disconnected: bool) -> None:
+        return None
+
+
 def _effects(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "hold": SimpleNamespace(hold=lambda: None, release=lambda: None),
@@ -219,6 +232,7 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
         "transcript": None,
+        "call_log": _NoCallLog(),
         "trusted": None,
         "escalations": EscalationMap(),
     }
@@ -334,6 +348,8 @@ def test_the_effect_table_registers_the_handled_heads_only() -> None:
         "frappe.end_session",
         "frappe.end_session_if_started",
         "frappe.store_transcript",
+        "frappe.call_log_start",
+        "frappe.call_log_end",
         "frappe.call_live_set",
         "frappe.call_live_clear",
         "frappe.handoff_validate",
@@ -392,6 +408,10 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         async def store_at_shutdown(self) -> None:
             steps.append("transcript")
 
+    class CallLog:
+        async def end_at_shutdown(self, *, disconnected: bool) -> None:
+            steps.append("call_log")
+
     shutdown = CallShutdown(
         supervisor=Supervisor(),
         usage_ledger=Usage(),
@@ -406,12 +426,14 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         endpoint=lambda: None,
         silence=SilenceKeepalive(),
         transcript=Transcript(),
+        call_log=CallLog(),
     )
     await shutdown()
     await shutdown()
     assert steps == [
         "supervisor",
         "transcript",
+        "call_log",
         "emit",
         "settle",
         "flush",
