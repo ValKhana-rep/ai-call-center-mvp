@@ -28,6 +28,7 @@ from receptionist.call_wiring import (
 )
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.transcript import TranscriptNotConfirmed
+from tests.call_log_stub import NoCallLog
 from tests.test_supervisor import (
     GUEST,
     STAFF,
@@ -219,6 +220,7 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
         "transcript": None,
+        "call_log": NoCallLog(),
         "trusted": None,
         "escalations": EscalationMap(),
     }

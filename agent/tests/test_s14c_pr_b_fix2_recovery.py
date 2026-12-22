@@ -33,6 +33,7 @@ from receptionist.say_lines import (
     LineSpeaker,
 )
 from receptionist.supervisor import CallSupervisor
+from tests.call_log_stub import NoCallLog
 from tests.test_call_live import Wired
 from tests.test_s14c_pr_b_round1 import Router, committed
 from tests.test_say_lines import Harness
@@ -95,6 +96,7 @@ class Rig:
             audit=self.audits.append,
             silence=SilenceKeepalive(),
             transcript=None,
+            call_log=NoCallLog(),
             trusted=self.trusted,
             escalations=self.escalations,
             retry_ms=(1, 2),

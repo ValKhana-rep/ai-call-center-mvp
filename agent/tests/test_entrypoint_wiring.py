@@ -14,6 +14,7 @@ import pytest
 
 from receptionist import agent, call_wiring
 from receptionist.call_binding import CallBinding
+from receptionist.call_log import CallLogWriter
 from receptionist.config import ConfigError
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
@@ -258,6 +259,57 @@ async def test_the_transcript_is_fed_by_the_history_and_wired_into_effects_and_s
     assert "transcript.observe(event, result)" in source
 
 
+async def test_the_call_log_is_one_writer_wired_into_effects_and_shutdown(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S1-4c PR C review P1: the call log is required by the effect table and by the shutdown; the
+    # writer takes its end time from the transcript and flags an unconfirmed handoff first.
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    seen: dict[str, Any] = {}
+    made: list[Any] = []
+    ended = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+
+    class FakeTranscript:
+        def __init__(self, *, machine: Any) -> None:
+            self.ended_at = ended
+            made.append(self)
+
+        def capture(self, history: Any) -> None:
+            del history
+
+        def observe(self, event: Any, result: Any) -> None:
+            del event, result
+
+    class RecordingWriter(CallLogWriter):
+        def __init__(self, trusted: Any, runtime: Any, **kwargs: Any) -> None:
+            seen["writer_kwargs"] = kwargs
+            super().__init__(trusted, runtime, **kwargs)
+
+    real_effects = call_wiring.build_effects
+
+    def record_effects(**kwargs: Any) -> Any:
+        seen["effects"] = kwargs["call_log"]
+        return real_effects(**kwargs)
+
+    class RecordingShutdown(call_wiring.CallShutdown):
+        def __init__(self, **kwargs: Any) -> None:
+            seen["shutdown"] = kwargs["call_log"]
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "CallTranscript", FakeTranscript)
+    monkeypatch.setattr(agent, "CallLogWriter", RecordingWriter)
+    monkeypatch.setattr(agent, "build_effects", record_effects)
+    monkeypatch.setattr(agent, "CallShutdown", RecordingShutdown)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert isinstance(seen["effects"], CallLogWriter)
+    assert seen["effects"] is seen["shutdown"]
+    kwargs = seen["writer_kwargs"]
+    (transcript,) = made
+    assert kwargs["ended_at"]() is transcript.ended_at is ended  # the transition, not an attempt
+    assert kwargs["flag_evidence"]() is None  # no handoff on this call: the flag is a no-op
+
+
 async def test_a_bound_call_with_no_valid_spend_guard_settles_and_touches_nothing(
     probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -332,3 +384,10 @@ async def test_with_handoff_off_the_call_makes_no_calls_set_call_live(
     await seen["effects"]["frappe.call_live_clear"]("frappe.call_live_clear")
     assert "calls.set_call_live" not in requests
     assert requests == []
+
+
+def test_the_effect_table_requires_the_call_log_and_has_no_silent_default() -> None:
+    # S1-4c PR C review P1: a rig or a worker that builds the effects without the call log fails
+    # loudly; it never gets a silent no-op call log.
+    parameter = inspect.signature(call_wiring.build_effects).parameters["call_log"]
+    assert parameter.default is inspect.Parameter.empty

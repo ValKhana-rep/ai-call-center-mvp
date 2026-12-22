@@ -43,8 +43,8 @@ def real_shutdown(h: Harness, *, disconnected: bool = False) -> CallShutdown:
         supervisor=idle,
         usage_ledger=idle,
         binder=None,
-        binding=SimpleNamespace(reservation_id="res"),
-        lifecycle=idle,
+        binding=SimpleNamespace(reservation_id="res"),  # type: ignore[arg-type]
+        lifecycle=idle,  # type: ignore[arg-type]
         runtime=h.call.runtime,
         closing_watch=SimpleNamespace(disconnected=disconnected),
         trusted=idle,

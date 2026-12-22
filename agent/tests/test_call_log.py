@@ -658,7 +658,11 @@ async def test_a_refused_ticket_then_a_refused_receiver_are_each_dropped_once(
     async with open_call(site, credential, trusted_credential) as call:
         call.runtime.evidence.tickets.append("HD-OTHER")  # an earlier session's ticket
         writer = writer_for(
-            call, site, reason="guest_hangup", staff_user="robin.synthetic@example.test", audit=audits.append
+            call,
+            site,
+            reason="guest_hangup",
+            staff_user="robin.synthetic@example.test",
+            audit=audits.append,
         )
         writer.start()
         await settle_tasks()
@@ -685,7 +689,11 @@ async def test_a_refusal_that_persists_costs_at_most_two_extra_sends(
     async with open_call(site, credential, trusted_credential) as call:
         call.runtime.evidence.tickets.append("HD-OTHER")
         writer = writer_for(
-            call, site, reason="guest_hangup", staff_user="robin.synthetic@example.test", audit=audits.append
+            call,
+            site,
+            reason="guest_hangup",
+            staff_user="robin.synthetic@example.test",
+            audit=audits.append,
         )
         writer.start()
         await settle_tasks()
@@ -693,7 +701,8 @@ async def test_a_refusal_that_persists_costs_at_most_two_extra_sends(
         await writer.end(disconnected=False)  # the finalizer's next call: no more sends
     assert len(requests_to(site, END_LOG)) == 3  # the first send and two extra
     assert writer.state == "refused"
-    assert audits.count("call_log.ticket_dropped") == 1 and audits.count("call_log.staff_dropped") == 1
+    assert audits.count("call_log.ticket_dropped") == 1
+    assert audits.count("call_log.staff_dropped") == 1
 
 
 async def test_a_refused_ticket_alone_is_dropped_and_the_end_commits(

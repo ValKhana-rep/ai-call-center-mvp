@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx2
+from tests.call_log_stub import NoCallLog
 
 from receptionist import tools
 from receptionist.call_wiring import CurrentSession, EscalationMap, build_effects
@@ -117,6 +118,7 @@ def _handlers(
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         tasks=tasks,
