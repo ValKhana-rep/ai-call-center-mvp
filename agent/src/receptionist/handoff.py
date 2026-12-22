@@ -8,7 +8,8 @@ turns it into a human in the LiveKit room and into a completed handoff:
    endpoint (:mod:`receptionist.handoff_endpoint`). The runtime validates it with the
    trusted-runtime credential (``handoff.validate``, non-consuming) and, only on success, mints a
    LiveKit room token for exactly the validated ``staff_user`` identity, for this call's room, with
-   microphone-only publishing. Every refusal answers ``None``: the caller learns nothing.
+   no publish right at mint (the worker grants the microphone server-side after the floor check).
+   Every refusal answers ``None``: the caller learns nothing.
 2. The runtime watches the room. Only when the participant whose identity equals the validated
    ``staff_user`` is *successfully connected* does it call ``handoff.complete``, with a stable
    idempotency key. "Successfully connected" is defined by :func:`audio_is_live` and held for

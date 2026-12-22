@@ -231,7 +231,7 @@ def join_eligible(ticket: str, call_key: str, n: int) -> bool:
 	True exactly when the ticket is owned by that escalation (``acc_handoff_key``), it is activated
 	(``acc_call_live`` and ``acc_call_live_key``), the call's session is active, and the ticket's pending
 	handoff is that session's live transfer for escalation ``n``. Callers that act on the answer take the
-	ticket row lock first (:func:`lock_ticket_row`); ``join_view`` reads it advisory."""
+	ticket row lock first (:func:`lock_ticket_row`)."""
 	if not call_key or n < 1:
 		return False
 	key = escalation_key_of(call_key, n)
