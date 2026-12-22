@@ -128,6 +128,7 @@ RUN set -eux; \
     # server template is rendered as at start into a temporary conf.d file for nginx -t and a check. nginx \
     # drops the inherited add_header lines in a block that has its own, so the server block and every \
     # location with an add_header (the /files/ one) must include the snippet; /azure-haven/ inherits it. \
+    printf 'limit_req_dry_run on;\n' > /etc/nginx/snippets/acc_limits_mode.conf; \
     printf '%s\n' '' 'add_header Content-Security-Policy $acc_csp always;' \
       'add_header Permissions-Policy $acc_permissions always;' \
       'add_header Content-Disposition $acc_disposition always;' >> /etc/nginx/snippets/security_headers.conf; \
