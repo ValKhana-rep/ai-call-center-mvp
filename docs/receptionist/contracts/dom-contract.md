@@ -41,7 +41,7 @@ Prefix `wren-call-` (following the site's `wren-*` test ids).
 
 ## 3. Desk ticket call panel
 
-Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visible while `call_panel.join_view` reports a call.
+Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visible while `call_panel.join_view` reports a call, while a Join is under way and while the call is live.
 
 | `data-testid` | Element | Contract |
 |---|---|---|

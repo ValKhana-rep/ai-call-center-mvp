@@ -1425,6 +1425,12 @@ test("connected but not admitted yet: Leave is visible and works, Hang up is hid
   shows(root, false, true, "transferred");
   setMeta(ctx, { epoch: 3, state: "staff_hold", hold: { kind: "staff" } });
   shows(root, false, true, "staff_hold");
+  let epoch = 3;
+  for (const state of ["returned_to_ai", "ai_recovery", "ended"]) {
+    epoch += 1;
+    setMeta(ctx, { epoch, state });
+    shows(root, true, false, `${state} while still connected`);
+  }
 
   const other = await connect();
   await byTestId(other.root, "acc-call-leave").click();
@@ -1474,6 +1480,40 @@ test("a slow read is still used when newer reads have been asked but not answere
   slow.resolve({ status: "ok", data: viewData("waiting") });
   await settle();
   assert.equal(byTestId(root, "acc-call-join").hidden, false, "the slow answer is applied");
+});
+
+test("a Leave that is still disconnecting never touches the next Join: its grant, its controls and its text", async () => {
+  const hangingUp = deferred();
+  let grants = 0;
+  const ctx = setup({ routes: { GRANT: () => grantEnvelope(`GRANT-${(grants += 1)}`) } });
+  let rooms = 0;
+  ctx.LK.Room = class extends FakeRoom {
+    constructor(...args) {
+      super(...args);
+      rooms += 1;
+      this.slow = rooms === 1; // only the first room's disconnect is slow
+    }
+    async disconnect() {
+      if (this.slow) await hangingUp.promise;
+      return super.disconnect();
+    }
+  };
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  await settle();
+  const leaving = byTestId(root, "acc-call-leave").click();
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"], "the left call's grant is released at once");
+  await byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(ctx.panel.inCall, true, "the second call is connected");
+  hangingUp.resolve();
+  await leaving;
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"], "the second grant is kept");
+  assert.equal(ctx.panel.grantHeld, true);
+  assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is offered in the second call");
+  assert.equal(byTestId(root, "acc-call-ended").text(), "", "no end text in the second call");
 });
 
 test("no wait timer is left running after a join, a leave or a destroy", async () => {

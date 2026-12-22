@@ -756,20 +756,28 @@
     }
 
     // Leave before admission completes, or after it: the core hangs up locally and the grant is released.
+    // The disconnect may still be running when the staff member joins again: from then on nothing here is about
+    // the panel's current call, so its grant and its text are not touched.
     async function leave() {
+      const seq = joinSeq;
       try {
         if (call) {
           // The core drops a pending room token first (its attempt is cancelled), then the Join waits return.
           const hanging = call.hangUp();
           cancelWaits();
+          releaseGrant(); // takes this call's grant now, before a new Join can hold another one
           await hanging;
         }
       } catch {
         // the room is abandoned either way
       } finally {
-        await releaseGrant();
-        endText = TEXT.left;
-        setError(null);
+        if (seq === joinSeq) {
+          await releaseGrant();
+        }
+        if (seq === joinSeq) {
+          endText = TEXT.left;
+          setError(null);
+        }
         render();
       }
     }
