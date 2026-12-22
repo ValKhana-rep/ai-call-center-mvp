@@ -36,6 +36,7 @@ from typing import Any
 import frappe
 import frappe.permissions
 from erpnext.crm.doctype.appointment.appointment import Appointment
+from frappe.desk.form.assign_to import clear as clear_assignments
 from frappe.utils import cint, get_datetime
 
 from ai_call_center import boundary
@@ -84,7 +85,8 @@ def appointment_has_permission(
 
 
 class GuardedAppointment(Appointment):
-	"""ERPNext's ``Appointment`` controller (``override_doctype_class``), unchanged except that a failed
+	"""ERPNext's ``Appointment`` controller (``override_doctype_class``). Agent assignment counts an agent as busy
+	for the real treatment length (:meth:`get_free_agent`, :meth:`reassign_if_agent_busy`). Also, a failed
 	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
 	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
 	Frappe evaluates ``has_permission`` hooks only after role permissions allow
@@ -143,6 +145,33 @@ class GuardedAppointment(Appointment):
 		if _has_treatment(self):
 			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=treatment_of(self).minutes)
 		frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+
+	def get_free_agent(self, busy_agents: set[str]) -> str | None:
+		"""ERPNext looks one ``appointment_duration`` around the start only, so an agent inside a longer treatment
+		looks free to it. Those agents are busy too; the choice itself stays native."""
+		return super().get_free_agent(busy_agents | self._overlapping_agents())
+
+	def reassign_if_agent_busy(self) -> None:
+		"""On a move and also on a treatment change, with real treatment intervals. With nobody free the
+		assignment stays, as natively."""
+		changed = any(map(self.has_value_changed, ("scheduled_time", "staff_service_code")))
+		if self.status == "Closed" or not changed:
+			return
+		current_agents = self.get_assigned_agents()
+		if not current_agents:
+			return
+		busy = self._overlapping_agents()
+		if busy.intersection(current_agents) and (agent := self.get_free_agent(busy)):
+			clear_assignments(self.doctype, self.name, ignore_permissions=True)
+			self.assign_agent(agent)
+
+	def _overlapping_agents(self) -> set[str]:
+		"""Agents on another open Appointment that overlaps this one by treatment length."""
+		from ai_call_center import booking  # local: booking imports this module
+
+		start = get_datetime(self.scheduled_time)
+		end = start + datetime.timedelta(minutes=booking.treatment_of(self).minutes)
+		return booking.busy_agents(start, end, exclude=self.name)
 
 
 def _has_treatment(doc: Any) -> bool:
