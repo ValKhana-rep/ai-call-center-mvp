@@ -56,8 +56,10 @@ from receptionist.call_wiring import (
     agent_session_of,
     build_effects,
     build_first_seed,
+    make_callback_promise,
     route_joined,
     route_left,
+    settle_escalations,
     spawn_tracked,
 )
 from receptionist.caller_channel import (
@@ -476,6 +478,15 @@ class Receptionist(Agent):
             # T12: past the call's live-escalation cap no Frappe call is made at all.
             await self._gate.capped()
             return tools.ESCALATION_CAP_RESULT
+        if (
+            request_type == "warm_transfer"
+            and self._gate is not None
+            and not self._gate.escalation_allowed()
+        ):
+            # P-155: the machine would not accept a second transfer while one is pending (or a
+            # person is on the call, or a recovery is under way). A later Frappe commit would
+            # supersede the joinable escalation, so nothing is sent (no ticket.escalate).
+            return tools.ESCALATION_UNAVAILABLE_RESULT
         committed: list[tuple[str, int | None, int | None]] = []
         result = await tools.escalate(
             self._frappe,
@@ -907,12 +918,14 @@ async def receptionist_session(ctx: JobContext) -> None:
         model_sessions=lambda: factory.starts,
         audit=_audit_line,
     )
+    escalations = EscalationMap()  # this call's committed warm transfers (S1-4c)
     speaker = LineSpeaker(
         current_ai=current_agent_session,
         submit_line_done=lambda: supervisor_ref.submit(supervisor_ref.event(cc.EVENT_AI_LINE_DONE)),
         reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
         floor_is_ai=lambda: supervisor_ref.machine.ctx.floor == cc.FLOOR_AI,
         audit=_audit_line,
+        promise=make_callback_promise(escalations, lambda: frappe.session.ever_verified),
     )
 
     def close_handler(event: CloseEvent) -> None:
@@ -981,7 +994,6 @@ async def receptionist_session(ctx: JobContext) -> None:
         if handoff is not None:
             await handoff.withdraw_pending()
 
-    escalations = EscalationMap()  # this call's committed warm transfers (S1-4c)
     ports = LiveKitSupervisorPorts(
         ctx.api,
         ctx.room.name,
@@ -1018,6 +1030,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript.observe(event, result)
         lifecycle.observe(event, result)
         connected_once.observe(result)
+        escalations.observe(result.audit)
         if handoff is not None and (
             "ai.recovered" in result.audit or "returned_to_ai" in result.audit
         ):
@@ -1029,6 +1042,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         guest_identity=binding.guest_identity,
         settings=call_settings,
         on_transition=observe_transition,
+        before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
     )
     supervisor_ref.set(supervisor)
     gate = SupervisorEscalationGate(supervisor, ports, escalations)

@@ -136,7 +136,7 @@ async def test_a_second_warm_transfer_while_one_is_pending_is_refused_before_fra
     second = json.loads(await agent.escalate("warm_transfer", "a second person"))
     assert client.calls == ["ticket.escalate"]  # no second Frappe call
     assert second["status"] == "rejected"
-    assert second["code"] == "escalation_unavailable"
+    assert second["code"] == "escalation_unavailable"  # tools.ESCALATION_UNAVAILABLE_RESULT
     assert second["retryable"] is False
     assert gate.capped_calls == 0
     assert gate.escalated_with == [("ticket-1", 1, None)]

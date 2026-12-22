@@ -252,6 +252,10 @@ LIVE_RECIPIENTS_MAX: Final = 1000
 ESCALATION_CAP_MESSAGE: Final = (
     "No one else can join this call now. Offer a callback or a message instead."
 )
+ESCALATION_UNAVAILABLE_MESSAGE: Final = (
+    "A person cannot be connected to this call right now, so nothing was sent. "
+    "Offer a callback or a message instead."
+)
 # The refused result of a warm transfer past the call's live-escalation cap (no Frappe call made).
 ESCALATION_CAP_RESULT: Final = dump_tool_result(
     {
@@ -259,6 +263,16 @@ ESCALATION_CAP_RESULT: Final = dump_tool_result(
         "code": "escalation_cap",
         "retryable": False,
         "message": ESCALATION_CAP_MESSAGE,
+    }
+)
+# A warm transfer while the machine would not accept one (a transfer is pending, a person is on the
+# call, or a recovery is under way): refused before any Frappe call (P-155).
+ESCALATION_UNAVAILABLE_RESULT: Final = dump_tool_result(
+    {
+        "status": "rejected",
+        "code": "escalation_unavailable",
+        "retryable": False,
+        "message": ESCALATION_UNAVAILABLE_MESSAGE,
     }
 )
 
@@ -295,6 +309,8 @@ class EscalationGate(Protocol):
     and the committed escalation's recipients. The model never sees either."""
 
     def at_cap(self) -> bool: ...
+
+    def escalation_allowed(self) -> bool: ...
 
     async def capped(self) -> None: ...
 

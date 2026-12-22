@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Protocol
 
 from receptionist import call_contract as cc
@@ -83,8 +83,11 @@ class CallSupervisor:
         guest_identity: str,
         settings: CallStateSettings | None = None,
         on_transition: Callable[[Event, Transition], None] | None = None,
+        before_finalize: Callable[[int], Awaitable[None]] | None = None,
     ) -> None:
         self._ports = ports
+        # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
+        self._before_finalize = before_finalize
         self._call_key = call_key
         self._guest_identity = guest_identity
         self._on_transition = on_transition
@@ -325,6 +328,11 @@ class CallSupervisor:
         """Run the final writes and the end session in order, each retried until it is confirmed
         or the finalize window closes, then report finalization.done. A write that is not
         confirmed is logged and audited by name only."""
+        if self._before_finalize is not None:
+            try:
+                await self._before_finalize(max(deadline - self._ports.now_ms(), 0))
+            except Exception as exc:
+                logger.warning("finalization pre-write wait failed (%s)", type(exc).__name__)
         for effect in rest:
             if not await self._write_until_confirmed(effect, deadline):
                 logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])

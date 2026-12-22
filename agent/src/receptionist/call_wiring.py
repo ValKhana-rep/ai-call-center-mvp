@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -167,6 +167,15 @@ CALL_LIVE_METHOD: Final = "calls.set_call_live"
 METADATA_CONFIRM_MS: Final = 2_000
 # The activation retries with the same key: the first pause, doubling up to the cap.
 ACTIVATION_RETRY_MS: Final = (FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS)
+# S1-4c PR B: the AI promises a callback only when the callback record is confirmed in this time.
+CALLBACK_CONFIRM_WAIT_MS: Final = 3_000
+# The recovery reasons of handoff.reset_after_recovery (desk-methods.md section 4).
+RESET_REASONS: Final = frozenset(
+    {"no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai"}
+)
+CALLBACK_RESET_REASONS: Final = frozenset({"no_recipients", "unanswered"})
+# The call's finalize window (call-state.md section 4): the budget of each keyed write below.
+FINALIZE_WINDOW_MS: Final = 600_000
 
 
 @dataclass
@@ -184,6 +193,14 @@ class EscalationEntry:
     live_on: bool = False
     closing: bool = False
     live_off: bool = False
+    # S1-4c PR B: the reset (a recovery to the AI), the unanswered mark, the callback record and the
+    # join. ``mark_reason`` is the reason the mark was first sent with, so the same key is reused.
+    reset_task: asyncio.Task[Any] | None = None
+    callback_saved: bool = False
+    unanswered_task: asyncio.Task[Any] | None = None
+    mark_reason: str | None = None
+    marked: bool = False
+    joined: bool = False
 
 
 class EscalationMap:
@@ -212,6 +229,20 @@ class EscalationMap:
     def entries(self) -> list[EscalationEntry]:
         return list(self._entries)
 
+    def observe(self, audits: Iterable[str]) -> None:
+        """A committed transition's audits: a staff join marks the current escalation as joined."""
+        if self._current is not None and "staff.joined" in audits:
+            self._current.joined = True
+
+    def pending_tasks(self) -> list[asyncio.Task[Any]]:
+        """The reset and unanswered-mark writes still in flight (the finalizer waits for them)."""
+        tasks: list[asyncio.Task[Any]] = []
+        for entry in self._entries:
+            for task in (entry.reset_task, entry.unanswered_task):
+                if task is not None and not task.done():
+                    tasks.append(task)
+        return tasks
+
 
 def _closed(entry: EscalationEntry) -> bool:
     """The clear has begun for this entry: no further activation request is sent for it."""
@@ -221,6 +252,30 @@ def _closed(entry: EscalationEntry) -> bool:
 def _unsettled(outcome: Any) -> bool:
     """A Frappe answer that does not yet settle a keyed write: retry it with the same key."""
     return bool(outcome.status in ("pending", "unknown") or outcome.retryable)
+
+
+def make_callback_promise(
+    escalations: EscalationMap,
+    ever_verified: Callable[[], bool],
+    wait_ms: int = CALLBACK_CONFIRM_WAIT_MS,
+) -> Callable[[], Awaitable[bool]]:
+    """The AI may promise a callback only when the caller was verified in this session AND the
+    callback record of the current escalation is confirmed saved within ``wait_ms``. Otherwise
+    the caller gets the no-promise line (False). A superseded or unconfirmed reset is no promise."""
+
+    async def promised() -> bool:
+        if not ever_verified():
+            return False
+        entry = escalations.current()
+        if entry is None or entry.reset_task is None:
+            return False
+        try:
+            await asyncio.wait_for(asyncio.shield(entry.reset_task), wait_ms / 1000)
+        except (TimeoutError, Exception):
+            return False
+        return entry.callback_saved
+
+    return promised
 
 
 class SupervisorEscalationGate:
@@ -235,6 +290,10 @@ class SupervisorEscalationGate:
         ctx = self._supervisor.machine.ctx
         limit = self._supervisor.machine.settings.max_escalations
         return bool(ctx.escalations >= limit or self._ports.tool_refused("escalation_cap"))
+
+    def escalation_allowed(self) -> bool:
+        """Whether the machine would take a warm transfer now (ai_active, below the cap)."""
+        return bool(self._supervisor.escalation_allowed())
 
     async def capped(self) -> None:
         await self._supervisor.escalate(live=True, recipients=None)
@@ -526,6 +585,14 @@ async def _noop() -> None:
     """A handler that returns at once (the handoff validates and mints in ``present``)."""
 
 
+async def settle_escalations(escalations: EscalationMap, timeout_ms: int) -> None:
+    """The finalizer's wait before ``end_session``: an in-flight reset or unanswered mark is settled
+    (confirmed, refused or out of budget) first, so it cannot strand a callback. Bounded."""
+    tasks = escalations.pending_tasks()
+    if tasks:
+        await asyncio.wait(tasks, timeout=max(timeout_ms, 0) / 1000)
+
+
 def build_effects(
     *,
     hold: Any,
@@ -547,6 +614,7 @@ def build_effects(
     tasks: set[asyncio.Task[Any]] | None = None,
     retry_ms: tuple[int, int] = ACTIVATION_RETRY_MS,
     metadata_confirm_ms: int = METADATA_CONFIRM_MS,
+    window_ms: int = FINALIZE_WINDOW_MS,
 ) -> dict[str, EffectHandler]:
     """The handlers of the call's effects, keyed by effect head (call_wiring section 5.3). Effects
     with no worker client are not registered: the adapter audits them as ``effect.unhandled``.
@@ -622,7 +690,9 @@ def build_effects(
             key = f"live-{binding.call_key}-{entry.n}-on"
             params = {"ticket_id": entry.ticket_id, "live": True, "n": entry.n, "epoch": epoch}
             delay, cap = retry_ms
-            while not _closed(entry) and not supervisor.machine.ended:
+            # P-154: once a recovery or a return to the AI has closed admissions, no further -on is
+            # sent. An -on already sent is still cleared with its -off (the clear does not check).
+            while not _closed(entry) and not supervisor.machine.ended and supervisor.admitting():
                 entry.sent = True  # set before the request: an unanswered -on is cleared with -off
                 try:
                     outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
@@ -688,9 +758,163 @@ def build_effects(
         if unsettled:
             raise RuntimeError("call live clear not confirmed")
 
+    def track(work: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.ensure_future(work)
+        activations.add(task)
+        task.add_done_callback(activations.discard)
+        return task
+
+    async def keyed(method: str, params: dict[str, Any], key: str) -> Any:
+        """One keyed write, retried with the same key until it settles (a committed answer or a
+        terminal refusal) or its budget (the finalize window) ends. None when it never settled."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + window_ms / 1000
+        delay, cap = retry_ms
+        while True:
+            try:
+                outcome = await trusted.call(method, params, idempotency_key=key)
+            except Exception as exc:
+                logger.warning("keyed write not confirmed (%s)", type(exc).__name__)
+                outcome = None
+            if outcome is not None and not _unsettled(outcome):
+                return outcome
+            if loop.time() + delay / 1000 >= deadline:
+                return None
+            await asyncio.sleep(delay / 1000)
+            delay = min(delay * 2, cap)
+
+    async def _reset(entry: EscalationEntry, reason: str) -> None:
+        try:
+            outcome = await keyed(
+                "handoff.reset_after_recovery",
+                {"ticket_id": entry.ticket_id, "n": entry.n, "reason": reason},
+                f"reset-{binding.call_key}-{entry.n}",
+            )
+        except Exception as exc:
+            logger.warning("reset not confirmed (%s)", type(exc).__name__)
+            audit("reset.failed")
+            return
+        if outcome is None:
+            audit("reset.unconfirmed")
+            return
+        if outcome.status != "committed":
+            audit("reset.refused")
+            return
+        data = outcome.data
+        entry.callback_saved = bool(
+            reason in CALLBACK_RESET_REASONS
+            and data.get("changed") is True
+            and data.get("handoff_status") == "requested"
+        )
+
+    async def frappe_reset_after_recovery(name: str) -> None:
+        """A recovery or a return to the AI for the current escalation: no further -on for it, and
+        the reset is written in a tracked task (the serial queue never waits for Frappe)."""
+        reason = name.partition(":")[2]
+        entry = escalations.current()
+        if entry is None:
+            audit("reset.no_escalation")
+            return
+        if reason not in RESET_REASONS:
+            audit("reset.unknown_reason")
+            return
+        if entry.reset_task is not None:
+            audit("reset.duplicate")
+            return
+        entry.closing = True  # P-154: the activation loop sends no further -on for this entry
+        entry.reset_task = track(_reset(entry, reason))
+
+    async def _mark(entry: EscalationEntry, reason: str) -> None:
+        try:
+            outcome = await keyed(
+                "call_notify.mark_unanswered",
+                {"ticket_id": entry.ticket_id, "reason": reason, "n": entry.n},
+                f"unanswered-{binding.call_key}-{entry.n}",
+            )
+        except Exception as exc:
+            logger.warning("unanswered mark not confirmed (%s)", type(exc).__name__)
+            audit("unanswered.failed")
+            return
+        if outcome is None:
+            audit("unanswered.unconfirmed")
+        elif outcome.status == "committed":
+            entry.marked = True
+        else:
+            audit("unanswered.refused")
+
+    async def frappe_mark_unanswered(name: str) -> None:
+        """T31 and T47: mark the current escalation unanswered (tracked, the finalizer waits)."""
+        del name
+        entry = escalations.current()
+        if entry is None:
+            audit("unanswered.no_escalation")
+            return
+        if entry.unanswered_task is not None:
+            return
+        entry.mark_reason = "unanswered"
+        entry.unanswered_task = track(_mark(entry, "unanswered"))
+
+    async def frappe_mark_unanswered_if_pending(name: str) -> None:
+        """The ended call: mark the current escalation unless a person joined it or it is marked.
+        Awaited by the finalizer, and it raises while unconfirmed so the finalizer retries it. It
+        reuses the key of an earlier mark (same payload), never a second payload on the key."""
+        del name
+        entry = escalations.current()
+        if entry is None or entry.joined or entry.marked:
+            return
+        pending = entry.unanswered_task
+        if pending is not None and not pending.done():
+            await asyncio.wait({pending})
+        if entry.marked:
+            return
+        reason = entry.mark_reason or "guest_left"
+        outcome = await trusted.call(
+            "call_notify.mark_unanswered",
+            {"ticket_id": entry.ticket_id, "reason": reason, "n": entry.n},
+            idempotency_key=f"unanswered-{binding.call_key}-{entry.n}",
+        )
+        if outcome.status == "committed":
+            entry.marked = True
+            return
+        if _unsettled(outcome):
+            raise RuntimeError("unanswered mark not confirmed")
+        audit("unanswered.refused")
+
+    async def _renotify(entry: EscalationEntry, epoch: int) -> None:
+        await supervisor.metadata_written(epoch, metadata_confirm_ms)  # sent even on timeout
+        try:
+            outcome = await keyed(
+                "call_notify.renotify",
+                {"ticket_id": entry.ticket_id, "n": entry.n, "epoch": epoch},
+                f"renotify-{binding.call_key}-{entry.n}",
+            )
+        except Exception as exc:
+            logger.warning("renotify not confirmed (%s)", type(exc).__name__)
+            audit("renotify.failed")
+            return
+        if outcome is None:
+            audit("renotify.unconfirmed")
+        elif outcome.status != "committed":
+            audit("renotify.refused")
+        elif outcome.data.get("changed") is not True:
+            audit("renotify.skipped")  # not_live: committed, never retried
+
+    async def frappe_renotify(name: str) -> None:
+        """T30: re-announce the current escalation once the epoch is written (tracked)."""
+        del name
+        entry = escalations.current()
+        if entry is None:
+            audit("renotify.no_escalation")
+            return
+        track(_renotify(entry, supervisor.machine.ctx.epoch))
+
     return {
         "frappe.call_live_set": call_live_set,
         "frappe.call_live_clear": call_live_clear,
+        "frappe.reset_after_recovery": frappe_reset_after_recovery,
+        "frappe.mark_unanswered": frappe_mark_unanswered,
+        "frappe.mark_unanswered_if_pending": frappe_mark_unanswered_if_pending,
+        "frappe.renotify": frappe_renotify,
         "ai.hold": ai_hold,
         "ai.release_hold": ai_release_hold,
         "ai.say": ai_say,
