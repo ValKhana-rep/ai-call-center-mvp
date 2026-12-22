@@ -262,36 +262,20 @@ def _card_windows(joined: str, joins: list[int]) -> list[tuple[int, int]]:
     return windows
 
 
-def _merge_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
-    """Overlapping matches become one span, of the kind that ranks highest, in order."""
-    merged: list[tuple[int, int, str]] = []
-    for start, end, kind in sorted(spans):
-        if merged and start < merged[-1][1]:
-            last_start, last_end, last_kind = merged[-1]
-            if _KIND_RANK.get(kind, 0) > _KIND_RANK.get(last_kind, 0):
-                last_kind = kind
-            merged[-1] = (last_start, max(last_end, end), last_kind)
-        else:
-            merged.append((start, end, kind))
-    return merged
-
-
-def redact_across(
+def _view_matches(
     texts: list[str],
+    view: list[int],
     codes: IssuedCodes,
     rules: frozenset[str],
-) -> tuple[list[str], dict[str, int]]:
-    """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
+) -> list[tuple[str, list[tuple[int, int, int]]]]:
+    """The sensitive runs of one view (the turns ``view``, in order), matched on the joined turns.
 
-    Each turn is taken without its edge punctuation and whitespace (``_TURN_EDGE``); the bodies
-    are joined with a turn break and matched with the ``rules`` ("code", "card", "number": the
-    issued codes, the Luhn-valid cards, the digit and spoken digit runs). A card or number match
-    is kept only when it contains a turn break: a match inside one turn is left to ``redact_text``,
-    which sees the whole turn. Each kept match is replaced in the turn body it falls in, the edge
-    punctuation stays, and each match is counted once. Pure.
+    Each turn is taken without its edge punctuation and whitespace (``_TURN_EDGE``) and the bodies
+    are joined with a turn break. A card or number match is kept only when it contains a turn
+    break: a match inside one turn is left to ``redact_text``, which sees the whole turn. Returns
+    each match as its kind and its (turn, start, end) ranges in the original turn texts.
     """
-    bodies = [text.strip(_TURN_EDGE) for text in texts]
-    leads = [len(text) - len(text.lstrip(_TURN_EDGE)) for text in texts]
+    bodies = [texts[turn].strip(_TURN_EDGE) for turn in view]
     starts: list[int] = []
     position = 0
     for body in bodies:
@@ -311,27 +295,74 @@ def redact_across(
             for match in pattern.finditer(joined):
                 if _crosses(match.start(), match.end(), joins):
                     spans.append((match.start(), match.end(), "number"))
-    merged = _merge_spans(spans)
+    leads = [len(texts[turn]) - len(texts[turn].lstrip(_TURN_EDGE)) for turn in view]
+    matches: list[tuple[str, list[tuple[int, int, int]]]] = []
+    for span_start, span_end, kind in spans:
+        ranges: list[tuple[int, int, int]] = []
+        for turn, body, lead, start in zip(view, bodies, leads, starts, strict=True):
+            lo, hi = max(span_start, start), min(span_end, start + len(body))
+            if lo < hi:
+                ranges.append((turn, lead + lo - start, lead + hi - start))
+        matches.append((kind, ranges))
+    return matches
+
+
+def redact_across(
+    texts: list[str],
+    views: list[list[int]],
+    codes: IssuedCodes,
+    rules: frozenset[str],
+) -> tuple[list[str], dict[str, int]]:
+    """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
+
+    Every view (a list of turn positions) is matched with the ``rules`` ("code", "card", "number":
+    the issued codes, the Luhn-valid cards, the digit and spoken digit runs) on the original texts,
+    before anything is masked. In each turn the overlapping and adjacent ranges of all matches are
+    merged and replaced once. Matches that share a merged range are one run: it is counted once,
+    with the kind that ranks highest. Pure.
+    """
+    matches = [match for view in views for match in _view_matches(texts, view, codes, rules)]
+    parent = list(range(len(matches)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    ranges: list[list[tuple[int, int, int]]] = [[] for _ in texts]
+    for index, (_, parts) in enumerate(matches):
+        for turn, lo, hi in parts:
+            ranges[turn].append((lo, hi, index))
+    blocks: list[list[tuple[int, int, int]]] = []  # (start, end, a match) per turn
+    for found in ranges:
+        merged: list[tuple[int, int, int]] = []
+        for lo, hi, index in sorted(found):
+            if merged and lo <= merged[-1][1]:
+                start, end, first = merged[-1]
+                parent[root(index)] = root(first)
+                merged[-1] = (start, max(end, hi), first)
+            else:
+                merged.append((lo, hi, index))
+        blocks.append(merged)
+    kinds: dict[int, str] = {}
+    for index, (kind, _) in enumerate(matches):
+        run = root(index)
+        if run not in kinds or _KIND_RANK[kind] > _KIND_RANK[kinds[run]]:
+            kinds[run] = kind
     counts: dict[str, int] = {}
-    for _, _, kind in merged:
+    for kind in kinds.values():
         counts[kind] = counts.get(kind, 0) + 1
     redacted: list[str] = []
-    for text, body, lead, start in zip(texts, bodies, leads, starts, strict=True):
-        if not body:
-            redacted.append(text)
-            continue
-        end = start + len(body)
+    for text, turn_blocks in zip(texts, blocks, strict=True):
         pieces: list[str] = []
         cursor = 0
-        for span_start, span_end, kind in merged:
-            lo, hi = max(span_start, start), min(span_end, end)
-            if lo >= hi:
-                continue
-            pieces.append(body[cursor : lo - start])
-            pieces.append(PLACEHOLDER.format(kind=kind))
-            cursor = hi - start
-        pieces.append(body[cursor:])
-        redacted.append(text[:lead] + "".join(pieces) + text[lead + len(body) :])
+        for lo, hi, index in turn_blocks:
+            pieces.append(text[cursor:lo])
+            pieces.append(PLACEHOLDER.format(kind=kinds[root(index)]))
+            cursor = hi
+        pieces.append(text[cursor:])
+        redacted.append("".join(pieces))
     return redacted, counts
 
 
@@ -459,22 +490,19 @@ class CallTranscript:
             segments.append(segment)
         # The speech turns in call order (markers and staff intervals are not speech and do not
         # separate them). A sensitive run can be split across turns, so the issued codes, the
-        # cards and the digit runs that cross a turn break are matched over the joined turns
-        # first: all of them, then the guest's turns alone and the receptionist's turns alone (a
-        # turn of the other speaker between two halves does not stop the join). Then each turn is
-        # redacted on its own. Masking inside a turn only adds placeholders, which are not digits,
-        # so no digit run can newly cross a break.
+        # cards and the digit runs that cross a turn break are matched over the joined turns:
+        # all of them, the guest's turns alone and the receptionist's turns alone (a turn of the
+        # other speaker between two halves does not stop the join). A masked part is no longer
+        # visible to a later match, so all three views are matched on the original texts and
+        # replaced once. Then each turn is redacted on its own.
         texts = [segments[index]["text"] for index in speech]
-        kinds = [segments[index]["kind"] for index in speech]
-        texts, found = redact_across(texts, codes, _CROSS_RULES)
+        views = [list(range(len(speech)))]
+        views += [
+            [position for position, index in enumerate(speech) if segments[index]["kind"] == kind]
+            for kind in ("guest", "ai")
+        ]
+        texts, found = redact_across(texts, views, codes, _CROSS_RULES)
         _add_counts(counts, found)
-        for kind in ("guest", "ai"):
-            where = [position for position, name in enumerate(kinds) if name == kind]
-            speech_part = [texts[position] for position in where]
-            part, found = redact_across(speech_part, codes, _CROSS_RULES)
-            _add_counts(counts, found)
-            for position, text in zip(where, part, strict=True):
-                texts[position] = text
         for position, text in enumerate(texts):
             redacted, found = redact_text(text, codes)
             texts[position] = redacted
