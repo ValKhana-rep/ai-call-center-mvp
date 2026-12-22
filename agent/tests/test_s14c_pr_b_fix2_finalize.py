@@ -11,10 +11,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
-from receptionist.call_wiring import settle_escalations
 from tests.test_s14c_pr_b_fix2_recovery import SET_LIVE, TICKET, Rig
-from tests.test_s14c_pr_b_round1 import CALL_KEY, committed, unknown
-from tests.test_supervisor import settle
+from tests.test_s14c_pr_b_round1 import committed, unknown
+from tests.test_supervisor import CALL_KEY, settle
 
 RESET = "handoff.reset_after_recovery"
 RESET_HEAD = "frappe.reset_after_recovery"
@@ -37,7 +36,9 @@ async def _until(predicate: Callable[[], bool], tries: int = 400) -> None:
 
 async def test_frappe_returns_late_in_the_window_and_the_reset_commits_before_end_session() -> None:
     release = asyncio.Event()
+    saved = committed(RESET, changed=True, handoff_status="requested")
     rig = Rig(
+        routes={RESET: [saved]},
         finalize_window_ms=600,
         settle_before_end=True,
         hold=release,

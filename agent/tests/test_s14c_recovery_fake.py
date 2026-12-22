@@ -13,7 +13,12 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
-from receptionist.call_wiring import CurrentSession, EscalationMap, build_effects
+from receptionist.call_wiring import (
+    CurrentSession,
+    EscalationMap,
+    build_effects,
+    settle_escalations,
+)
 from receptionist.config import ApiCredential
 from receptionist.contract import CallOutcome
 from receptionist.keepalive import SilenceKeepalive
@@ -244,6 +249,8 @@ async def test_while_the_reset_is_unconfirmed_the_escalation_stays_joinable_and_
         await _activated(call, ports, escalations)
         supervisor.close_admissions()
         await ports.effect(RESET)
+        # The finalize window closes (20 ms here): the in-flight reset gives up, unconfirmed.
+        await settle_escalations(escalations, 20)
         await settled(escalations)
         assert "reset" in trusted.log
         still = await join_refused(site, ticket)

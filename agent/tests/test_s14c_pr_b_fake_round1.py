@@ -377,7 +377,6 @@ async def test_window_the_caller_recovery_proceeds_undisturbed(
         window = await _window(site, call, holder)
         site.method_errors[RESET_FULL] = "unavailable"  # Frappe is still down
         await _to_recovery(window.sup, window.ports)
-        await settle()
         assert window.sup.machine.state == "ai_recovery"
         assert "ai.release_hold" in window.ports.effects
         assert "frappe.reset_after_recovery:unanswered" in window.ports.effects

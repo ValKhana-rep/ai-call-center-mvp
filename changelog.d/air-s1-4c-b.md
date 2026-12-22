@@ -23,7 +23,10 @@
   Frappe request (the warm path runs under one lock per call); an escalation that was already reset is
   no longer marked `guest_left` at the end of the call; a callback line that waited for its record
   speaks nothing if the floor or the state moved; the finalizer's settle of an in-flight reset or mark
-  takes at most half of the remaining window, so the later writes keep retries.
+  is run immediately before `end_session` with the whole remaining window (fix round 2).
+- Fix round 2: a recovery before the transfer finishes. The hold release of T31 and T61 raises
+  `recovery.ready` once it is done (`recovery.failed` when it fails), so the call reaches ai_active and
+  speaks its recovery line; before this, the call stayed in `ai_recovery`.
 - Known window (L-60): while Frappe is unreachable at the T31 recovery, a staff member holding a grant
   from before the recovery is refused by the worker (403 `refused` on the staff page) and the reset
   waits for Frappe. See agent/README.md.

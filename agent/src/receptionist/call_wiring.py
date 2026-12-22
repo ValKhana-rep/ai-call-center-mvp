@@ -211,6 +211,10 @@ class EscalationMap:
     def __init__(self) -> None:
         self._entries: list[EscalationEntry] = []
         self._current: EscalationEntry | None = None
+        # The loop time at which the finalizer stops waiting for in-flight resets and marks (set
+        # by settle_escalations, at the end of the call). None while the call is live: a reset
+        # or mark is then retried until it is confirmed, so it never gives up before the window.
+        self.until: float | None = None
 
     def record(self, ticket_id: str, n: int) -> EscalationEntry:
         entry = EscalationEntry(ticket_id=ticket_id, n=n)
@@ -594,10 +598,15 @@ async def _noop() -> None:
 
 async def settle_escalations(escalations: EscalationMap, timeout_ms: int) -> None:
     """The finalizer's wait before ``end_session``: an in-flight reset or unanswered mark is settled
-    (confirmed, refused or out of budget) first, so it cannot strand a callback. Bounded."""
+    (confirmed, refused or out of budget) first, so it cannot strand a callback. The budget is the
+    remaining finalize window; in-flight writes stop retrying when it ends."""
+    budget = max(timeout_ms, 0) / 1000
+    loop = asyncio.get_running_loop()
+    if escalations.until is None:
+        escalations.until = loop.time() + budget
     tasks = escalations.pending_tasks()
     if tasks:
-        await asyncio.wait(tasks, timeout=max(timeout_ms, 0) / 1000)
+        await asyncio.wait(tasks, timeout=budget)
 
 
 def build_effects(
@@ -771,11 +780,13 @@ def build_effects(
         task.add_done_callback(activations.discard)
         return task
 
-    async def keyed(method: str, params: dict[str, Any], key: str) -> Any:
+    async def keyed(
+        method: str, params: dict[str, Any], key: str, until: Callable[[], float | None]
+    ) -> Any:
         """One keyed write, retried with the same key until it settles (a committed answer or a
-        terminal refusal) or its budget (the finalize window) ends. None when it never settled."""
+        terminal refusal) or ``until`` (a loop time; None: no bound yet) is reached. None when it
+        never settled."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + window_ms / 1000
         delay, cap = retry_ms
         while True:
             try:
@@ -785,7 +796,8 @@ def build_effects(
                 outcome = None
             if outcome is not None and not _unsettled(outcome):
                 return outcome
-            if loop.time() + delay / 1000 >= deadline:
+            limit = until()
+            if limit is not None and loop.time() + delay / 1000 >= limit:
                 return None
             await asyncio.sleep(delay / 1000)
             delay = min(delay * 2, cap)
@@ -796,6 +808,7 @@ def build_effects(
                 "handoff.reset_after_recovery",
                 {"ticket_id": entry.ticket_id, "n": entry.n, "reason": reason},
                 f"reset-{binding.call_key}-{entry.n}",
+                lambda: escalations.until,
             )
         except Exception as exc:
             logger.warning("reset not confirmed (%s)", type(exc).__name__)
@@ -837,6 +850,7 @@ def build_effects(
                 "call_notify.mark_unanswered",
                 {"ticket_id": entry.ticket_id, "reason": reason, "n": entry.n},
                 f"unanswered-{binding.call_key}-{entry.n}",
+                lambda: escalations.until,
             )
         except Exception as exc:
             logger.warning("unanswered mark not confirmed (%s)", type(exc).__name__)
@@ -876,7 +890,9 @@ def build_effects(
             return
         pending = entry.unanswered_task
         if pending is not None and not pending.done():
-            await asyncio.wait({pending})
+            # The in-flight mark is settled by the finalizer's settle, before end_session, with the
+            # whole window: waiting for it here would hold back the later final writes.
+            return
         if entry.marked:
             return
         reason = entry.mark_reason or "guest_left"
@@ -894,11 +910,13 @@ def build_effects(
 
     async def _renotify(entry: EscalationEntry, epoch: int) -> None:
         await supervisor.metadata_written(epoch, metadata_confirm_ms)  # sent even on timeout
+        window_end = asyncio.get_running_loop().time() + window_ms / 1000
         try:
             outcome = await keyed(
                 "call_notify.renotify",
                 {"ticket_id": entry.ticket_id, "n": entry.n, "epoch": epoch},
                 f"renotify-{binding.call_key}-{entry.n}",
+                lambda: window_end,
             )
         except Exception as exc:
             logger.warning("renotify not confirmed (%s)", type(exc).__name__)

@@ -26,12 +26,17 @@ from receptionist.call_wiring import (
     settle_escalations,
 )
 from receptionist.keepalive import SilenceKeepalive
-from receptionist.say_lines import LineSpeaker
+from receptionist.say_lines import (
+    RECOVERY_INSTRUCTIONS,
+    RECOVERY_TAIL,
+    RECOVERY_UNANSWERED_TWIN,
+    LineSpeaker,
+)
 from receptionist.supervisor import CallSupervisor
 from tests.test_call_live import Wired
-from tests.test_s14c_pr_b_round1 import CALL_KEY, Router, committed
+from tests.test_s14c_pr_b_round1 import Router, committed
 from tests.test_say_lines import Harness
-from tests.test_supervisor import GUEST, STAFF, FakePorts, _connected, settle
+from tests.test_supervisor import CALL_KEY, GUEST, STAFF, _connected, settle
 
 TICKET = "ticket-live-0001"
 TICKET2 = "ticket-live-0002"
@@ -118,11 +123,13 @@ class Rig:
     async def warm(self, ticket: str, n: int) -> None:
         await self.gate.escalated(ticket, n, 1)
 
-    async def advance_until(self, state: str) -> None:
-        """Fire the call's own timers in order until ``state`` is reached (no real time passes)."""
+    async def advance_until(self, state: str, *, settle_after: bool = True) -> None:
+        """Fire the call's own timers in order until ``state`` is reached (no real time passes).
+        With ``settle_after`` false the step's spawned tasks have not run when this returns."""
         for _ in range(12):
             if self.sup.machine.state == state:
-                await settle()
+                if settle_after:
+                    await settle()
                 return
             nxt = self.sup.machine.next_deadline()
             assert nxt is not None, "no timer is armed"
@@ -145,7 +152,7 @@ class Rig:
 async def _reach_t31(rig: Rig, ticket: str = TICKET, n: int = 1) -> None:
     await rig.connect()
     await rig.warm(ticket, n)
-    await rig.advance_until(AI_RECOVERY)
+    await rig.advance_until(AI_RECOVERY, settle_after=False)
 
 
 async def test_t31_releases_the_hold_then_reaches_ai_active_with_one_recovery_line() -> None:
@@ -153,13 +160,13 @@ async def test_t31_releases_the_hold_then_reaches_ai_active_with_one_recovery_li
     await _reach_t31(rig)
     await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
     assert rig.spoken.count(RECOVERY_LINE) == 1
-    assert rig.audits.count("ai.recovered") == 1
+    assert rig.ports.audits.count("ai.recovered") == 1
     assert rig.sup.machine.ctx.floor == cc.FLOOR_AI
     # A release outside recovery (the call is live again) raises nothing and speaks nothing.
     await rig.sup._run_effect(RELEASE)
     await settle()
     assert rig.spoken.count(RECOVERY_LINE) == 1
-    assert rig.audits.count("ai.recovered") == 1
+    assert rig.ports.audits.count("ai.recovered") == 1
     assert rig.sup.machine.state == cc.STATE_AI_ACTIVE
 
 
@@ -170,21 +177,21 @@ async def test_t47_with_the_floor_check_open_waits_for_t61_then_reaches_t62() ->
     await rig.admit_and_join_staff()
     await settle()  # the AI floor check of T22 is answered and the staff holds the floor (T40)
     assert rig.sup.machine.state == cc.STATE_STAFF_ADMITTING
-    await rig.advance_until(AI_RECOVERY)
+    await rig.advance_until(AI_RECOVERY, settle_after=False)
     # The staff check of T47 is open at this point: no release, no ready, no speech yet.
     assert rig.sup.machine.ctx.verify == "staff"
     assert RELEASE not in rig.ports.effects
     assert "ai.session_close" not in rig.ports.effects
     await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
     assert rig.spoken.count(RECOVERY_LINE) == 1
-    assert rig.audits.count("ai.recovered") == 1
-    assert "recovery.refused_unverified" not in rig.audits
+    assert rig.ports.audits.count("ai.recovered") == 1
+    assert "recovery.refused_unverified" not in rig.ports.audits
 
 
 async def test_t31_with_a_callback_promise_uses_the_promise_or_the_no_promise_line(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rig = Rig()
+    rig = Rig(routes={RESET: [committed(RESET, changed=True, handoff_status="requested")]})
     await _reach_t31(rig)
     await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
     # The reset of T31 committed with the callback record saved: the promise holds only for a
@@ -204,7 +211,8 @@ async def test_t31_with_a_callback_promise_uses_the_promise_or_the_no_promise_li
     await speaker_n(RECOVERY_LINE)
     await settle()
     twin_text = harness.session.replies[-1]["instructions"]
-    assert promise_text != twin_text
+    assert promise_text == RECOVERY_INSTRUCTIONS["unanswered"] + RECOVERY_TAIL  # the promise text
+    assert twin_text == RECOVERY_UNANSWERED_TWIN + RECOVERY_TAIL  # the no-promise twin
 
 
 async def test_t31_recovery_is_not_raised_for_an_ended_call() -> None:
@@ -215,7 +223,7 @@ async def test_t31_recovery_is_not_raised_for_an_ended_call() -> None:
     await settle()
     assert rig.sup.machine.ended is True
     assert RECOVERY_LINE not in rig.spoken
-    assert "ai.recovered" not in rig.audits
+    assert "ai.recovered" not in rig.ports.audits
 
 
 async def test_release_failure_never_claims_ready_and_takes_the_recovery_failed_path() -> None:
@@ -227,9 +235,9 @@ async def test_release_failure_never_claims_ready_and_takes_the_recovery_failed_
     rig.ports.handlers[RELEASE] = failing
     await _reach_t31(rig)
     await settle()
-    assert "effect.failed" in rig.audits
+    assert "effect.failed" in rig.ports.audits
     # recovery.failed: T64 (retry_left) starts a recovery session; only that start raises ready.
-    assert "recovery.retry" in rig.audits
+    assert "recovery.retry" in rig.ports.audits
     await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
     assert rig.spoken.count(RECOVERY_LINE) == 1
 
@@ -247,6 +255,7 @@ async def test_a_second_warm_transfer_after_recovery_uses_its_own_n() -> None:
     await rig.until_settled(lambda: any(k == ON_2 for _, _, k in rig.trusted.calls))
     live_calls = [(p, k) for m, p, k in rig.trusted.calls if m == SET_LIVE]
     on_keys = [k for _, k in live_calls if k and k.endswith("-on")]
-    assert on_keys.count(ON_1) == 1 and on_keys.count(ON_2) == 1
+    assert ON_1 not in on_keys  # the first escalation was closed by its reset: no -on for it
+    assert on_keys.count(ON_2) == 1
     second = [p for p, k in live_calls if k == ON_2]
     assert second == [{"ticket_id": TICKET2, "live": True, "n": 2, "epoch": second[0]["epoch"]}]

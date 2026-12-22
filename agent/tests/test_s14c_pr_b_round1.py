@@ -270,9 +270,7 @@ async def test_if_pending_still_finishes_an_unconfirmed_t31_mark_with_the_same_k
     assert all(key == f"unanswered-{CALL_KEY}-1" for _, key in marks)
 
 
-async def test_if_pending_does_not_wait_for_an_inflight_t31_mark_or_send_a_second_payload() -> (
-    None
-):
+async def test_if_pending_does_not_wait_for_an_inflight_t31_mark() -> None:
     escalations = EscalationMap()
     escalations.record(TICKET, 1)
     hold = asyncio.Event()

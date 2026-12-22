@@ -100,6 +100,9 @@ class CallSupervisor:
         self._lock = asyncio.Lock()
         self._ai: AISession | None = None
         self._recovery_seq = 0
+        # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
+        self._release_seq = 0
+        self._release_token: int | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
@@ -171,10 +174,15 @@ class CallSupervisor:
         """A public event stamped with the call clock (the worker's lifecycle and line callers)."""
         return self._event(name, **fields)
 
-    async def submit(self, event: Event | None = None) -> Transition | Refused | None:
+    async def submit(
+        self, event: Event | None = None, *, when: Callable[[], bool] | None = None
+    ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
-        task; the lock keeps one transition at a time."""
+        task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
+        is false the input is dropped (nothing changes)."""
         async with self._lock:
+            if when is not None and not when():
+                return None
             now = event.at_ms if event is not None else self._ports.now_ms()
             await self._advance_timers(now)
             result: Transition | Refused | None = None
@@ -305,6 +313,8 @@ class CallSupervisor:
         elif effect == cc.EFFECT_ABANDON_FINALIZATION:
             if self._finalizer is not None:
                 self._finalizer.cancel()
+        elif effect == cc.EFFECT_AI_RELEASE_HOLD:
+            await self._release_hold()
         elif head == "worker.refuse_admissions":
             self._admissions_closed_at = self._machine.ctx.escalations
         elif head == "job.shutdown":
@@ -328,19 +338,25 @@ class CallSupervisor:
         """Run the final writes and the end session in order, each retried until it is confirmed
         or the finalize window closes, then report finalization.done. A write that is not
         confirmed is logged and audited by name only."""
-        if self._before_finalize is not None:
-            try:
-                # At most half of the window: the later writes keep the other half for their own
-                # retries (a settle that used the whole window left each of them one attempt).
-                budget = max(deadline - self._ports.now_ms(), 0) // 2
-                await self._before_finalize(budget)
-            except Exception as exc:
-                logger.warning("finalization pre-write wait failed (%s)", type(exc).__name__)
+        settled = False
         for effect in rest:
+            if effect in cc.EFFECTS_END_SESSION and not settled:
+                # The in-flight resets and marks settle here, after the other final writes, with
+                # the whole remaining window: end_session must not run while one can be retried.
+                settled = True
+                await self._settle_before_end(deadline)
             if not await self._write_until_confirmed(effect, deadline):
                 logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])
                 self._ports.audit("finalization.write_lost")
         await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+
+    async def _settle_before_end(self, deadline: int) -> None:
+        if self._before_finalize is None:
+            return
+        try:
+            await self._before_finalize(max(deadline - self._ports.now_ms(), 0))
+        except Exception as exc:
+            logger.warning("finalization pre-write wait failed (%s)", type(exc).__name__)
 
     async def _write_until_confirmed(self, effect: str, deadline: int) -> bool:
         """Try the effect; while the window is open, try again after a growing pause. Every
@@ -390,6 +406,37 @@ class CallSupervisor:
     def attach_ai_session(self, session: AISession) -> None:
         """Adopt the first session (started by the entrypoint) so it is closed on transfer."""
         self._ai = session
+
+    async def _release_hold(self) -> None:
+        """ai.release_hold (T31, T61). The release runs in the serial step; the recovery signal
+        is a spawned task (awaiting submit here would deadlock). A release that fails signals
+        recovery.failed instead, never recovery.ready."""
+        self._release_seq += 1
+        token = self._release_seq
+        self._release_token = token
+        try:
+            await self._ports.effect(cc.EFFECT_AI_RELEASE_HOLD)
+        except Exception as exc:
+            logger.warning("hold release failed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
+            self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
+            return
+        self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
+
+    async def _signal_recovery(self, name: str, token: int) -> None:
+        await self.submit(self._event(name), when=lambda: self._claim_release(token))
+
+    def _claim_release(self, token: int) -> bool:
+        """Read inside the lock. The signal of ``token`` is owed only while it is the latest
+        release, the call is in a recovery state (not ended, not moved on), and no silence check
+        is open (an open check is answered first; T61 then releases again). It is consumed here,
+        so a release is signalled once."""
+        if self._release_token != token or self._machine.ended:
+            return False
+        if self._machine.state not in cc.RECOVERY_STATES or self._machine.ctx.verify != "none":
+            return False
+        self._release_token = None
+        return True
 
     async def _start_recovery_session(self) -> None:
         self._recovery_seq += 1
