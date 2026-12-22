@@ -83,18 +83,27 @@ What `agent/lane/test_ah04_lane.py` does, in order:
   `Idempotency-Key`. Every send is recorded as (path, key).
 - Scenario steps:
   1. `runtime.start()`.
-  2. Caller turn: the verification request with the seeded email. `verify_customer` runs, the trusted
-     runtime enters `verified`.
+  2. Caller turn: the verification request with the seeded email. `verify_customer` runs and starts the
+     challenge. The code is not entered (BL-01): see "Not run" below.
   3. `find_slots` for the service `sunrise-sound-bath` on a weekday two calendar days ahead in the
      business time zone (`America/Jamaica`). A weekend date moves to Monday.
-  4. `propose_booking` with action `book` for the first slot. It must return `committed`.
+  4. Only with a verified caller (currently not run): `propose_booking` with action `book` for the first
+     slot. It must return `committed`.
   5. The harness directly approves the pending confirmation. Browser UI is outside this check.
   6. `book` for that slot. It must return `committed`.
-  7. The call is closed. Read-back then runs as Administrator.
+  7. The call is closed. Read-back then runs as Administrator. `session.count` and `call_log.count` run
+     whether or not the call booked.
+- Not run: `verify.entered`, `propose.committed`, `booking.committed`, `book.retry_same_key`,
+  `appointment.count`, `appointment.status`, `appointment.operation` and `event.duration` need a verified
+  caller. The code is only in the simulated test inbox, which serves a person holding `AI Test Inbox` and
+  refuses Administrator and the AI principals, so no identity the lane holds can read it. Reason recorded:
+  `verification code read needs a test-inbox identity, parked by the owner`. Do not add a role,
+  credential or other read path to make them run.
 - Checks (the verdict's `id` values): `seed.contact`, `seed.time_zone`, `session.started`,
   `verify.entered`, `find.slot_found`, `find.timezone`, `propose.committed`, `booking.committed`,
   `book.retry_same_key`, `appointment.count`, `appointment.status`, `appointment.operation`,
-  `event.duration`, `session.count`, `call_log.count`. All 15 must be present and ok for PASS on the full scenario. A docs-only no-op records no checks.
+  `event.duration`, `session.count`, `call_log.count`. All 15 must be present, each ok or `not_run`, for
+  PASS on the full scenario. A PASS does not cover the `not_run` checks. A docs-only no-op records no checks.
   The meaning of each is in `features/spa-booking.md`.
 - The first failed check ID is kept as `first_failure`. Use `incomplete` only when checks are missing
   and no failure was recorded. `LaneEnvError` (for example a missing environment variable, or a
@@ -109,7 +118,8 @@ calls. The lane itself must run on the CI job or on a Linux host that has the be
 ## Evidence
 
 - `lane-verdict.json` has schema `acc-lane-verdict/1` and scenario `AH-04-lane`. It holds `verdict`
-  (PASS or FAIL), `first_failure`, `checks` (sorted by `id`, each with `ok`, `expected`, `observed`)
+  (PASS or FAIL), `first_failure`, `checks` (sorted by `id`, each with `ok`, `expected`, `observed`;
+  `ok` is true, false or `"not_run"`, with the reason in `observed`)
   and the reserved `exit_map` (0 PASS; 1, 4, 5, 6 FAIL). It has no timestamps and no record names,
   and is written with sorted keys, so the same outcome gives the same bytes.
 - The scenario writes it from a `finally` block. On a docs-only no-op, the workflow writes the fixed
