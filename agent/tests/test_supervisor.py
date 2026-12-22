@@ -431,6 +431,39 @@ async def test_late_recovery_session_closed_after_retry() -> None:
     assert sup.machine.state == cc.STATE_AI_ACTIVE
 
 
+async def test_stale_late_session_leaves_a_pending_retry_published() -> None:
+    class BothGatedPorts(GatedPorts):
+        """The retry waits on its own gate, so two recovery starts overlap."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.retry_gate = asyncio.Event()
+
+        async def start_ai_session(self) -> FakeSession:
+            session = await super().start_ai_session()
+            if len(self.starts) == 2 and session is self.starts[1]:
+                await self.retry_gate.wait()
+            return session
+
+    ports = BothGatedPorts()
+    sup = _supervisor(ports)
+    await _recovering(sup, ports)
+    ports.now = 30 * SECOND + 10 * SECOND + 1  # T66: recovery_start expires, the retry starts
+    await sup.submit(None)
+    await settle()
+    assert len(ports.starts) == 2 and sup.ai_session is None  # both starts are in flight
+    unpublished_before = ports.unpublished
+    ports.gate.set()  # the stale start finishes while the retry is still pending
+    await settle()
+    assert "recovery.late_session_closed" in ports.audits
+    # The track on the room may already be the retry's: the stale start must not unpublish it.
+    assert ports.unpublished == unpublished_before
+    ports.retry_gate.set()
+    await settle()
+    assert sup.ai_session is ports.starts[1]
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+
+
 async def test_recovery_session_after_end_closed() -> None:
     ports = GatedPorts()
     sup = _supervisor(ports)
