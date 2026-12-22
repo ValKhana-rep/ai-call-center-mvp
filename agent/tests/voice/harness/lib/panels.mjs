@@ -130,20 +130,25 @@ export function createPanelMonitor({ page, kind, role, log }) {
     }
     consumed = all.length;
   };
-  const tick = () => serial(async () => {
+  const poll = (sample) => serial(async () => {
     current = await page.evaluate(readPanelState, kind);
-    logNew(await page.evaluate(readRecorded, false));
+    logNew(await page.evaluate(readRecorded, sample));
   });
-  timer = setInterval(() => { tick(); }, 250);
+  let polling = false; // a due poll is dropped while one runs, so a slow page builds no backlog for the flush to wait for
+  timer = setInterval(() => {
+    if (polling) return;
+    polling = true;
+    poll(false).then(() => { polling = false; });
+  }, 250);
   return {
     current: () => current,
     history: async (fromIdx = 0) => {
       const all = await page.evaluate(() => window.__accStates || []);
       return all.slice(fromIdx);
     },
-    // Samples the panels once more and logs whatever the page recorded since the last log (call before stop, so the last
+    // Refreshes current(), samples the panels once more and logs whatever the page recorded since the last log (call before stop, so the last
     // transition is kept even when the 50 ms interval has not reached it).
-    flush: () => serial(async () => { logNew(await page.evaluate(readRecorded, true)); }),
+    flush: () => poll(true),
     stop: () => { if (timer) clearInterval(timer); timer = null; },
   };
 }

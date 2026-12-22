@@ -140,3 +140,26 @@ test("flush on a page without the recorder logs nothing and does not throw", asy
   monitor.stop();
   assert.deepEqual(events, []);
 });
+
+test("flush refreshes current(), which run-call.mjs reads next to decide on Hang up", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const p = fakePage();
+  const { monitor } = monitorFor(p, "wren", "guest");
+  p.panel.dataset.callState = "ended"; // no poll has run yet
+  await monitor.flush();
+  monitor.stop();
+  assert.equal(monitor.current()?.state, "ended");
+});
+
+test("polls do not pile up on a slow page: a flush waits for one running poll at most", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let calls = 0;
+  const p = fakePage({ delay: () => { calls += 1; return 3; } });
+  const { monitor, states } = monitorFor(p, "wren", "guest");
+  p.panel.dataset.callState = "ended";
+  for (let i = 0; i < 20; i++) t.mock.timers.tick(250); // 20 polls are due while the first has not answered
+  await monitor.flush();
+  monitor.stop();
+  assert.deepEqual(states(), ["ended"]);
+  assert.ok(calls <= 4, `page calls: ${calls}`);
+});
