@@ -143,7 +143,7 @@ def _require_flow_request() -> None:
 
 def _next_appointment(erp: str) -> tuple[str | None, str | None]:
 	"""§2.1 step 5 (B1): the single soonest open appointment of the verified customer ``erp``. Its only key is the
-	``erp`` from step 4; the fields read are ``scheduled_time`` and ``ai_service_code`` only."""
+	``erp`` from step 4; the fields read are ``scheduled_time`` and the two treatment codes only."""
 	rows = frappe.db.get_all(
 		booking.APPOINTMENT,
 		filters=[
@@ -152,13 +152,14 @@ def _next_appointment(erp: str) -> tuple[str | None, str | None]:
 			["status", "=", "Open"],
 			["scheduled_time", ">", now_datetime()],
 		],
-		fields=["scheduled_time", "ai_service_code"],
+		fields=["scheduled_time", "ai_service_code", "staff_service_code"],
 		order_by="scheduled_time asc",
 		limit=1,
 	)
 	if not rows:
 		return None, None
-	return rfc3339(rows[0].scheduled_time), rows[0].ai_service_code
+	code = booking.reported_code(rows[0].ai_service_code, rows[0].staff_service_code)
+	return rfc3339(rows[0].scheduled_time), code
 
 
 def ticket_context_read(ticket_id: str) -> dict[str, Any]:
