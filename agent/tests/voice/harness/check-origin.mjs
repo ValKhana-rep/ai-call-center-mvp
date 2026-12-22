@@ -6,7 +6,7 @@ import { loadNamedKeys } from "./lib/env.mjs";
 
 const envFile = process.argv[2] || process.env.ACC_VOICE_ENV_FILE;
 if (!envFile) { console.log("usage: node check-origin.mjs <absolute path to env file> (or set ACC_VOICE_ENV_FILE)"); process.exit(2); }
-const HARNESS_STAFF_ORIGIN = "http://127.0.0.1:5173"; // the origin the harness serves demo/ from
+const HARNESS_STAFF_ORIGIN = "http://127.0.0.1:5173"; // legacy staff origin: the harness no longer serves demo/ (S2-10b); MATCH check only
 
 const env = {};
 const { loaded, empty } = loadNamedKeys(envFile, env, ["HANDOFF_STAFF_ORIGIN"]);
