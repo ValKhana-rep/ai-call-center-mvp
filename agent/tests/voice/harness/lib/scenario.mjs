@@ -12,16 +12,16 @@ export function loadScenario(path, wavDir) {
   throw new Error(`scenario ${path} invalid: legacy scenarios are retired; only ui: wren (AH-01..AH-08) runs`);
 }
 
-// Live runs refuse any speak step whose WAV is flagged as a placeholder (step 9 until regenerated
-// from the run manifest) and any WAV whose hash no longer matches the manifest.
+// Live runs refuse any speak or speak_over step whose WAV is flagged as a placeholder (placeholder: true in manifest.json)
+// and any WAV whose hash no longer matches its pinned sha256 in the manifest.
 // WAVs whose spoken content depends on the call date. Each must be bound to the run params it was made from.
 export const DATED_WAVS = new Set(["step09_booking_request.wav"]);
 const RUN_PARAMS_PREFIX = "run-params:";
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 
 // Also run before any reservation. A dated WAV is accepted only when the manifest records the sha256 of the
-// run-params file it was generated from (run_params_sha256, written by gen_wavs.ps1 -UpdateManifest) and that
-// file on disk still hashes to it. Editing the date after regeneration therefore refuses the live run.
+// run-params file it was generated from (run_params_sha256; nothing in this repo writes it today, so a dated WAV
+// without it is refused) and that file on disk still hashes to it. Editing the date after regeneration therefore refuses the live run.
 // The bound weekday_date must also sit inside the booking window at the time of the live run: a hash that
 // still matches does not keep an old date alive (see assertBookingWindow). `now` is injectable for the tests.
 export function assertLiveWavs(doc, wavDir, now = new Date()) {
@@ -57,9 +57,9 @@ export function assertLiveWavs(doc, wavDir, now = new Date()) {
   }
 }
 
-// The booking window the step 9 WAV is generated for: 1 to 14 calendar days ahead of today, counted in the
-// harness's time zone (America/Jamaica, the same zone the caller browser uses). gen_wavs.ps1 enforces the same
-// window when it writes the WAV; this check repeats it at live preflight so an old WAV cannot go out unchanged.
+// The booking window a dated WAV is generated for: 1 to 14 calendar days ahead of today, counted in the
+// harness's time zone (America/Jamaica, the same zone the caller browser uses). A dated-clip generator (none in this repo
+// today) must enforce the same window when it writes the WAV; this check repeats it at live preflight so an old WAV cannot go out unchanged.
 export const BOOKING_WINDOW = Object.freeze({ minDaysAhead: 1, maxDaysAhead: 14, timeZone: "America/Jamaica" });
 const DAY_MS = 86400000;
 
@@ -68,7 +68,7 @@ export function assertBookingWindow(weekdayDate, now = new Date()) {
     && /^\d{4}-\d{2}-\d{2}$/.test(weekdayDate)
     && new Date(`${weekdayDate}T00:00:00Z`).toISOString().slice(0, 10) === weekdayDate;
   if (!valid) throw new Error("live run refused: step 9 run params carry no valid weekday_date");
-  // A weekend is refused, as gen_wavs.ps1 refuses it when it writes the WAV (the calendar date's weekday).
+  // A weekend is refused, as a dated-clip generator must refuse it (the calendar date's weekday).
   const weekday = new Date(`${weekdayDate}T00:00:00Z`).getUTCDay();
   if (weekday === 0 || weekday === 6) {
     throw new Error("live run refused: step 9 weekday_date is a weekend day; the booking must fall on a weekday");
