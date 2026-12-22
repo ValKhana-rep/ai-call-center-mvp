@@ -8,11 +8,11 @@ of each refusal is on the server's side (the fake keeps it in the audit only).
 from __future__ import annotations
 
 import asyncio
-import httpx2
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+import httpx2
 import pytest
 
 from receptionist import call_contract as cc
@@ -296,9 +296,7 @@ async def _window(
 
 async def _post(endpoint: HandoffEndpoint, token: str, ticket: str) -> tuple[int, bytes]:
     body = json.dumps({"handoff_token": token, "ticket_id": ticket}).encode()
-    reply = await endpoint.process(
-        origin=ORIGIN, content_type="application/json", body=body
-    )
+    reply = await endpoint.process(origin=ORIGIN, content_type="application/json", body=body)
     return reply.status, reply.body
 
 
@@ -402,8 +400,8 @@ async def test_window_reset_keeps_one_key_and_commits_when_frappe_returns(
             supervisor=window.sup,
             usage_ledger=None,
             binder=None,
-            binding=_Binding(REF_A),
-            lifecycle=None,  # type: ignore[arg-type]
+            binding=cast(Any, _Binding(REF_A)),
+            lifecycle=cast(Any, None),
             runtime=None,
             closing=_Closing(),
             end_flush_ms=500,

@@ -19,3 +19,11 @@
 - The default is unchanged (`HANDOFF_ENDPOINT_ENABLED` is off unless set). Website calls set
   `GUEST_TOKEN_ENABLED`, which requires `HANDOFF_ENDPOINT_ENABLED=true` (`load_guest_token_settings`
   in `agent/src/receptionist/config.py`), so the handoff runs wherever website calls run.
+- Fix round 1: a second warm transfer in the same turn is refused with `escalation_unavailable` and no
+  Frappe request (the warm path runs under one lock per call); an escalation that was already reset is
+  no longer marked `guest_left` at the end of the call; a callback line that waited for its record
+  speaks nothing if the floor or the state moved; the finalizer's settle of an in-flight reset or mark
+  takes at most half of the remaining window, so the later writes keep retries.
+- Known window (L-60): while Frappe is unreachable at the T31 recovery, a staff member holding a grant
+  from before the recovery is refused by the worker (403 `refused` on the staff page) and the reset
+  waits for Frappe. See agent/README.md.

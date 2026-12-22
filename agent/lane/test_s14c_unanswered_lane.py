@@ -1,4 +1,4 @@
-"""ACC verification lane: a recovery to the AI after an unanswered warm transfer (S1-4c PR B), over
+"""ACC verification lane: a recovery to the AI after a warm transfer (S1-4c PR B), over
 the real Frappe site. It runs in the same non-required acc-lane job as the handoff lane (PR A) with
 the same site, credentials and environment, and it never skips.
 
@@ -71,8 +71,8 @@ class RecoveryLedger:
     def check(self, check_id: str, ok: bool) -> None:
         self.results[check_id] = bool(ok)
 
-    def failures(self) -> list[str]:
-        return [name for name in REQUIRED_CHECKS if self.results.get(name) is not True]
+    def failures(self, required: tuple[str, ...] = REQUIRED_CHECKS) -> list[str]:
+        return [name for name in required if self.results.get(name) is not True]
 
 
 def _handlers(
@@ -265,5 +265,113 @@ async def test_recovery_after_an_unanswered_escalation_over_the_real_frappe_site
         # The exception class only: messages can carry values from the server.
         raise AssertionError(f"recovery lane stopped ({type(exc).__name__})") from None
     failed = ledger.failures()
+    if failed:
+        raise AssertionError(f"recovery lane FAIL (checks not passed: {', '.join(failed)})")
+
+
+# --- a second reason group on the real site: a reset that clears the pending status -------------
+
+CLEARED_CHECKS = (
+    "staff_left.escalated",
+    "staff_left.grant_before",
+    "staff_left.reset_committed",
+    "staff_left.grant_refused",
+    "staff_left.no_new_grant_row",
+    "staff_left.status_cleared",
+)
+
+
+async def _run_cleared(
+    ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], staff: Any
+) -> None:
+    """A staff member left (``staff_left``): the reset clears the pending status, so the server's
+    request_grant answers 404 ``not_found`` (no pending handoff) and writes no grant row."""
+    reason = "staff_left"
+    ref = f"lane-cleared-{uuid.uuid4().hex[:12]}"
+    inner = httpx2.AsyncHTTPTransport()
+    try:
+        async with httpx2.AsyncClient(
+            base_url=frappe_url,
+            timeout=httpx2.Timeout(30.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as http:
+            admin = _Admin(http, creds[ADMIN])
+            staff_http = _Staff(http, staff)
+            async with _open_call(
+                frappe_url, creds[RECEPTIONIST], creds[TRUSTED], inner, ref
+            ) as call:
+                if not await call.runtime.start():
+                    ledger.check(f"{reason}.escalated", False)
+                    return
+                committed: list[tuple[str, int | None, int | None]] = []
+                await tools.escalate(
+                    call.client,
+                    tools.KeyLedger(),
+                    "warm_transfer",
+                    SUMMARY,
+                    warm_tickets=set(),
+                    on_warm_committed=lambda ticket, n, recipients: committed.append(
+                        (ticket, n, recipients)
+                    ),
+                )
+                if len(committed) != 1 or committed[0][1] is None:
+                    ledger.check(f"{reason}.escalated", False)
+                    return
+                ledger.check(f"{reason}.escalated", True)
+                ticket, n = committed[0][0], committed[0][1]
+                escalations = EscalationMap()
+                escalations.record(ticket, n)
+                admitting = {"open": True}
+                tasks: set[asyncio.Task[Any]] = set()
+                handlers = _handlers(ref, call.trusted, escalations, tasks, admitting)
+                await handlers[SET_HEAD](SET_HEAD)
+                await _settle(tasks)
+                before = await staff_http.request_grant(ticket, ref, n)
+                if not str(_data(before).get("handoff_token") or ""):
+                    ledger.check(f"{reason}.grant_before", False)
+                    return
+                ledger.check(f"{reason}.grant_before", True)
+                grants_before = await admin.rows(
+                    "AI Handoff Grant", [["ticket", "=", ticket]], ["name"]
+                )
+                admitting["open"] = False
+                await handlers[RESET_HEAD](f"{RESET_HEAD}:{reason}")
+                await _settle(tasks)
+                entry = escalations.current()
+                ledger.check(
+                    f"{reason}.reset_committed",
+                    entry is not None and entry.reset_task is not None and entry.reset_task.done(),
+                )
+                refused = await staff_http.request_grant(ticket, ref, n)
+                ledger.check(
+                    f"{reason}.grant_refused",
+                    refused.get("http_status") == 404 and refused.get("code") == "not_found",
+                )
+                grants_after = await admin.rows(
+                    "AI Handoff Grant", [["ticket", "=", ticket]], ["name"]
+                )
+                ledger.check(f"{reason}.no_new_grant_row", len(grants_after) == len(grants_before))
+                rows = await admin.rows("HD Ticket", [["name", "=", ticket]], ["ai_handoff_status"])
+                ledger.check(
+                    f"{reason}.status_cleared",
+                    len(rows) == 1 and not rows[0].get("ai_handoff_status"),
+                )
+    finally:
+        await inner.aclose()
+
+
+async def test_recovery_after_a_staff_left_reset_over_the_real_frappe_site() -> None:
+    ledger = RecoveryLedger()
+    try:
+        env = _lane_env()
+        creds = _load_credentials(env.creds_file)
+        staff = _staff_credential(env.creds_file)
+        await _run_cleared(ledger, env.frappe_url, creds, staff)
+    except LaneEnvError as exc:
+        raise AssertionError(f"recovery lane environment: {exc}") from None
+    except Exception as exc:
+        raise AssertionError(f"recovery lane stopped ({type(exc).__name__})") from None
+    failed = ledger.failures(CLEARED_CHECKS)
     if failed:
         raise AssertionError(f"recovery lane FAIL (checks not passed: {', '.join(failed)})")

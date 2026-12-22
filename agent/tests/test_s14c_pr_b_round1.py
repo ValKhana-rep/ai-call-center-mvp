@@ -23,7 +23,6 @@ from receptionist.call_wiring import (
     CALLBACK_CONFIRM_WAIT_MS,
     EscalationMap,
     SupervisorEscalationGate,
-    build_effects,
     make_callback_promise,
     settle_escalations,
 )
@@ -117,9 +116,9 @@ def handlers(
 # --- defect 1 (P-155): one warm transfer per call in flight -----------------------------------
 
 
-def _gate_and_supervisor() -> (
-    tuple[FakePorts, CallSupervisor, SupervisorEscalationGate, EscalationMap]
-):
+def _gate_and_supervisor() -> tuple[
+    FakePorts, CallSupervisor, SupervisorEscalationGate, EscalationMap
+]:
     ports = FakePorts()
     sup = _supervisor(ports)
     escalations = EscalationMap()
@@ -244,9 +243,13 @@ async def test_if_pending_still_finishes_an_unconfirmed_t31_mark_with_the_same_k
     escalations = EscalationMap()
     escalations.record(TICKET, 1)
     audits: list[str] = []
-    trusted = Router({RESET: [committed(RESET, changed=True, handoff_status="requested")]})
     # The mark is first answered `pending` (not confirmed), then committed on the finalizer's try.
-    trusted._routes[MARK] = [unknown(MARK), committed(MARK, updated=1)]  # noqa: SLF001
+    trusted = Router(
+        {
+            RESET: [committed(RESET, changed=True, handoff_status="requested")],
+            MARK: [unknown(MARK), committed(MARK, updated=1)],
+        }
+    )
     effects = handlers(
         trusted=trusted,
         supervisor=StubSupervisor(),
@@ -567,7 +570,7 @@ async def test_reset_retries_the_same_key_on_uncertain_5xx_429_and_in_progress()
         ("rejected", "unauthenticated"),
     ],
 )
-async def test_reset_stops_at_once_on_403_409_and_401(status: str, code: str) -> None:
+async def test_reset_stops_at_once_on_403_409_and_401(status: Any, code: str) -> None:
     escalations = EscalationMap()
     entry = escalations.record(TICKET, 1)
     audits: list[str] = []
@@ -776,3 +779,40 @@ async def test_no_serial_handler_raises_when_frappe_raises_or_refuses() -> None:
     assert sorted(audits) == sorted(
         ["reset.unconfirmed", "renotify.unconfirmed", "unanswered.unconfirmed"]
     )
+
+
+async def test_the_finalizer_waits_for_an_inflight_t31_mark_before_end_session() -> None:
+    ports = FakePorts()
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    release = asyncio.Event()
+    trusted = Router(
+        {
+            RESET: [committed(RESET, changed=True, handoff_status="requested")],
+            MARK: [committed(MARK, updated=1)],
+        },
+        hold=release,
+        hold_for=lambda method, params: method == MARK,
+    )
+    sup = CallSupervisor(
+        ports,
+        call_key=CALL_KEY,
+        guest_identity=GUEST,
+        settings=CallStateSettings.from_mapping({"finalize_window_ms": 2000}),
+        before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
+    )
+    effects = handlers(trusted=trusted, supervisor=sup, escalations=escalations, audits=[])
+    await _connected(sup, ports)
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    await effects[MARK_HEAD](MARK_HEAD)
+    await settle()
+    await sup.guest_left("g1", "CLIENT_INITIATED")
+    await settle()
+    assert "frappe.end_session" not in ports.effects  # the mark is still in flight
+    release.set()
+    for _ in range(400):
+        if "frappe.end_session" in ports.effects:
+            break
+        await asyncio.sleep(0.002)
+    assert ports.effects[-1] == "frappe.end_session"
+    assert [params["reason"] for params, _ in trusted.sent(MARK)] == ["unanswered"]
