@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -781,6 +782,108 @@ async def test_overlapping_matches_in_one_turn_are_replaced_once(
     codes = issued("1234")
     assert await _stored_texts(buffer, clock, codes) == stored
     assert buffer.segments(codes)[1] == {"code": 1}
+
+
+# Per-turn matches and cross-turn ranges: a range that cuts into a match takes all of it.
+
+_PLACEHOLDERS = re.compile(r"\[redacted:[a-z]+\]")
+TURN_LISTS = [
+    ["it is blue-falcon-1234\u2026", "56"],
+    ["\u201ca9Bx7Qm21234\u201d", "5678"],
+    ["it is 12\u2026", "34@example.com"],
+    ["12", "34 is free", "56a9Bx7Qm2Lp"],
+    ["blue-falcon-1234", "56"],
+    ["12", "56a9Bx7Qm2Lp"],
+    ["call 555 123", "4567 today"],
+    ["mail jane.doe@example.com or 12", "34"],
+    ["a9Bx7Qm2Lp4Z 12", "34"],
+    ["APMT-00012", "34"],
+    ["ref 12", "34 for APMT-00012"],
+    ["password is hunter2x 12", "34"],
+    ["the password is ab-1234", "56"],
+    ["my pin is 12", "34!"],
+    ["4111 1111 1111 1111", "12"],
+    ["four eight one", "5 1 6 7 8"],
+    ["is it 12?", "- 34@example.com"],
+]
+
+
+def _masked(original: str, redacted: str) -> set[int]:
+    """The positions of ``original`` that ``redacted`` replaced with a placeholder."""
+    pieces = [re.escape(piece) for piece in _PLACEHOLDERS.split(redacted)]
+    found = re.fullmatch("(.*?)".join(pieces), original, re.DOTALL)
+    assert found is not None, redacted
+    return {n for group in range(1, len(pieces)) for n in range(*found.span(group))}
+
+
+@pytest.mark.parametrize("speakers", [(user, user, user), (user, assistant, user)])
+@pytest.mark.parametrize("turns", TURN_LISTS)
+def test_what_is_masked_in_a_turn_alone_is_masked_in_the_transcript(
+    turns: list[str], speakers: tuple[Any, ...]
+) -> None:
+    buffer, _ = _transcript_of(
+        [speakers[n](text, BASE + timedelta(seconds=n)) for n, text in enumerate(turns)]
+    )
+    codes = issued()
+    segments, _ = buffer.segments(codes)
+    stored = [item["text"] for item in segments if item["kind"] in ("guest", "ai")]
+    for original, final in zip(turns, stored, strict=True):
+        alone = _masked(original, redact_text(original, codes)[0])
+        assert alone <= _masked(original, final), (original, final)
+
+
+@pytest.mark.parametrize(
+    ("turns", "stored", "kind"),
+    [
+        (
+            ["it is blue-falcon-1234\u2026", "56"],
+            ["it is [redacted:token]\u2026", "[redacted:token]"],
+            "token",
+        ),
+        (["blue-falcon-1234", "56"], ["[redacted:token]", "[redacted:token]"], "token"),
+        (
+            ["\u201ca9Bx7Qm21234\u201d", "5678"],
+            ["\u201c[redacted:token]\u201d", "[redacted:token]"],
+            "token",
+        ),
+        (
+            ["it is 12\u2026", "34@example.com"],
+            ["it is [redacted:email]\u2026", "[redacted:email]"],
+            "email",
+        ),
+        (["APMT-00012", "34"], ["[redacted:booking]", "[redacted:booking]"], "booking"),
+        (
+            ["the password is ab-1234", "56"],
+            ["the password is [redacted:secret]", "[redacted:secret]"],
+            "secret",
+        ),
+        (["four eight one", "5 1 6 7 8"], ["[redacted:code]", "[redacted:code]"], "code"),
+    ],
+)
+async def test_a_cross_turn_range_takes_the_whole_match_it_cuts_into(
+    turns: list[str], stored: list[str], kind: str
+) -> None:
+    buffer, clock = _transcript_of(
+        [user(text, BASE + timedelta(seconds=n)) for n, text in enumerate(turns)]
+    )
+    assert await _stored_texts(buffer, clock, issued()) == stored
+    assert buffer.segments(issued())[1] == {kind: 1}
+
+
+async def test_a_token_after_a_receptionist_number_is_masked_whole() -> None:
+    buffer, clock = _transcript_of(
+        [
+            user("12", BASE),
+            assistant("34 is free", BASE + timedelta(seconds=1)),
+            user("56a9Bx7Qm2Lp", BASE + timedelta(seconds=2)),
+        ]
+    )
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == [
+        "[redacted:token]",
+        "[redacted:token] is free",
+        "[redacted:token]",
+    ]
+    assert buffer.segments(IssuedCodes())[1] == {"token": 1}
 
 
 async def test_a_guest_split_with_an_ai_turn_between_the_halves_is_not_stored() -> None:
