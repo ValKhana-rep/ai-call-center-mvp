@@ -39,7 +39,6 @@ from tests.session_support import (
     COMPLETE,
     CONTACT,
     LOG,
-    READ,
     UNKNOWN_EMAIL,
     VERIFY,
     Call,
@@ -97,11 +96,11 @@ def entry_of(runtime: VerificationRuntime) -> VerificationEntry:
     return runtime.entry
 
 
-async def deliver(runtime: VerificationRuntime) -> str:
-    """The simulated caller device receives the code (trusted channel, never the model)."""
-    code = await entry_of(runtime).simulated_delivery()
-    assert isinstance(code, Secret)
-    return code.reveal()
+def deliver(site: FakeSite) -> str:
+    """The code a person reads in the test inbox (BL-01), never the runtime or the model."""
+    code = site.take_inbox_code()
+    assert code
+    return code
 
 
 def wrong(code: str) -> str:
@@ -118,8 +117,7 @@ async def test_caller_verifies_and_the_rotated_credential_replaces_the_old_one(
         original = token_of(call)
         assert await runtime.tools.verify_customer(CALLER_EMAIL) == STARTED
         assert runtime.tools.check_verification() == view("awaiting_code")
-        code = await deliver(runtime)
-        assert await entry_of(runtime).simulated_delivery() is None  # once only
+        code = deliver(site)
         rotation_index = len(site.requests)
         assert await entry_of(runtime).submit(code) == "verified"
         rotated = token_of(call)
@@ -132,14 +130,13 @@ async def test_caller_verifies_and_the_rotated_credential_replaces_the_old_one(
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         await booking.tools.propose_booking("book", slot_id=SLOT_1400)
         await call.runtime.close()
-    verify_request, read_request, complete_request = site.requests[1:4]
+    verify_request, complete_request = site.requests[1:3]
     assert verify_request.path == VERIFY and verify_request.headers["x-ai-session"] == original
     assert verify_request.headers["authorization"].startswith("token MARKER-receptionist-key:")
     assert verify_request.params == {"contact_ref": CALLER_EMAIL}
-    for headerless in (read_request, complete_request):
-        assert headerless.path in (READ, COMPLETE)
-        assert "x-ai-session" not in headerless.headers
-        assert headerless.headers["authorization"].startswith("token MARKER-trusted-runtime-key:")
+    assert complete_request.path == COMPLETE
+    assert "x-ai-session" not in complete_request.headers
+    assert complete_request.headers["authorization"].startswith("token MARKER-trusted-runtime-key:")
     after = site.requests[rotation_index + 1 :]
     assert after and all(r.headers.get("x-ai-session") == rotated for r in after)
     assert all(r.headers.get("x-ai-session") != original for r in after)
@@ -156,7 +153,7 @@ async def test_old_credential_is_refused_after_rotation(
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         original = token_of(call)
         await runtime.tools.verify_customer(CALLER_PHONE)
-        assert await entry_of(runtime).submit(await deliver(runtime)) == "verified"
+        assert await entry_of(runtime).submit(deliver(site)) == "verified"
         async with FrappeClient(
             BASE_URL,
             credential,
@@ -174,8 +171,8 @@ async def test_unknown_contact_gets_the_identical_result_and_never_verifies(
         known = await runtime.tools.verify_customer(CALLER_EMAIL)
         unknown = await runtime.tools.verify_customer(UNKNOWN_EMAIL)
         assert known == unknown == STARTED
-        # Nothing is delivered for an unknown contact; any code is refused and counted.
-        assert await entry_of(runtime).simulated_delivery() is None
+        # The inbox holds nothing for an unknown contact; any code is refused and counted.
+        assert site.take_inbox_code() == ""
         assert await entry_of(runtime).submit("123456") == "rejected"
         assert runtime.tools.check_verification() == view("not_accepted")
         assert not call.client.session.is_verified(site.now)
@@ -191,7 +188,7 @@ async def test_wrong_code_is_refused_without_counts_or_hints(
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         original = token_of(call)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         assert await entry_of(runtime).submit(wrong(code)) == "rejected"
         result = runtime.tools.check_verification()
         assert result == view("not_accepted")
@@ -209,7 +206,6 @@ async def test_entry_rejects_bad_input_and_needs_a_challenge(
     async with verifying_call(site, credential, trusted_credential) as (_call, runtime):
         entry = entry_of(runtime)
         assert await entry.submit("123456") == "no_challenge"
-        assert await entry.simulated_delivery() is None
         await runtime.tools.verify_customer(CALLER_EMAIL)
         assert await entry.submit("   ") == "invalid"
         assert await entry.submit("9" * 65) == "invalid"
@@ -227,12 +223,12 @@ async def test_e2e26_budget_is_per_contact_across_challenges_and_sessions(
     site.session_idle = timedelta(minutes=30)
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         for _ in range(3):
             assert await entry_of(runtime).submit(wrong(code)) == "rejected"
         # A new challenge does not reset the budget.
         assert await runtime.tools.verify_customer(CALLER_EMAIL) == STARTED
-        code = await deliver(runtime)
+        code = deliver(site)
         for _ in range(2):
             assert await entry_of(runtime).submit(wrong(code)) == "rejected"
         # Five failures: locked. The right code is refused without evaluation.
@@ -262,7 +258,7 @@ async def test_expired_challenge_is_refused(
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.now += timedelta(minutes=5)
         # The runtime's own clock: nothing is sent.
         assert await entry_of(runtime).submit(code) == "expired"
@@ -291,7 +287,7 @@ async def test_lost_completion_is_recovered_by_same_key_replay_with_one_verifica
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         original = token_of(call)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.fail_after.append(httpx2.ReadError("synthetic lost response"))
         assert await entry_of(runtime).submit(code) == "verified"
         lost, fresh = site.issued_tokens[-2:]
@@ -311,7 +307,7 @@ async def test_unknown_completion_outcome_is_replayed_on_the_next_entry(
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.fail_after.extend([httpx2.ReadError("lost"), httpx2.ReadError("lost")])
         assert await entry_of(runtime).submit(code) == "unknown"
         assert runtime.tools.check_verification() == view("pending_check")
@@ -330,7 +326,6 @@ async def test_unknown_completion_outcome_is_replayed_on_the_next_entry(
 
 RUNTIME_ONLY = {
     "complete_verification": {"challenge_id": "MARKER-challenge-0001", "verification_token": "1"},
-    "read_verification_token": {"challenge_id": "MARKER-challenge-0001"},
     "start_session": {"channel": "browser", "external_session_ref": "x"},
     "end_session": {"outcome": "resolved_by_ai"},
     "confirm_booking_choice": {"confirmation_token": "x", "approved": True},
@@ -374,7 +369,6 @@ async def test_conversational_credential_is_refused_on_runtime_only_methods(
         challenge_id = next(iter(site.challenges))
         code = site.challenges[challenge_id].code
         for method, params in (
-            ("verification.read_verification_token", {"challenge_id": challenge_id}),
             (
                 "verification.complete_verification",
                 {"challenge_id": challenge_id, "verification_token": code},
@@ -394,14 +388,10 @@ async def test_conversational_credential_is_refused_on_runtime_only_methods(
             api_secret=Secret("synthetic-tr-secret-2"),
         )
         async with FrappeClient(BASE_URL, other, transport=site.transport()) as foreign:
-            read = await foreign.call(
-                "verification.read_verification_token", {"challenge_id": challenge_id}
-            )
             done = await foreign.call(
                 "verification.complete_verification",
                 {"challenge_id": challenge_id, "verification_token": code},
             )
-        assert (read.http_status, read.code) == (404, "not_found")
         assert (done.http_status, done.code) == (403, "policy_refused")
     assert site.verifications == 0 and site.challenges[challenge_id].failed_attempts == 0
     assert site.outbox[challenge_id] == code  # nothing was delivered to anyone
@@ -410,9 +400,9 @@ async def test_conversational_credential_is_refused_on_runtime_only_methods(
 # --- (d) verified state ends with the session --------------------------------------------------
 
 
-async def verified_call(call: Call, runtime: VerificationRuntime) -> None:
+async def verified_call(site: FakeSite, call: Call, runtime: VerificationRuntime) -> None:
     await runtime.tools.verify_customer(CALLER_EMAIL)
-    assert await entry_of(runtime).submit(await deliver(runtime)) == "verified"
+    assert await entry_of(runtime).submit(deliver(site)) == "verified"
 
 
 @pytest.mark.parametrize("how", ["closed", "expired"])
@@ -421,7 +411,7 @@ async def test_verification_is_lost_when_the_session_ends(
 ) -> None:
     seed_booking(site)
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
-        await verified_call(call, runtime)
+        await verified_call(site, call, runtime)
         token = token_of(call)
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         if how == "closed":
@@ -463,7 +453,7 @@ async def test_verification_expiry_is_enforced_client_side_and_by_the_fake(
     seed_booking(site)
     site.session_idle = timedelta(minutes=45)  # synthetic: test the absolute window, not idleness
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
-        await verified_call(call, runtime)
+        await verified_call(site, call, runtime)
         site.now += timedelta(minutes=31)  # verification lasts 30 minutes; the session 60
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         sent = len(site.requests)
@@ -490,8 +480,7 @@ async def test_no_credential_code_or_challenge_leaks_on_any_path(
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         entry = entry_of(runtime)
         seen.append(await runtime.tools.verify_customer(CALLER_EMAIL))
-        code = await entry.simulated_delivery()
-        assert code is not None
+        code = Secret(deliver(site))
         seen.extend([repr(code), str(code), f"{code}", repr(entry.pending()), repr(runtime.state)])
         seen.append(runtime.tools.check_verification())
         seen.append(await entry.submit(wrong(code.reveal())))
@@ -500,7 +489,6 @@ async def test_no_credential_code_or_challenge_leaks_on_any_path(
             site.forced_error = forced
             seen.append(await runtime.tools.verify_customer(CALLER_EMAIL))
             seen.append(await entry.submit(code.reveal()))
-            seen.append(repr(await entry.simulated_delivery()))
         site.forced_error = None
         site.fail_before.extend(
             [httpx2.ConnectError(f"synthetic {token_of(call)}"), httpx2.ConnectError("x")]
@@ -536,7 +524,7 @@ async def test_no_credential_code_or_challenge_leaks_on_any_path(
             seen.append(repr(outcome))
         site.raw_response = None
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        seen.append(await entry.submit(await deliver(runtime)))
+        seen.append(await entry.submit(deliver(site)))
         seen.extend(
             [
                 repr(call.client.session),
@@ -576,7 +564,7 @@ async def test_a_pending_first_completion_reserves_the_challenge(
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         entered, release = asyncio.Event(), asyncio.Event()
         real_call = call.trusted.call
 
@@ -623,7 +611,7 @@ async def test_a_non_settling_refusal_of_a_completion_retry_keeps_the_saved_requ
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (_call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code_text = await deliver(runtime)
+        code_text = deliver(site)
         site.fail_after.extend([httpx2.ReadError("lost"), httpx2.ReadError("lost")])
         assert await entry_of(runtime).submit(code_text) == "unknown"
         site.raw_response = httpx2.Response(
@@ -650,7 +638,7 @@ async def test_a_held_earlier_challenge_response_never_overwrites_a_reserved_com
         site, credential, trusted_credential, client_transport=hold.transport()
     ) as (_call, runtime):
         assert await runtime.tools.verify_customer(CALLER_EMAIL) == STARTED
-        code = await deliver(runtime)
+        code = deliver(site)
         second = asyncio.create_task(runtime.tools.verify_customer(CALLER_EMAIL))
         await hold.entered.wait()  # the fake processed it; its reply is on the wire
         site.fail_after.extend([httpx2.ReadError("lost"), httpx2.ReadError("lost")])
@@ -674,7 +662,7 @@ async def test_a_late_challenge_reply_after_the_completion_succeeded_is_not_publ
         site, credential, trusted_credential, client_transport=hold.transport()
     ) as (_call, runtime):
         assert await runtime.tools.verify_customer(CALLER_EMAIL) == STARTED
-        code = await deliver(runtime)
+        code = deliver(site)
         second = asyncio.create_task(runtime.tools.verify_customer(CALLER_EMAIL))
         await hold.entered.wait()  # the fake processed it; its reply is on the wire
         assert await entry_of(runtime).submit(code) == "verified"
@@ -692,10 +680,10 @@ async def test_check_verification_is_pending_first_during_an_uncertain_re_verifi
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (_call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        assert await entry_of(runtime).submit(await deliver(runtime)) == "verified"
+        assert await entry_of(runtime).submit(deliver(site)) == "verified"
         assert runtime.tools.check_verification() == view("verified")
         await runtime.tools.verify_customer(CALLER_EMAIL)  # a re-verification
-        code = await deliver(runtime)
+        code = deliver(site)
         site.fail_after.extend([httpx2.ReadError("lost"), httpx2.ReadError("lost")])
         assert await entry_of(runtime).submit(code) == "unknown"
         # The session is still verified, but the completion's outcome is open.
@@ -707,7 +695,7 @@ async def test_a_session_expired_completion_ends_the_local_session_context(
 ) -> None:
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.raw_response = httpx2.Response(
             401,
             json={"message": {"status": "rejected", "code": "session_expired", "retryable": False}},
@@ -717,7 +705,7 @@ async def test_a_session_expired_completion_ends_the_local_session_context(
         assert entry_of(runtime).pending() is None
 
 
-async def test_the_delivered_and_entered_codes_reach_on_code(
+async def test_the_entered_code_reaches_on_code(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     seen: list[Secret] = []
@@ -726,9 +714,9 @@ async def test_the_delivered_and_entered_codes_reach_on_code(
         runtime,
     ):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         assert await entry_of(runtime).submit(code) == "verified"
-    assert [entry.reveal() for entry in seen] == [code, code]
+    assert [entry.reveal() for entry in seen] == [code]  # the runtime sees only what was typed
 
 
 async def test_a_failing_on_code_hook_never_changes_the_result(
@@ -743,6 +731,6 @@ async def test_a_failing_on_code_hook_never_changes_the_result(
         runtime,
     ):
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         assert await entry_of(runtime).submit(wrong(code)) == "rejected"
         assert await entry_of(runtime).submit(code) == "verified"

@@ -2,7 +2,7 @@
 booking tools"; E2E-05-09, 29-31, 33 changed-slot, 34, OC-3/5/6/13/21; owner decisions B1-B5).
 
 Committing tests: every request runs on its own DB connection (tests/support.py). Each test starts from a
-real verified session (``start_session`` -> ``verify_customer`` -> ``read_verification_token`` ->
+real verified session (``start_session`` -> ``verify_customer`` -> the pending simulated message ->
 ``complete_verification``, SEC-02b/e) for a synthetic Contact linked to the seeded Customer, and removes
 everything it committed (appointments with their Event, ToDo, Comment, Communication, Notification Log,
 Version and Deleted Document rows, confirmations, sessions, operations, audit rows). Expected values are

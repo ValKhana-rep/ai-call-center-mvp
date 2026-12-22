@@ -37,9 +37,9 @@ def clock_of(site: FakeSite) -> Any:
     return clock
 
 
-async def verify_caller(runtime: VerificationRuntime) -> None:
+async def verify_caller(site: FakeSite, runtime: VerificationRuntime) -> None:
     await runtime.tools.verify_customer(CALLER_EMAIL)
-    assert await entry_of(runtime).submit(await deliver(runtime)) == "verified"
+    assert await entry_of(runtime).submit(deliver(site)) == "verified"
 
 
 def summary_of(site: FakeSite) -> str:
@@ -54,7 +54,7 @@ async def test_an_idle_ended_verification_is_dropped_locally_and_not_retried(
     seed_profile(site)
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         clock = clock_of(site)
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         assert runtime.tools.check_verification() == view("verified")
         site.now += IDLE  # nothing was sent for 6 minutes: the server ends the verification
         # The local state still says verified (absolute expiry not reached): the call is sent.
@@ -67,7 +67,7 @@ async def test_an_idle_ended_verification_is_dropped_locally_and_not_retried(
         assert call.client.session.ever_verified  # the evidence of an earlier validated adoption
         assert runtime.tools.check_verification() == view("not_verified")
         # Guided to verify again: a second verification in the same call works.
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         assert loads(await get_my_profile(call.client, clock=clock))["status"] == "ok"
 
 
@@ -78,7 +78,7 @@ async def test_an_idle_ended_verification_refuses_the_update_once_and_clears_the
     seed_profile(site)
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         clock = clock_of(site)
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         version = loads(await get_my_profile(call.client, clock=clock))["data"]["version"]
         site.now += IDLE
         ledger = KeyLedger()
@@ -106,7 +106,7 @@ async def test_the_summary_still_says_yes_after_the_verification_ended_idle(
     site.verification_idle = VERIFICATION_IDLE
     seed_profile(site)
     async with verifying(site, credential, trusted_credential) as (call, runtime):
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         site.now += IDLE
         await call.runtime.close()
     assert "Caller verified: yes." in summary_of(site)
@@ -119,10 +119,10 @@ async def test_a_second_verification_in_one_call_reads_yes(
     seed_profile(site)
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         clock = clock_of(site)
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         site.now += IDLE
         assert loads(await get_my_profile(call.client, clock=clock))["status"] == "rejected"
-        await verify_caller(runtime)
+        await verify_caller(site, runtime)
         assert loads(await get_my_profile(call.client, clock=clock))["status"] == "ok"
         await call.runtime.close()
     assert "Caller verified: yes." in summary_of(site)
