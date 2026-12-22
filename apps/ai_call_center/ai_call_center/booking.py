@@ -164,6 +164,12 @@ def closing_time(start: datetime.datetime) -> datetime.datetime | None:
 	return max(ends, default=None)
 
 
+def reported_code(ai_code: str | None, staff_code: str | None) -> str | None:
+	"""The treatment a read names: the AI code as stored, else the staff's catalogue code; "other" and blank are null."""
+	return ai_code or (staff_code if staff_code in service_catalogue.BY_CODE else None)
+
+
+
 def require_ai_booking(doc: Document) -> None:
 	"""The AI never moves a booking staff made (no ``ai_service_code``), whatever treatment staff picked."""
 	if not doc.get("ai_service_code"):
@@ -466,7 +472,7 @@ def upcoming_appointments(
 	rows = frappe.get_all(
 		APPOINTMENT,
 		filters=filters,
-		fields=["name", "scheduled_time", "ai_service_code", "modified"],
+		fields=["name", "scheduled_time", "ai_service_code", "staff_service_code", "modified"],
 		order_by="scheduled_time asc",
 		limit_page_length=page_limit + 1,
 	)
@@ -475,7 +481,7 @@ def upcoming_appointments(
 		{
 			"appointment_id": str(row.name),
 			"starts_at": rfc3339(get_datetime(row.scheduled_time)),
-			"service_code": row.ai_service_code or None,
+			"service_code": reported_code(row.ai_service_code, row.staff_service_code),
 			"version": confirmations.normalise_version(get_datetime(row.modified)),
 		}
 		for row in rows[:page_limit]
