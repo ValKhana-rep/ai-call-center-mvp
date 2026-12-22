@@ -56,6 +56,13 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "handoff.list_pending": ("GET", False),
         "handoff.validate": ("POST", False),
         "handoff.complete": ("POST", True),
+        # S1-4c (docs/12 §2.1; desk-methods.md §1-§4): runtime only, keyed.
+        "calls.set_call_live": ("POST", True),
+        "calls.start_call_log": ("POST", True),
+        "calls.end_call_log": ("POST", True),
+        "call_notify.renotify": ("POST", True),
+        "call_notify.mark_unanswered": ("POST", True),
+        "handoff.reset_after_recovery": ("POST", True),
     }
     # Headerless methods (docs/12 §1.4/§1.5) match the fake's unbound rows.
     assert {k for k, s in PUBLISHED_METHODS.items() if not s.session_header} == {
