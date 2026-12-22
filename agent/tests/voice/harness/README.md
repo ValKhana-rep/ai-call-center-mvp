@@ -161,8 +161,7 @@ uv run python -m receptionist.agent dev >> "$LOG" 2>&1    # keep this session op
 In the harness shell set `export ACC_WORKER_LOG="$LOG"` (the same file). The harness tails the file from its
 current end, so lines written before the run never count. Do not reuse a log from an earlier run.
 
-**Stopping the worker:** the worker writes the TP Call Log (`calls.log_call`) at job shutdown, after the LiveKit room
-empties (the room departure timeout; typically about 20 s). After hangup, the harness tails `ACC_WORKER_LOG` for up to 90 s (`CALL_LOG_WAIT_MS`), bounded by the call deadline, waiting for that
+**Stopping the worker:** the worker starts the TP Call Log (`calls.start_call_log`) at connect and ends it (`calls.end_call_log`, `status: "committed"`) at the true end of the call, before `end_session`. The harness waits for both records of the room: that committed end and the session end (`session.end_session`, `status: "ok"`, unkeyed); a refused or failed session end does not count. After hangup, the harness tails `ACC_WORKER_LOG` for up to 90 s (`CALL_LOG_WAIT_MS`), bounded by the call deadline, waiting for that
 committed write and prints `"call log written; safe to stop the worker"` (or `"call log NOT seen; do not
 stop the worker yet"`). **Stop the worker only after `"call log written; safe to stop the worker"` is
 printed.**

@@ -23,7 +23,16 @@ from receptionist.verification import VerificationRuntime
 from tests.booking_support import PROPOSE, seed_booking, verify
 from tests.conftest import BASE_URL, SESSION_TOKEN
 from tests.contract_fake import FakeSite
-from tests.session_support import CALLER_EMAIL, COMPLETE, LOG, Call, open_call, seed_contacts
+from tests.session_support import (
+    CALLER_EMAIL,
+    COMPLETE,
+    END_LOG,
+    Call,
+    connect_log,
+    finish,
+    open_call,
+    seed_contacts,
+)
 from tests.test_verification import deliver, entry_of
 from tests.wire_support import Hold, held_clients
 
@@ -139,6 +148,7 @@ async def verifying(
 ) -> AsyncIterator[tuple[Call, VerificationRuntime]]:
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0005") as call:
+        await connect_log(call)
         yield call, VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
 
 
@@ -157,9 +167,9 @@ async def test_a_lost_completion_reply_then_session_expired_ends_the_session_loc
         assert call.trusted.session.ended
         site.raw_response = None
         sent = len(site.requests)
-        await call.runtime.close()
-        assert [r.path for r in site.requests[sent:]] == []  # no log_call, no end_session
-        assert not any(r.path == LOG for r in site.requests[sent:])
+        await finish(call)
+        assert [r.path for r in site.requests[sent:]] == []  # no end_call_log, no end_session
+        assert not any(r.path == END_LOG for r in site.requests[sent:])
 
 
 async def test_a_session_ended_while_a_completion_was_on_the_wire_does_not_raise(

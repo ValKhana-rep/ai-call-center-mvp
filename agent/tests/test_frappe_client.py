@@ -49,7 +49,6 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "verification.complete_verification": ("POST", True),
         "customer.get_my_profile": ("GET", False),
         "customer.update_profile_field": ("POST", True),
-        "calls.log_call": ("POST", True),
         "calls.record_call_event": ("POST", False),
         "transcripts.store_transcript": ("POST", True),
         "session.verification_state": ("GET", False),

@@ -11,7 +11,7 @@ from receptionist.contract import CallOutcome
 from receptionist.session_runtime import SessionEvidence
 from receptionist.verification import VerificationRuntime
 from tests.contract_fake import FakeSite
-from tests.session_support import CALLER_EMAIL, open_call, seed_contacts
+from tests.session_support import CALLER_EMAIL, connect_log, finish, open_call, seed_contacts
 from tests.test_verification import deliver, entry_of
 
 COMPLETE = "verification.complete_verification"
@@ -28,10 +28,11 @@ async def test_a_validated_verification_reads_yes(
 ) -> None:
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
+        await connect_log(call)
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
         assert await entry_of(runtime).submit(deliver(site)) == "verified"
-        await call.runtime.close()
+        await finish(call)
     assert "Caller verified: yes." in logged_summary(site)
 
 
@@ -40,12 +41,13 @@ async def test_a_refused_completion_reads_no(
 ) -> None:
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
+        await connect_log(call)
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
         code = deliver(site)
         wrong = f"{(int(code) + 1) % 1_000_000:06d}"
         assert await entry_of(runtime).submit(wrong) == "rejected"
-        await call.runtime.close()
+        await finish(call)
     assert "Caller verified: no." in logged_summary(site)
 
 
@@ -54,7 +56,8 @@ async def test_no_attempt_reads_no(
 ) -> None:
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
-        await call.runtime.close()
+        await connect_log(call)
+        await finish(call)
     assert "Caller verified: no." in logged_summary(site)
 
 
@@ -65,6 +68,7 @@ async def test_a_malformed_success_reply_reads_unknown_never_yes(
     # nothing is adopted and the session stays unverified.
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
+        await connect_log(call)
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
         code = deliver(site)
@@ -74,7 +78,7 @@ async def test_a_malformed_success_reply_reads_unknown_never_yes(
         assert await entry_of(runtime).submit(code) == "unknown"
         site.raw_response = None
         assert not call.trusted.session.is_verified()
-        await call.runtime.close()
+        await finish(call)
     text = logged_summary(site)
     assert "Caller verified: unknown." in text and "Caller verified: yes" not in text
 
@@ -84,6 +88,7 @@ async def test_an_unanswered_completion_reads_unknown(
 ) -> None:
     seed_contacts(site)
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
+        await connect_log(call)
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
         code = deliver(site)
@@ -91,7 +96,7 @@ async def test_an_unanswered_completion_reads_unknown(
         # call log itself unauthenticated): the completion was sent and never answered.
         site.fail_before.extend([httpx2.ConnectError("down"), httpx2.ConnectError("down")])
         assert await entry_of(runtime).submit(code) == "unknown"
-        await call.runtime.close()
+        await finish(call)
     assert "Caller verified: unknown." in logged_summary(site)
 
 

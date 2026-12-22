@@ -24,6 +24,7 @@ from receptionist.handoff_endpoint import REFUSED_BODY, TOKEN_SHAPE, HandoffEndp
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.secrets import Secret
 from receptionist.supervisor import CallSupervisor
+from tests.call_log_stub import NoCallLog
 from tests.conftest import BASE_URL
 from tests.contract_fake import FakeSite
 from tests.handoff_support import (
@@ -422,6 +423,7 @@ async def test_window_reset_keeps_one_key_and_commits_when_frappe_returns(
             audit=audits.append,
             silence=SilenceKeepalive(),
             transcript=None,
+            call_log=NoCallLog(),
             trusted=call.trusted,
             escalations=escalations,
             retry_ms=(1, 2),

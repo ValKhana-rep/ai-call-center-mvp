@@ -29,6 +29,7 @@ from receptionist.contract import (
 )
 from receptionist.frappe_client import FrappeClient
 from receptionist.keepalive import SilenceKeepalive
+from tests.call_log_stub import NoCallLog
 from tests.test_supervisor import (
     CALL_KEY,
     FakePorts,
@@ -161,6 +162,7 @@ def build(
         audit=audit,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         **timing,
@@ -481,6 +483,7 @@ async def test_a_hanging_activation_does_not_block_the_queue() -> None:
         audit=ports.audit,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=NoCallLog(),
         trusted=trusted,
         escalations=escalations,
     )

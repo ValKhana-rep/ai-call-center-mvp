@@ -17,7 +17,7 @@ import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { snapshotProblem, snapshotFileProblem, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, isSessionEndOkLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, unlinkSync, renameSync } from "node:fs";
 import { assertBookingWindow } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
@@ -1470,16 +1470,16 @@ test("X-10 marker tie prevention: waitNextMs advances past the previous marker e
   assert.equal(waited, 1_700_000_000_001);
 });
 
-test("worker call log watcher: tails synthetic log for committed calls.log_call and times out when absent", async () => {
+test("worker call log watcher: tails synthetic log for committed calls.end_call_log and times out when absent", async () => {
   assert.equal(CALL_LOG_WAIT_MS, 90000);
-  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "failed"}'), false);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.end_call_log", "status": "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.end_call_log", "status": "failed"}'), false);
   assert.equal(isCallLogCommittedLine('{"ai_method": "booking.book", "status": "committed"}'), false);
 
   const dir = tmp();
   const log = join(dir, "worker.log");
   // Historical line before the run starts must be ignored.
-  writeFileSync(log, '{"ai_method": "calls.log_call", "status": "committed", "seq": 0}\n');
+  writeFileSync(log, '{"ai_method": "calls.end_call_log", "status": "committed", "seq": 0}\n');
 
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
@@ -1494,7 +1494,8 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
 
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
-      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1", "room": "r1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.end_call_log", "status": "committed", "session": "s1", "room": "r1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:21Z INFO {"ai_method": "session.end_session", "status": "ok", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -1523,11 +1524,13 @@ test("upgradeCap and upgrade-cap.mjs refuse targets above DEFAULT_CALL_CAP (8)",
   assert.equal(readCounter(path).cap, 3);
 });
 
-test("isCallLogCommittedLine tolerates JSON whitespace and requires literal calls.log_call", () => {
-  assert.equal(isCallLogCommittedLine('{"ai_method":"calls.log_call","status":"committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.log_call",  "status":  "committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.log_call" , "status" : "committed"}'), true);
+test("isCallLogCommittedLine tolerates JSON whitespace and requires literal calls.end_call_log", () => {
+  assert.equal(isCallLogCommittedLine('{"ai_method":"calls.end_call_log","status":"committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.end_call_log",  "status":  "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.end_call_log" , "status" : "committed"}'), true);
   assert.equal(isCallLogCommittedLine('{"ai_method": "callsXlog_call", "status": "committed"}'), false);
+  // The retired method never matches: a committed calls.log_call record is not the call log end.
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), false);
 });
 
 test("stop rule: receptionist.usage call-usage summary with errors=none and key=unavailable telemetry do not stop", () => {
@@ -2071,4 +2074,45 @@ test("run-call wiring: the reserve callback fails closed for a campaign with no 
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /if \(campaignId === AH_CAMPAIGN\.id\) \{/);
   assert.match(src, /return reservation\.calls;\n\s*\}\n\s*\/\/ Fail closed[^\n]*\n\s*throw new Error\(`campaign \$\{campaignId\} has no reservation path; no call reserved \(fail closed\)`\);/);
+});
+
+test("call end: the call log end alone is not enough; the session end record is needed too, in either order", () => {
+  const onlyLog = createCallLogWatcher(() => {});
+  onlyLog.bindRoom("r1");
+  onlyLog.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
+  assert.equal(onlyLog.committed, false, "the end_session record has not been written yet");
+  onlyLog.record('{"ai_method": "session.end_session", "status": "ok", "room": "r1"}');
+  assert.equal(onlyLog.committed, true);
+
+  const sessionFirst = createCallLogWatcher(() => {});
+  sessionFirst.bindRoom("r1");
+  sessionFirst.record('{"ai_method": "session.end_session", "status": "ok", "room": "r1"}');
+  assert.equal(sessionFirst.committed, false);
+  sessionFirst.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
+  assert.equal(sessionFirst.committed, true);
+});
+
+// S1-4c PR C review R2-1: the worker's own records. session.end_session is unkeyed, so the server
+// answers `ok` (boundary.py: an unkeyed body that returns is Outcome("ok")); keyed writes answer
+// `committed` (the real calls.log_call and session.start_session lines). Both lines below are real
+// fixture lines (worker-benign-call-logs.txt:61-62); the refused and failed variants are those same
+// lines with only the status changed.
+test("R2-1: the real session.end_session record (status ok) is the session end; a refused or failed one is not", () => {
+  const lines = readFileSync(join(HERE, "fixtures", "worker-benign-call-logs.txt"), "utf8").split(/\r?\n/);
+  const realLogRecord = lines.find((l) => l.includes('"ai_method": "calls.log_call"'));
+  const realSessionEnd = lines.find((l) => l.includes('"ai_method": "session.end_session"'));
+  assert.ok(realLogRecord && realSessionEnd, "the fixture holds both real records");
+  assert.equal(isSessionEndOkLine(realSessionEnd), true);
+  assert.equal(isSessionEndOkLine(realSessionEnd.replace('"status": "ok"', '"status": "rejected"')), false);
+  assert.equal(isSessionEndOkLine(realSessionEnd.replace('"status": "ok"', '"status": "failed"')), false);
+  // The keyed call-log write answers committed (the same envelope path as the real calls.log_call).
+  const endCallLog = realLogRecord.replace('"ai_method": "calls.log_call"', '"ai_method": "calls.end_call_log"');
+  assert.equal(isCallLogCommittedLine(endCallLog), true);
+  // The watcher needs both records of the bound room; the real session end alone is not enough.
+  const w = createCallLogWatcher(() => {});
+  w.bindRoom("acc-p1-c3-20261208t000000z");
+  w.record(endCallLog);
+  assert.equal(w.committed, false);
+  w.record(realSessionEnd);
+  assert.equal(w.committed, true);
 });

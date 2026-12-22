@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx2
+from tests.call_log_stub import NoCallLog
 
 from receptionist import tools
 from receptionist.call_wiring import CurrentSession, EscalationMap, build_effects
@@ -117,6 +118,7 @@ def _handlers(
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         tasks=tasks,
@@ -146,6 +148,7 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                 if not await call.runtime.start():
                     ledger.check("ask.committed", False)
                     return
+                call.writer.start()  # calls.start_call_log at connect; the end is in _open_call
                 committed: list[tuple[str, int | None, int | None]] = []
                 await tools.escalate(
                     call.client,
@@ -306,6 +309,7 @@ async def _run_cleared(
                 if not await call.runtime.start():
                     ledger.check(f"{reason}.escalated", False)
                     return
+                call.writer.start()  # calls.start_call_log at connect; the end is in _open_call
                 committed: list[tuple[str, int | None, int | None]] = []
                 await tools.escalate(
                     call.client,

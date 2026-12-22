@@ -28,6 +28,7 @@ from receptionist.call_wiring import (
 )
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.transcript import TranscriptNotConfirmed
+from tests.call_log_stub import NoCallLog
 from tests.test_supervisor import (
     GUEST,
     STAFF,
@@ -219,6 +220,7 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
         "transcript": None,
+        "call_log": NoCallLog(),
         "trusted": None,
         "escalations": EscalationMap(),
     }
@@ -334,6 +336,8 @@ def test_the_effect_table_registers_the_handled_heads_only() -> None:
         "frappe.end_session",
         "frappe.end_session_if_started",
         "frappe.store_transcript",
+        "frappe.call_log_start",
+        "frappe.call_log_end",
         "frappe.call_live_set",
         "frappe.call_live_clear",
         "frappe.reset_after_recovery",
@@ -396,6 +400,10 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         async def store_at_shutdown(self) -> None:
             steps.append("transcript")
 
+    class CallLog:
+        async def end_at_shutdown(self, *, disconnected: bool) -> None:
+            steps.append("call_log")
+
     shutdown = CallShutdown(
         supervisor=Supervisor(),
         usage_ledger=Usage(),
@@ -410,12 +418,14 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         endpoint=lambda: None,
         silence=SilenceKeepalive(),
         transcript=Transcript(),
+        call_log=CallLog(),
     )
     await shutdown()
     await shutdown()
     assert steps == [
         "supervisor",
         "transcript",
+        "call_log",
         "emit",
         "settle",
         "flush",

@@ -22,6 +22,7 @@ from receptionist.call_wiring import (
 from receptionist.config import ApiCredential
 from receptionist.contract import CallOutcome
 from receptionist.keepalive import SilenceKeepalive
+from tests.call_log_stub import NoCallLog
 from tests.contract_fake import FakeSite
 from tests.handoff_support import REQUEST_GRANT, STAFF_USER, add_staff, staff_post
 from tests.session_support import Call, open_call
@@ -89,6 +90,7 @@ def wire(
         audit=ports.audit,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         retry_ms=(1, 2),

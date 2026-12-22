@@ -37,10 +37,13 @@ from tests.session_support import (
     CALLER_EMAIL,
     COMPLETE,
     END,
-    LOG,
+    END_LOG,
     START,
+    START_LOG,
     VERIFY,
     Call,
+    connect_log,
+    finish,
     open_call,
     seed_contacts,
     token_of,
@@ -115,12 +118,13 @@ async def profile_call(
     seed_booking(site)
     seed_profile(site)
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)
         async with AgentSession(llm=FakeLLM(fake_responses=script)) as session:
             await session.start(agent)
             yield session, agent, call
             history = json.dumps(session.history.to_dict(), default=str)
-        await call.runtime.close(disconnected=True)
+        await finish(call, disconnected=True)
     secrets = [
         *MARKERS,
         *site.issued_tokens,
@@ -184,8 +188,16 @@ async def test_e2e03_verified_customer_profile_lookup_scenario(
         expect_tool_turn(r3, "check_verification", {}, view("verified"))
         r4 = await say(session, "Now check my profile.")
         expect_tool_turn(r4, "get_my_profile", {}, expected_profile)
-    assert [r.path for r in site.requests] == [START, VERIFY, COMPLETE, GET_PROFILE, LOG, END]
-    assert site.requests[4].headers["x-ai-session"] == rotated
+    assert [r.path for r in site.requests] == [
+        START,
+        START_LOG,
+        VERIFY,
+        COMPLETE,
+        GET_PROFILE,
+        END_LOG,
+        END,
+    ]
+    assert site.requests[5].headers["x-ai-session"] == rotated
     assert site.requests[-1].params == {"outcome": "resolved_by_ai"}
 
 
@@ -302,9 +314,9 @@ async def test_e2e28_profile_update_conflict_forbidden_and_replay_scenario(
         "Email",
         v4,
     )
-    # start_session, verify_customer, complete_verification, 2 profile updates, log_call,
-    # end_session
-    assert site.writes == 7
+    # start_session, start_call_log, verify_customer, complete_verification, 2 profile updates,
+    # end_call_log, end_session
+    assert site.writes == 8
     replay_keys = [
         r.headers["idempotency-key"] for r in site.requests[-4:-2] if r.path == UPDATE_PROFILE
     ]

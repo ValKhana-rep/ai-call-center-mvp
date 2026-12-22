@@ -15,6 +15,7 @@ for it, and typed on the code entry. The code is never written to the verdict or
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 import uuid
@@ -35,6 +36,7 @@ from tests.fake_llm import FakeLLM, FakeLLMResponse
 from tests.test_booking_scenarios import harness_confirms, say
 
 from receptionist.agent import Receptionist
+from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
@@ -74,6 +76,14 @@ REQUIRED_CHECKS = (
     "booking.committed",
     "book.retry_same_key",
     "call_log.count",
+    "call_log.ended",
+    "call_log.log_call_refused",
+    "call_log.replay_no_second_comment",
+    "call_log.status",
+    "call_log.ticket_refused",
+    "call_log.ticket_retry_committed",
+    "crm_call_log.count",
+    "crm_call_log.placeholders",
     "event.duration",
     "find.slot_found",
     "find.timezone",
@@ -92,6 +102,9 @@ T_VERIFY = "Hi, I would like a sunrise sound bath. My email is alex.rivera@examp
 T_FIND = "Any sound bath times on that day?"
 T_PROPOSE = "The first time, please."
 T_BOOK = "Yes, book it."
+
+
+logger = logging.getLogger("lane.ah04")
 
 
 class LaneEnvError(RuntimeError):
@@ -243,6 +256,7 @@ class _Call:
     client: FrappeClient
     trusted: FrappeClient
     runtime: SessionRuntime
+    writer: CallLogWriter
 
 
 @asynccontextmanager
@@ -261,10 +275,19 @@ async def _open_call(
         FrappeClient(frappe_url, trusted, session=context, transport=transport) as trusted_client,
     ):
         runtime = SessionRuntime(client, trusted_client, external_session_ref=ref, clock=_now)
+        writer = CallLogWriter(
+            trusted_client, runtime, call_key=ref, clock=_now, end_reason=lambda: "guest_hangup"
+        )  # the lane ends its calls normally: Completed
         try:
-            yield _Call(client, trusted_client, runtime)
+            yield _Call(client, trusted_client, runtime, writer)
         finally:
-            await runtime.close(disconnected=True)
+            try:
+                await writer.end(disconnected=True)  # calls.end_call_log, before end_session
+            except CallLogNotConfirmed:
+                # Not confirmed after the lane's own attempts: the session still ends below.
+                logger.warning("lane call log end not confirmed")
+            finally:
+                await runtime.close(disconnected=True)
 
 
 def _now() -> datetime:
@@ -398,6 +421,7 @@ async def _converse(
     ledger.check("session.started", started, "true", str(started).lower())
     if not started:
         return None
+    call.writer.start()  # calls.start_call_log at connect, as a tracked task
     agent = Receptionist(call.client, trusted=call.trusted, clock=_now)
     llm = FakeLLM()
     _add_tool_step(llm, T_VERIFY, "verify_customer", {"contact_ref": CONTACT_EMAIL}, "lane-vc-1")
@@ -533,10 +557,182 @@ async def _check_session(ledger: Ledger, admin: _Admin, ref: str) -> None:
     sessions = await admin.rows("AI Session", [["external_session_ref", "=", ref]], ["name"])
     ledger.check("session.count", len(sessions) == 1, "1", str(len(sessions)))
     if len(sessions) == 1:
-        call_logs = await admin.rows(
-            "TP Call Log", [["name", "=", f"AI-CALL-{sessions[0]['name']}"]], ["name"]
+        name = sessions[0]["name"]
+        tp = await admin.rows("TP Call Log", [["name", "=", f"AI-CALL-{name}"]], ["name", "status"])
+        ledger.check("call_log.count", len(tp) == 1, "1", str(len(tp)))
+        ledger.check(
+            "call_log.status",
+            len(tp) == 1 and tp[0]["status"] == "Completed",
+            "Completed",
+            str(tp[0]["status"]) if tp else "none",
         )
-        ledger.check("call_log.count", len(call_logs) == 1, "1", str(len(call_logs)))
+        crm = await admin.rows(
+            "CRM Call Log",
+            [["name", "=", f"AI-CRM-CALL-{name}"]],
+            ["name", "from", "to", "status"],
+        )
+        ledger.check("crm_call_log.count", len(crm) == 1, "1", str(len(crm)))
+        # The CRM row has no real number: both fixed placeholders are "0" (call-logs.md section 3).
+        placeholders = len(crm) == 1 and crm[0]["from"] == "0" and crm[0]["to"] == "0"
+        observed = f"{crm[0]['from']} {crm[0]['to']}" if len(crm) == 1 else "none"
+        ledger.check("crm_call_log.placeholders", placeholders, "from 0, to 0", observed)
+
+
+END_LOG_PATH = "/api/method/ai_call_center.api.calls.end_call_log"
+LOG_CALL_PATH = "/api/method/ai_call_center.api.calls.log_call"  # not published: raw POST only
+LOG_SUMMARY = "Synthetic lane call log summary."
+
+
+async def _comments_on(admin: _Admin, doctype: str, name: str) -> int:
+    rows = await admin.rows(
+        "Comment",
+        [["reference_doctype", "=", doctype], ["reference_name", "=", name]],
+        ["name"],
+    )
+    return len(rows)
+
+
+async def _post_as_trusted(
+    http: httpx2.AsyncClient,
+    credential: ApiCredential,
+    session_token: str,
+    path: str,
+    key: str,
+    body: dict[str, Any],
+) -> tuple[int, Any, Any]:
+    """A raw POST as the trusted runtime, for a method the client no longer publishes (log_call).
+    Returns the HTTP status and the envelope's status and code only (never the reason: the
+    boundary keeps the reason in the body, the audit row and the server log)."""
+    headers = {
+        "Authorization": credential.authorization(),
+        "Accept": "application/json",
+        "Idempotency-Key": key,
+        "X-AI-Session": session_token,
+    }
+    response = await http.post(path, json=body, headers=headers)
+    try:
+        envelope = response.json().get("message")
+    except ValueError:
+        envelope = None
+    if not isinstance(envelope, dict):
+        return response.status_code, None, None
+    return response.status_code, envelope.get("status"), envelope.get("code")
+
+
+async def _check_call_log_end(
+    ledger: Ledger,
+    call: _Call,
+    admin: _Admin,
+    http: httpx2.AsyncClient,
+    creds: dict[str, ApiCredential],
+    ref: str,
+) -> None:
+    """The true end of the booked call, then the two refusals a second write must meet: the end
+    replayed with its own key and body (committed, no second summary comment) and log_call after
+    the start (refused as policy_refused, the server's call_already_logged)."""
+    await call.writer.end(disconnected=True)  # calls.end_call_log, before end_session
+    params = call.writer.end_params
+    ledger.check(
+        "call_log.ended",
+        call.writer.state == "ended" and params is not None,
+        "ended",
+        call.writer.state,
+    )
+    sessions = await admin.rows("AI Session", [["external_session_ref", "=", ref]], ["name"])
+    if len(sessions) != 1 or params is None:
+        ledger.check("call_log.replay_no_second_comment", False, "one session", str(len(sessions)))
+        ledger.check("call_log.log_call_refused", False, "policy_refused", "no session")
+        return
+    tp = f"AI-CALL-{sessions[0]['name']}"
+    before = await _comments_on(admin, "TP Call Log", tp)
+    replay = await call.trusted.call(
+        "calls.end_call_log", dict(params), idempotency_key=f"end-{ref}", max_attempts=1
+    )
+    after = await _comments_on(admin, "TP Call Log", tp)
+    ledger.check(
+        "call_log.end_replay",
+        replay.succeeded,
+        "committed",
+        str(replay.status),
+    )
+    ledger.check(
+        "call_log.replay_no_second_comment",
+        before >= 1 and after == before,
+        "same comment count",
+        f"{before} then {after}",
+    )
+    session_token = call.trusted.session.token
+    if session_token is None:
+        ledger.check("call_log.log_call_refused", False, "policy_refused", "no session token")
+        return
+    body = {
+        "direction": "inbound",
+        "started_at": params["started_at"],
+        "ended_at": params["ended_at"],
+        "summary": LOG_SUMMARY,
+        "outcome": params["outcome"],
+    }
+    _http_status, status, code = await _post_as_trusted(
+        http, creds[TRUSTED], session_token.reveal(), LOG_CALL_PATH, f"log-{ref}", body
+    )
+    ledger.check(
+        "call_log.log_call_refused",
+        status == "rejected" and code == "policy_refused",
+        "rejected policy_refused",
+        f"{status} {code}",
+    )
+
+
+async def _check_ticket_retry(
+    ledger: Ledger,
+    admin: _Admin,
+    ref: str,
+    frappe_url: str,
+    creds: dict[str, ApiCredential],
+    transport: httpx2.AsyncBaseTransport,
+) -> None:
+    """An end with an unknown ticket is refused (nothing written), then the same key without the
+    ticket commits: the refusal rolled its claim back. A second, fresh call for this check."""
+    async with _open_call(frappe_url, creds[RECEPTIONIST], creds[TRUSTED], transport, ref) as call:
+        if not await call.runtime.start():
+            ledger.check("call_log.ticket_refused", False, "rejected", "session not started")
+            return
+        started = _now()
+        refused = await call.trusted.call(
+            "calls.end_call_log",
+            {
+                "started_at": started.isoformat(),
+                "ended_at": _now().isoformat(),
+                "status": "Completed",
+                "outcome": "resolved_by_ai",
+                "summary": LOG_SUMMARY,
+                "ticket_id": "HD-LANE-UNKNOWN",
+            },
+            idempotency_key=f"end-{ref}",
+            max_attempts=1,
+        )
+        ledger.check(
+            "call_log.ticket_refused",
+            not refused.succeeded and refused.code == "policy_refused",
+            "rejected policy_refused",
+            f"{refused.status} {refused.code}",
+        )
+        call.writer.start()  # the connect is sent now; the end waits for it inside the writer
+        await call.writer.end(disconnected=True)
+        retried = call.writer.state == "ended"
+    rows = await admin.rows("AI Session", [["external_session_ref", "=", ref]], ["name"])
+    committed = False
+    if len(rows) == 1:
+        tp = await admin.rows(
+            "TP Call Log", [["name", "=", f"AI-CALL-{rows[0]['name']}"]], ["name", "status"]
+        )
+        committed = len(tp) == 1 and tp[0]["status"] == "Completed"
+    ledger.check(
+        "call_log.ticket_retry_committed",
+        retried and committed,
+        "ended and Completed",
+        f"ended={retried} completed={committed}",
+    )
 
 
 async def _run(ledger: Ledger, env: LaneEnv, creds: dict[str, ApiCredential]) -> None:
@@ -558,10 +754,13 @@ async def _run(ledger: Ledger, env: LaneEnv, creds: dict[str, ApiCredential]) ->
                 env.frappe_url, creds[RECEPTIONIST], creds[TRUSTED], transport, ref
             ) as call:
                 booked = await _converse(ledger, call, transport, inbox, day)
-            # The runtime closed on exit above, so the call log exists before the read-back.
+                # The session is still bound here: the end replay and the refused log_call need it.
+                await _check_call_log_end(ledger, call, admin, http, creds, ref)
+            # The runtime closed on exit above (its call log ended inside), so the rows exist.
             if booked is not None:
                 await _check_records(ledger, admin, booked)
             await _check_session(ledger, admin, ref)
+            await _check_ticket_retry(ledger, admin, f"{ref}-t", env.frappe_url, creds, transport)
     finally:
         await inner.aclose()
 

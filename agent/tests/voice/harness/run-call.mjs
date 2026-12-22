@@ -366,7 +366,7 @@ async function main(args) {
     });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
-  // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  // Reuses the same log tail for both stop rules and the post-hangup calls.end_call_log write.
   // Losing the worker log monitor ends the active call (finding 2): the run is aborted and the browser closes now, so no
   // call runs unobserved. Coverage is then not established, so the reservation is never finalized as DONE.
   const endCallMonitorLost = () => {
@@ -707,7 +707,7 @@ async function main(args) {
     }
     if (!args.offline) {
       // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
-      // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
+      // (`calls.end_call_log` with `status: "committed"`, written when the call ends; wait up to 90 s).
       if (wren && wrenConnected && guestMonitor && guestMonitor.current()?.state !== "ended") {
         await page.click(tid(WREN.hangup)).catch(() => {});
       }
@@ -722,7 +722,7 @@ async function main(args) {
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
       console.log(callLogMsg);
-      // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
+      // End clock sample (X-10): the second offset, after the worker's call end records (calls.end_call_log and session.end_session) have landed.
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
       verdict.pending_hub_steps = [

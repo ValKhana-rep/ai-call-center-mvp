@@ -36,7 +36,15 @@ from receptionist.voice import VoiceStack, build_voice
 from tests.conftest import MARKERS
 from tests.contract_fake import FakeSite
 from tests.fake_llm import FakeLLM
-from tests.session_support import CALLER_EMAIL, END, LOG, open_call, seed_contacts
+from tests.session_support import (
+    CALLER_EMAIL,
+    END,
+    END_LOG,
+    connect_log,
+    finish,
+    open_call,
+    seed_contacts,
+)
 from tests.test_handoff import FakeAgentSession, count
 from tests.test_session_scenarios import harness_enters
 
@@ -269,13 +277,15 @@ async def test_the_handover_line_is_omitted_when_the_voice_cannot_speak_fixed_te
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         session = FakeAgentSession()
         left: list[int] = []
+        await call.writer.end(disconnected=False)  # the finalizer ends the call log first
         await finish_handover(session, call.runtime, leave=lambda: left.append(1), fixed_line=False)
         # silenced, closed, ended once; nothing was spoken and no model text stood in for it
         assert session.order == ["input:False", "interrupt:True", "aclose"]
         assert session.said == [] and left == [1] and call.runtime.state == "ended"
-        assert count(site, LOG) == 1 and count(site, END) == 1
+        assert count(site, END_LOG) == 1 and count(site, END) == 1
 
 
 async def test_the_handover_line_is_still_spoken_verbatim_on_the_pipeline_path(
@@ -311,9 +321,10 @@ async def test_the_call_summary_records_the_actual_provider_and_model(
     voice: VoiceInfo,
 ) -> None:
     async with open_call(site, credential, trusted_credential, voice=voice) as call:
-        await call.runtime.close()
-        await call.runtime.close(disconnected=True)  # the shutdown callback: still once
-    assert count(site, LOG) == 1 and count(site, END) == 1
+        await connect_log(call)
+        await finish(call)
+        await finish(call, disconnected=True)  # the shutdown callback: still once
+    assert count(site, END_LOG) == 1 and count(site, END) == 1
     (log,) = site.call_logs.values()
     assert f"Voice: {voice.provider} {voice.model}." in log.summary
     assert log.summary.startswith("AI receptionist call (structured summary, no transcript). ")
@@ -428,6 +439,7 @@ async def test_nothing_secret_reaches_the_gemini_model_its_tool_surface_the_logs
     stack = gemini_stack()
     seen: list[str] = [INSTRUCTIONS]
     async with open_call(site, credential, trusted_credential, voice=stack.info) as call:
+        await connect_log(call)
         agent = Receptionist(
             call.client, model=stack.model, trusted=call.trusted, clock=lambda: site.now
         )
@@ -447,8 +459,8 @@ async def test_nothing_secret_reaches_the_gemini_model_its_tool_surface_the_logs
         assert await harness_enters(site, agent) == "verified"
         seen.append(await functions["check_verification"]())
         seen.append(await functions["get_my_profile"]())
-        await call.runtime.close()
-        await call.runtime.close(disconnected=True)
+        await finish(call)
+        await finish(call, disconnected=True)
     (log,) = site.call_logs.values()
     seen.append(log.summary)
     seen.append(" ".join(CallUsage(stack.info).fields(make_usage(gemini=True)).values()))
@@ -466,7 +478,7 @@ async def test_nothing_secret_reaches_the_gemini_model_its_tool_surface_the_logs
         for secret in secrets:
             assert secret not in text
     assert "Voice: gemini-live gemini-3.8-live." in log.summary
-    assert count(site, LOG) == 1 and count(site, END) == 1
+    assert count(site, END_LOG) == 1 and count(site, END) == 1
 
 
 # --- S1-4b: model per session, sliding-window compression, the 3.8 thinking guard ---------------

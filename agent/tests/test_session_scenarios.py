@@ -27,11 +27,14 @@ from tests.session_support import (
     CALLER_EMAIL,
     COMPLETE,
     END,
+    END_LOG,
     KB,
-    LOG,
     START,
+    START_LOG,
     VERIFY,
     Call,
+    connect_log,
+    finish,
     open_call,
     seed_contacts,
     token_of,
@@ -90,12 +93,13 @@ async def call_with(
     seed_contacts(site)
     seed_booking(site)
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)
         async with AgentSession(llm=FakeLLM(fake_responses=script)) as session:
             await session.start(agent)
             yield session, agent, call
             history = json.dumps(session.history.to_dict(), default=str)
-        await call.runtime.close(disconnected=True)
+        await finish(call, disconnected=True)
     # Nothing secret reached the chat context: no credential (original or rotated), verification
     # code, challenge ID or trusted-runtime key.
     secrets = [*MARKERS, *site.issued_tokens, *(c.code for c in site.challenges.values())]
@@ -129,9 +133,9 @@ async def test_anonymous_call_answers_from_the_kb_and_ends_with_an_evidence_outc
         expect_tool_turn(result, "search_kb", {"query": "opening hours"}, answer)
         anonymous = token_of(call)
         assert not call.client.session.is_verified(site.now)
-    assert [r.path for r in site.requests] == [START, KB, LOG, END]
-    assert site.requests[1].headers["x-ai-session"] == anonymous
-    assert site.requests[3].params == {"outcome": "resolved_by_ai"}
+    assert [r.path for r in site.requests] == [START, START_LOG, KB, END_LOG, END]
+    assert site.requests[2].headers["x-ai-session"] == anonymous
+    assert site.requests[4].params == {"outcome": "resolved_by_ai"}
     assert call.runtime.final_outcome == "resolved_by_ai"
 
 
@@ -197,15 +201,16 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
         expect_tool_turn(result, "book", {"slot_id": SLOT_1400}, booked(14))
     assert [r.path for r in site.requests] == [
         START,
+        START_LOG,
         VERIFY,
         COMPLETE,
         PROPOSE,
         CONFIRM,
         BOOK,
-        LOG,
+        END_LOG,
         END,
     ]
-    for request in site.requests[4:]:
+    for request in site.requests[5:]:
         assert request.headers["x-ai-session"] == rotated  # never the anonymous credential
     assert site.appointments["APP-00003"].customer == "CONT-SYN-0001"
     assert site.requests[-1].params == {"outcome": "resolved_by_ai"}
@@ -317,6 +322,6 @@ async def test_session_expiry_mid_call_reports_session_ended_and_starts_nothing_
         assert await call.runtime.start() is False
     # One session for the whole call; nothing after the expiry except the refused KB read, and no
     # end_session for a session the server already ended.
-    assert [r.path for r in site.requests] == [START, KB, KB]
+    assert [r.path for r in site.requests] == [START, START_LOG, KB, KB]
     assert len(site.issued_tokens) == 1
     assert call.runtime.final_outcome == "resolved_by_ai"

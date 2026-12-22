@@ -79,9 +79,6 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # SEC-02f customer profile rows (docs/12 §1.7, §2.1).
         MethodSpec("customer.get_my_profile", "GET", keyed=False),
         MethodSpec("customer.update_profile_field", "POST", keyed=True),
-        # CALL-01 (`call-01-log-call` api/calls.py; docs/12 CALL-01): trusted-runtime only, keyed
-        # (kind `calls.log_call`), bound to the session; one call log per session.
-        MethodSpec("calls.log_call", "POST", keyed=True),
         # S1-10 (events.md §3): lifecycle events; runtime only, bound session, unkeyed.
         MethodSpec("calls.record_call_event", "POST", keyed=False),
         # S1-8 (transcripts.md section 4; contract name calls.store_transcript): runtime only,
@@ -116,7 +113,6 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
         "session.verification_state",
         "verification.complete_verification",
         "booking.confirm_booking_choice",
-        "calls.log_call",
         "calls.record_call_event",
         "transcripts.store_transcript",
         "handoff.list_pending",
