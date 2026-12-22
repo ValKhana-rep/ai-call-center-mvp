@@ -192,6 +192,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		for role in CUSTOMER_ROLES:
 			with self.subTest(role=role):
 				principal, ticket = self.linked_customer(role)
+				self.assert_logged_in(principal)
 				paths = read_paths(principal, ticket)
 				doc = paths["document"]
 				self.assertEqual(doc.status, 200, doc.body)  # the ticket is readable: not a refusal
@@ -222,7 +223,9 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		for role in NOD_ROLES:
 			with self.subTest(role=role):
 				principal = self.residue.user(unique(role.lower().replace(" ", "")), [role])
+				self.assert_logged_in(principal)
 				for label, response in read_paths(principal, ticket).items():
+					self.assertNotEqual(response.status, 401, (role, label, response.body))  # not a dead key
 					canary_free(body_text(response), f"{role} {label}")
 
 	def test_staff_roles_read_the_values_through_every_route(self) -> None:
@@ -243,6 +246,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		is checked for the canary and the values."""
 		ticket = self.saved_by_runtime(label="smnoagent")
 		principal = self.residue.user(unique("smplain"), ["System Manager"])
+		self.assert_logged_in(principal)
 		paths = read_paths(principal, ticket)
 		self.assertEqual(paths["form_load"].status, 403, paths["form_load"].body)
 		self.assertEqual(paths["document"].status, 403, paths["document"].body)
@@ -272,12 +276,16 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 					doc.set(NAME, "Someone Else")
 					with self.assertRaises(boundary.ProtectedRecordError):
 						doc.save()
+					# read BEFORE the rollback: this transaction would see a value it had written
+					after_save = frappe.db.get_value(TICKET, ticket, NAME)
 					frappe.db.rollback()
 					with self.assertRaises(boundary.ProtectedRecordError):
 						client_set_value(TICKET, ticket, NUMBER, "+15550100999")
+					after_set = frappe.db.get_value(TICKET, ticket, NUMBER)
 					frappe.db.rollback()
 				finally:
 					frappe.set_user("Administrator")
+				self.assertEqual((after_save, after_set), (CANARY_NAME, CANARY_NUMBER_STORED), role)
 				row = self.row(ticket)
 				self.assertEqual(row[NAME], CANARY_NAME, role)
 				self.assertEqual(row[NUMBER], CANARY_NUMBER_STORED, role)

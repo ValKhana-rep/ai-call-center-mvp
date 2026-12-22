@@ -98,6 +98,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def test_receptionist_and_automation_cannot_call_it(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
+		self.assert_logged_in(self.ai)
 		response, _corr = self.raw_set(session, ticket, principal=self.ai)
 		self.assert_refused(response, "forbidden")
 		self.assertTrue(self.empty(ticket))
@@ -106,6 +107,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		both = self.residue.user("both", [TRUSTED_ROLE, AI_RECEPTIONIST])
 		session = self.new_session()
 		ticket = self.escalate(session)
+		self.assert_logged_in(both)
 		response, _corr = self.raw_set(session, ticket, principal=both)
 		self.assert_refused(response, "forbidden")
 		self.assertTrue(self.empty(ticket))
@@ -220,6 +222,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		ticket = self.escalate(session)
 		versions = frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ticket})
 		self.assertEqual(self.set_details(session, ticket).status, 200)
+		frappe.db.rollback()  # fresh snapshot: the save committed in another connection
 		self.assertEqual(frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ticket}), versions)
 
 	def test_journal_carries_hmac_digests_not_the_raw_values(self) -> None:
@@ -261,6 +264,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		first = self.set_details(session, ticket, key=key)
 		second = self.set_details(session, ticket, key=key)
 		self.assertEqual((first.status, second.status), (200, 200))
+		frappe.db.rollback()  # fresh snapshot: both requests committed in other connections
 		self.assertEqual(
 			frappe.db.count("AI Operation", {"kind": callback_details.KIND, "target_name": ticket}), 1
 		)
@@ -329,6 +333,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertEqual(response.status, 500, response.body)
 		self.assertTrue(self.empty(ticket))
 		committed = {"kind": callback_details.KIND, "target_name": ticket, "status": "committed"}
+		frappe.db.rollback()  # fresh snapshot: the failed request ran in another connection
 		self.assertEqual(frappe.db.count("AI Operation", committed), 0)
 
 	def test_no_contact_lead_customer_or_comment_is_created_or_read_by_the_save(self) -> None:
@@ -337,6 +342,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		doctypes = ("Contact", "Lead", "Customer", "HD Customer", "Comment", "Version", "ToDo")
 		before = {dt: frappe.db.count(dt) for dt in doctypes}
 		self.assertEqual(self.set_details(session, ticket).status, 200)
+		frappe.db.rollback()  # fresh snapshot: the save committed in another connection
 		self.assertEqual({dt: frappe.db.count(dt) for dt in doctypes}, before)
 
 	# --- retention -------------------------------------------------------------------------------------
@@ -719,6 +725,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		before = frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ticket})
 		callback_details.purge()
 		self.assertEqual(frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ticket}), before)
+		self.assertTrue(self.empty(ticket))  # positive control: the purge did write this ticket
 
 	def test_reopened_ticket_does_not_get_its_details_back(self) -> None:
 		session = self.new_session()
@@ -772,8 +779,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 				frappe.delete_doc(TICKET, ticket)
 		finally:
 			frappe.set_user("Administrator")
+		# read BEFORE any rollback: this transaction sees its own writes, and a rollback would hide one
+		row = frappe.db.get_value(TICKET, ticket, [NAME, NUMBER], as_dict=True)
 		frappe.db.rollback()
-		row = self.row(ticket)
 		self.assertEqual(row[NAME], CANARY_NAME)
 		self.assertEqual(row[NUMBER], CANARY_NUMBER_STORED)
 
@@ -789,8 +797,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 				duplicate_ticket(frappe.get_doc(TICKET, ticket), "Split copy")
 		finally:
 			frappe.set_user("Administrator")
-		frappe.db.rollback()
+		# read BEFORE the rollback: this transaction would see a copy it had written
 		copies = frappe.get_all(TICKET, filters={"ticket_split_from": ticket}, fields=["name"])
+		frappe.db.rollback()
 		self.assertEqual(copies, [])  # the refused insert left no copy at all
 		self.assertEqual(self.row(ticket)[NAME], CANARY_NAME)
 
@@ -807,8 +816,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		)
 		with self.assertRaises(boundary.ProtectedRecordError):
 			doc.insert(ignore_permissions=True)
+		written = frappe.db.exists(TICKET, {"subject": doc.subject})  # BEFORE the rollback that would hide it
 		frappe.db.rollback()
-		self.assertFalse(frappe.db.exists(TICKET, {"subject": doc.subject}))
+		self.assertFalse(written)
 
 	def test_merging_a_ticket_with_details_carries_no_value_to_the_target(self) -> None:
 		"""Helpdesk merge_ticket (hd_ticket/api.py:263, agent_only) copies comments, communications and attachments of
@@ -865,8 +875,14 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		response, _corr = self.raw_set(session, message_ticket)
 		self.assertEqual(response.status, 403)
 		with patch.object(ticket_api, "now_datetime", side_effect=RuntimeError("boom")):
-			self.assertEqual(self.set_details(session, ticket).status, 500)
-		for row in self.canary_rows_since("Error Log", self.started_at):
+			failed = self.set_details(session, ticket)
+		self.assertEqual(failed.status, 500, failed.body)
+		correlation = failed.message["correlation_id"]
+		rows = self.canary_rows_since("Error Log", self.started_at)  # fresh snapshot
+		# positive control: the 500 wrote its diagnostic row (boundary._log_diagnostic: a direct insert,
+		# committed inside after_request, so it is there when the response returns), and this search sees it
+		self.assertTrue(any(correlation in str(row.error) for row in rows), (correlation, len(rows)))
+		for row in rows:
 			text = json.dumps({k: str(v) for k, v in row.items()}, default=str)
 			for needle in (CANARY_NAME, "Quillfeather", "15550100777", "0100777"):
 				self.assertNotIn(needle, text)

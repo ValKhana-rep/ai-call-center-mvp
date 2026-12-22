@@ -161,6 +161,12 @@ class CallbackDetailsFixtures:
 		self.tickets.hd_customers.append(doc.name)
 		return str(doc.name)
 
+	def assert_logged_in(self, principal: Principal) -> None:
+		"""Positive control of a negative role test: the key works, so what the user is refused is not a 401.
+		``get_logged_user`` is open to every role here, AI service roles included (boundary allow-list)."""
+		response = http("GET", "/api/method/frappe.auth.get_logged_user", headers=principal.auth)
+		self.assertEqual((response.status, response.message), (200, principal.user), response.body)
+
 	def row(self, ticket: str):
 		frappe.db.rollback()  # fresh snapshot: the request committed in another connection
 		return frappe.db.get_value(
