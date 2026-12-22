@@ -263,7 +263,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		key = unique("g1-conflict")
 		self.assertEqual(self.set_details(session, ticket, key=key).status, 200)
 		response = self.set_details(session, ticket, name="Other Person", key=key)
-		self.assert_refused(response, "request_mismatch", status=409)
+		self.assert_refused(response, "idempotency_conflict", status=409)
 
 	def test_one_save_per_ticket_ever_refuses_another_key_with_the_same_values(self) -> None:
 		session = self.new_session()

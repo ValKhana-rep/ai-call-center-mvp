@@ -81,7 +81,7 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
   normalised form. Refused as `invalid_request` (400, reason `number_invalid`).
 - Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
-  stored result. The same key with other values is `409 request_mismatch` (journal rule).
+  stored result. The same key with other values is `409 idempotency_conflict` (reason `request_mismatch`, audit only).
 - Refused as `403 policy_refused` (the reason stays on the server, never in the body): `ticket_out_of_scope` (not a
   ticket of this session), `session_verified` (the session was verified at any time), `not_requested_callback`
   (`ai_callback` is not 1, `ai_handoff_type` is not `callback`, or `ai_handoff_status` is not `requested`),
