@@ -181,8 +181,9 @@ class TestVerificationTestInbox(VerificationTestCase):
 		quiet_for(idle_id, 24 * 60)  # well past the session idle window: the session is idle-expired
 		_live_id, live = self.session()
 		live_challenge = self.challenge(live, self.email)
-		self.assertEqual(self.messages_for(ended_challenge, idle_challenge), [])
-		self.assertEqual(len(self.messages_for(live_challenge)), 1)
+		# One read: a read consumes every message it lists, so a second read would come back empty by design.
+		seen = self.messages_for(ended_challenge, idle_challenge, live_challenge)
+		self.assertEqual([m["challenge_id"] for m in seen], [live_challenge])
 
 	def test_two_readers_at_once_each_code_reaches_exactly_one_answer(self) -> None:
 		_sid, session = self.session()
