@@ -112,7 +112,8 @@ async def test_page_requests_drive_the_real_endpoint_and_every_reply_field_is_re
 
 
 def test_cdn_script_is_the_pinned_livekit_client_with_its_sri() -> None:
-    # The literal URL, version (2.24.1) and SRI digest the page must load; a bump is a deliberate edit here.
+    # The literal URL, version (2.24.1) and SRI digest the page must load;
+    # a bump is a deliberate edit here.
     (cdn,) = CDN.findall(HTML)
     assert cdn == (PINNED_URL, "2.24.1", PINNED_SRI)
     assert f"livekit-client@{cdn[1]}" in README
