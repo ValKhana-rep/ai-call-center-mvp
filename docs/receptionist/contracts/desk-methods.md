@@ -89,7 +89,7 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   worker retries a lost response with the SAME key. A reopened ticket does not get the values back.
 - Nothing is saved on a refusal, and nothing is saved when the write fails (the operation rolls back, `500`).
 - Storage: three `HD Ticket` fields, `acc_callback_name`, `acc_callback_number`, `acc_callback_details_at`, at
-  **permission level 8** (the owner-approved deviation from the spec's level 9: level 8 is read and written natively
+  **permission level 8** (the coordinator-approved deviation from the spec's level 9: level 8 is read and written natively
   only by System Manager, Agent and Agent Manager, so no customer role (`HD Customer`, `HD Customer Manager`) and no
   Nod role (`AI Team Supervisor`, `AI Operations Manager`) reads them; no DocPerm, role or nod_access grant changed).
   Read-only, no copy, not in list view, global search or print. A direct field update (no `save`, so no Version row,
