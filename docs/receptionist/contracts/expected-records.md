@@ -159,7 +159,7 @@ What the AI says must equal the rows. S2-8 scores each AI statement in the trans
 | Per-scenario assertions from the JSON and the claim-vs-record check; staff segment duration and receiver = D-05 | S2-8 |
 | Snapshot diff covers every record type in the JSON; the round reset removes them | S3-6, S3-7 |
 
-**UNVERIFIED** (to prove on the pinned Frappe 16.65.0 / Helpdesk 16.3.0 / ERPNext 16.63.0 / CRM 16.8.0):
+**UNVERIFIED** (to prove on the pinned Frappe 16.65.0 / Helpdesk 16.3.0 / ERPNext 16.64.0 / CRM 16.8.0):
 
 | Item | Owner |
 |---|---|
