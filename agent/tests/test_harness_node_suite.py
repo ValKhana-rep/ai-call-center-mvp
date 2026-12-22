@@ -7,6 +7,7 @@ npm is missing this test FAILS with a clear message; it never skips silently.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -21,6 +22,31 @@ TAIL_LINES = 80
 
 def _tail(text: str) -> str:
     return "\n".join(text.splitlines()[-TAIL_LINES:])
+
+
+_NOT_OK = re.compile(r"^(\s*)not ok \d+ - ")
+BLOCK_LINES = 40
+FAILURE_LINES = 400
+
+
+def _failures(text: str) -> str:
+    """Each TAP `not ok` line with its YAML block (error, stack): a cut tail still names it."""
+    lines = text.splitlines()
+    out: list[str] = []
+    for n, line in enumerate(lines):
+        found = _NOT_OK.match(line)
+        if found is None:
+            continue
+        end = f"{found.group(1)}  ..."
+        block = [line]
+        for nxt in lines[n + 1 : n + 1 + BLOCK_LINES]:
+            block.append(nxt)
+            if nxt.rstrip() == end:
+                break
+        out.extend(block)
+    if not out:
+        return "(no `not ok` line found)"
+    return "\n".join(out[:FAILURE_LINES])
 
 
 def _run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -59,6 +85,8 @@ def test_harness_node_suite_passes() -> None:
     except subprocess.TimeoutExpired:
         pytest.fail(f"npm test in {HARNESS} timed out after {TEST_TIMEOUT_S}s")
     assert result.returncode == 0, (
-        f"npm test in {HARNESS} failed (exit {result.returncode}); output tail:\n"
+        f"npm test in {HARNESS} failed (exit {result.returncode}); failing tests:\n"
+        + _failures(result.stdout + result.stderr)
+        + "\noutput tail:\n"
         + _tail(result.stdout + result.stderr)
     )
