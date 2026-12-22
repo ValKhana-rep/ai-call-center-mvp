@@ -8,6 +8,17 @@ name: acc-lane
 # the step summary. Its verdict file is written from a step that runs even when the test fails,
 # and a missing or non-PASS verdict fails the job.
 #
+# Docs-only PRs are a recorded no-op PASS, not a skip. When every changed file is *.md, under docs/
+# or under .claude/skills/, the heavy steps are skipped and a verdict with "noop":"docs-only" and
+# "verdict":"PASS" is written, so the summary and the EVIDENCE still record a PASS for the head SHA.
+# Any other file, an empty diff or any error runs the full lane (fail closed).
+#
+# EVIDENCE (lane PR 2): the `lane-evidence` job (pull_request from this repository only, with
+# job-scoped statuses and pull-requests write) posts the commit status `acc-lane/evidence` on the
+# head SHA and keeps one SHA-bound comment per PR, marker `<!-- acc-lane-evidence v1 -->`, edited in
+# place. It holds the verdict, the checks and a History table of the last 50 runs. It is advisory
+# only: still NOT the gate; wiring into `ci` needs a separate owner decision.
+#
 # Secrets: the API keys are generated at runtime, masked with ::add-mask:: before any other use,
 # kept in a mode-600 file under RUNNER_TEMP, and never printed.
 #
@@ -35,6 +46,13 @@ jobs:
     name: acc-lane
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      # Read by the lane-evidence job. Sanitised by the verdict-out step.
+      verdict: ${{ steps.verdict-out.outputs.verdict }}
+      first_failure: ${{ steps.verdict-out.outputs.first_failure }}
+      verdict_sha256: ${{ steps.verdict-out.outputs.verdict_sha256 }}
+      checks: ${{ steps.verdict-out.outputs.checks }}
+      noop: ${{ steps.verdict-out.outputs.noop }}
     env:
       # Synthetic, test-only credentials for the disposable CI containers (same as ci.yml).
       MARIADB_ROOT_PASSWORD: "ci_root_password"
@@ -79,7 +97,60 @@ jobs:
         with:
           persist-credentials: false
 
+      # Docs-only classification. Fails closed: any doubt, error or empty diff runs the full lane.
+      - name: Classify the change (docs-only no-op or full lane)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -uo pipefail
+          base=""
+          case "${EVENT_NAME}" in
+            pull_request) base="${PR_BASE_SHA}" ;;
+            merge_group) base="${MERGE_GROUP_BASE_SHA}" ;;
+          esac
+          docs_only=false
+          reason=""
+          raw=""
+          if [ -z "${base}" ]; then
+            reason="event ${EVENT_NAME} is never a docs-only no-op"
+          elif ! git fetch --no-tags --depth=1 origin "${base}" > /dev/null 2>&1; then
+            reason="could not fetch the base commit"
+          elif ! raw="$(git diff --raw --no-renames "${base}" HEAD 2>/dev/null)"; then
+            reason="git diff failed"
+          elif [ -z "${raw}" ]; then
+            reason="no changed files"
+          elif printf '%s\n' "${raw}" | awk 'NF { for (i = 1; i <= 2; i++) { m = $i; sub(/^:/, "", m); if (m != "000000" && m != "100644" && m != "100755") bad = 1 } } END { exit !bad }'; then
+            reason="a symlink, submodule or other special file changed"
+          else
+            while IFS= read -r f; do
+              case "${f}" in
+                *.md | docs/* | .claude/skills/*) ;;
+                *) reason="a file outside the docs-only paths changed"; break ;;
+              esac
+            done < <(printf '%s\n' "${raw}" | cut -f2-)
+          fi
+          if [ -z "${reason}" ]; then
+            docs_only=true
+            reason="every changed file is documentation (*.md, docs/**, .claude/skills/**)"
+          fi
+          echo "docs_only=${docs_only}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "## ACC lane scope"
+            echo
+            echo "Event: ${EVENT_NAME}. Docs-only: ${docs_only}. ${reason}."
+            echo
+            if [ "${docs_only}" = "true" ]; then
+              echo "Recorded no-op PASS (not a skip): the heavy steps below are skipped."
+            else
+              echo "The full lane runs."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Free disk space for the Frappe test site
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           df -h /
@@ -87,6 +158,7 @@ jobs:
           df -h /
 
       - name: Set up Python 3.14 for Frappe v16
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14.10"
@@ -97,6 +169,7 @@ jobs:
           cache-dependency-path: deploy/pins.json
 
       - name: Set up Node.js 24 for Frappe v16
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.22.3"
@@ -106,6 +179,7 @@ jobs:
           cache-dependency-path: deploy/pins.json
 
       - name: Install Frappe system dependencies, Yarn and hash-locked frappe-bench
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           pins() { python3 deploy/lib/pins.py "$@"; }
@@ -127,6 +201,7 @@ jobs:
           test "${bench_version}" = "$(pins get bench.version)"
 
       - name: Initialize Frappe bench from commit-verified sources
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           pins() { python3 "${GITHUB_WORKSPACE}/deploy/lib/pins.py" "$@"; }
@@ -158,12 +233,14 @@ jobs:
           python3 -c 'from pathlib import Path; p = Path.home() / "frappe-bench/sites/apps.txt"; apps = [a.strip() for a in p.read_text().splitlines() if a.strip()]; "ai_call_center" not in apps and apps.append("ai_call_center"); p.write_text("\n".join(apps) + "\n")'
 
       - name: Install hash-locked Flow packages on the test bench (as the image does)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           ~/frappe-bench/env/bin/pip install --no-cache-dir --require-hashes --no-deps --force-reinstall -r "${GITHUB_WORKSPACE}/deploy/requirements-flow.txt"
           ~/frappe-bench/env/bin/pip show frappe-flow litellm
 
       - name: Create test site, install apps, migrate and verify seed (FND-01 CI install evidence)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           cd ~/frappe-bench
@@ -200,6 +277,7 @@ jobs:
           bench --site "${TEST_SITE}" set-config allow_tests true
 
       - name: Configure the lane site (time zone, encryption key, API keys)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           umask 077
@@ -244,6 +322,7 @@ jobs:
           echo "ACC_LANE_VERDICT_PATH=${RUNNER_TEMP}/lane-verdict.json" >> "${GITHUB_ENV}"
 
       - name: Start the Frappe web server and wait until both service principals answer
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           creds="${RUNNER_TEMP}/acc-lane-creds.json"
@@ -268,6 +347,7 @@ jobs:
           exit 1
 
       - name: Set up uv
+        if: steps.scope.outputs.docs_only != 'true'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.10"
@@ -276,12 +356,45 @@ jobs:
 
 
       - name: Run the AH-04 lane (lane-owned checks; never skips)
+        if: steps.scope.outputs.docs_only != 'true'
         env:
           UV_FROZEN: "1"
           UV_PYTHON_DOWNLOADS: "never"
         run: |
           set -euo pipefail
           uv run --directory agent pytest lane
+
+      # A recorded PASS for a docs-only change (not a skip). Same path and schema as the lane's verdict.
+      - name: Record the docs-only no-op verdict (recorded PASS, not a skip)
+        if: steps.scope.outputs.docs_only == 'true'
+        run: |
+          set -euo pipefail
+          printf '%s\n' '{"schema":"acc-lane-verdict/1","verdict":"PASS","noop":"docs-only","first_failure":null,"checks":[]}' > "${RUNNER_TEMP}/lane-verdict.json"
+
+      # Exposes the verdict as sanitised job outputs for lane-evidence. Never fails the job itself.
+      - name: Expose the lane verdict as job outputs
+        id: verdict-out
+        if: always()
+        run: |
+          set -uo pipefail
+          export LC_ALL=C
+          verdict="${RUNNER_TEMP}/lane-verdict.json"
+          v="MISSING"; first=""; sha=""; checks=""; noop=""
+          if [ -f "${verdict}" ] && jq -e 'type == "object"' "${verdict}" > /dev/null 2>&1; then
+            v="$(jq -r '.verdict // ""' "${verdict}")"
+            case "${v}" in PASS | FAIL) ;; *) v="FAIL" ;; esac
+            first="$(jq -r '.first_failure // ""' "${verdict}" | tr -c 'A-Za-z0-9._:-' '_' | cut -c1-80)"
+            checks="$(jq -r '[.checks[]? | "\(.id)=\(.ok)"] | join(";")' "${verdict}" | tr -c 'A-Za-z0-9._:=;-' '_' | cut -c1-1000)"
+            noop="$(jq -r '.noop // ""' "${verdict}" | tr -c 'A-Za-z0-9._:-' '_' | cut -c1-40)"
+            sha="$(sha256sum "${verdict}" | cut -d ' ' -f 1)"
+          fi
+          {
+            echo "verdict=${v}"
+            echo "first_failure=${first}"
+            echo "verdict_sha256=${sha}"
+            echo "checks=${checks}"
+            echo "noop=${noop}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Write the lane verdict to the step summary (a missing or non-PASS verdict fails)
         if: always()
@@ -307,10 +420,188 @@ jobs:
           test "${status}" = "PASS"
 
       - name: Stop the Frappe web server (saved PID only) and remove the credentials file
-        if: always()
+        if: always() && steps.scope.outputs.docs_only != 'true'
         run: |
           pid_file="${RUNNER_TEMP}/gunicorn.pid"
           if [ -f "${pid_file}" ]; then
             kill "$(cat "${pid_file}")" 2>/dev/null || true
           fi
           rm -f "${RUNNER_TEMP}/acc-lane-creds.json"
+
+  # Advisory EVIDENCE for the PR head (lane PR 2). It never gates anything: its own result reflects only
+  # whether the commit status and the comment were posted. Job-scoped write permissions only.
+  # Only sanitised outputs, GitHub-provided SHAs and URLs and fixed labels go into the comment body.
+  lane-evidence:
+    name: lane-evidence
+    needs: acc-lane
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      LANE_RESULT: ${{ needs.acc-lane.result }}
+      LANE_VERDICT: ${{ needs.acc-lane.outputs.verdict }}
+      LANE_FIRST_FAILURE: ${{ needs.acc-lane.outputs.first_failure }}
+      LANE_VERDICT_SHA256: ${{ needs.acc-lane.outputs.verdict_sha256 }}
+      LANE_CHECKS: ${{ needs.acc-lane.outputs.checks }}
+      LANE_NOOP: ${{ needs.acc-lane.outputs.noop }}
+    steps:
+      # Hosted-runner tripwire: must stay the first step of every upstream job.
+      - name: Hosted-runner tripwire
+        env:
+          CTX_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$CTX_RUNNER_ENVIRONMENT" != "github-hosted" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Not a GitHub-hosted runner (context='$CTX_RUNNER_ENVIRONMENT', env='${RUNNER_ENVIRONMENT:-}')"
+            exit 1
+          fi
+          echo "Runner environment: github-hosted"
+
+      - name: Work out the effective verdict
+        id: classify
+        run: |
+          set -uo pipefail
+          case "${LANE_RESULT}" in
+            success)
+              if [ "${LANE_VERDICT}" = "PASS" ]; then
+                verdict="PASS"; state="success"
+              else
+                verdict="FAIL"; state="failure"
+              fi
+              ;;
+            cancelled | skipped)
+              verdict="ERROR"; state="error"
+              ;;
+            *)
+              verdict="FAIL"; state="failure"
+              ;;
+          esac
+          if [ "${LANE_NOOP}" = "docs-only" ]; then mode="docs-only no-op"; else mode="full"; fi
+          if [ "${verdict}" = "PASS" ]; then
+            desc="PASS (${mode})"
+          elif [ -n "${LANE_FIRST_FAILURE}" ]; then
+            desc="${verdict} at ${LANE_FIRST_FAILURE}"
+          else
+            desc="${verdict}: acc-lane result ${LANE_RESULT:-unknown}"
+          fi
+          desc="$(printf '%s' "${desc}" | cut -c1-140)"
+          {
+            echo "verdict=${verdict}"
+            echo "state=${state}"
+            echo "mode=${mode}"
+            echo "desc=${desc}"
+            echo "when=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "${GITHUB_OUTPUT}"
+
+      # Step A: the commit status on the head SHA (context acc-lane/evidence).
+      - name: Post the acc-lane/evidence commit status on the head SHA
+        env:
+          STATE: ${{ steps.classify.outputs.state }}
+          DESC: ${{ steps.classify.outputs.desc }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state="${STATE}" \
+            -f context="acc-lane/evidence" \
+            -f target_url="${RUN_URL}" \
+            -f description="${DESC}" > /dev/null
+          echo "Posted acc-lane/evidence (${STATE}) on ${HEAD_SHA}."
+
+      # Step B: one SHA-bound EVIDENCE comment per PR, edited in place, with the per-PR History table.
+      - name: Create or edit the SHA-bound EVIDENCE comment (per-PR history)
+        env:
+          VERDICT: ${{ steps.classify.outputs.verdict }}
+          MODE: ${{ steps.classify.outputs.mode }}
+          WHEN: ${{ steps.classify.outputs.when }}
+        run: |
+          set -euo pipefail
+          marker='<!-- acc-lane-evidence v1 -->'
+          existing="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            | jq -s -c --arg m "${marker}" '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($m)))] | sort_by(.id) | .[0] // empty')"
+          comment_id="$(printf '%s' "${existing}" | jq -r '.id // empty')"
+          prev_body="$(printf '%s' "${existing}" | jq -r '.body // empty')"
+
+          # Previous History rows (lines after the heading, minus the header and separator).
+          rows=()
+          if [ -n "${prev_body}" ]; then
+            in_history=0
+            while IFS= read -r line; do
+              if [ "${line}" = "### History" ]; then
+                in_history=1
+                continue
+              fi
+              if [ "${in_history}" = "1" ] && [[ "${line}" == "| "* ]]; then
+                case "${line}" in
+                  "| Head |"* | "| --- |"*) continue ;;
+                esac
+                rows+=("${line}")
+              fi
+            done <<< "${prev_body}"
+          fi
+          rows+=("| ${HEAD_SHA} | ${VERDICT} | ${MODE} | [run](${RUN_URL}) | ${WHEN} |")
+          history_file="${RUNNER_TEMP}/lane-evidence-rows.txt"
+          printf '%s\n' "${rows[@]}" | tail -n 50 > "${history_file}"
+
+          body_file="${RUNNER_TEMP}/lane-evidence-body.md"
+          {
+            echo "${marker}"
+            echo
+            echo "## ACC lane EVIDENCE"
+            echo
+            echo "Head: ${HEAD_SHA} · Verdict: ${VERDICT} · Run: ${RUN_URL}"
+            echo
+            echo "Verdict file sha256: ${LANE_VERDICT_SHA256:-none}"
+            echo
+            echo "Mode: ${MODE}"
+            echo
+            echo "First failure: ${LANE_FIRST_FAILURE:-none}"
+            echo
+            echo "| check | ok |"
+            echo "| --- | --- |"
+            IFS=';' read -ra pairs <<< "${LANE_CHECKS:-}"
+            for pair in "${pairs[@]}"; do
+              if [ -n "${pair}" ]; then
+                echo "| ${pair%%=*} | ${pair#*=} |"
+              fi
+            done
+            echo
+            echo "Advisory only: acc-lane is not a required check."
+            echo
+            echo "### History"
+            echo
+            echo "| Head | Verdict | Mode | Run | When (UTC) |"
+            echo "| --- | --- | --- | --- | --- |"
+            cat "${history_file}"
+          } > "${body_file}"
+
+          if [ -n "${comment_id}" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${comment_id}" -F body=@"${body_file}" > /dev/null
+            echo "Edited the EVIDENCE comment ${comment_id}."
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@"${body_file}" > /dev/null
+            echo "Created the EVIDENCE comment."
+          fi
+
+      # Step C: the step summary line with the same verdict and history row.
+      - name: Write the EVIDENCE line to the step summary
+        env:
+          VERDICT: ${{ steps.classify.outputs.verdict }}
+          MODE: ${{ steps.classify.outputs.mode }}
+          WHEN: ${{ steps.classify.outputs.when }}
+        run: |
+          set -uo pipefail
+          {
+            echo "## ACC lane EVIDENCE (advisory): ${VERDICT} (${MODE})"
+            echo
+            echo "| Head | Verdict | Mode | Run | When (UTC) |"
+            echo "| --- | --- | --- | --- | --- |"
+            echo "| ${HEAD_SHA} | ${VERDICT} | ${MODE} | [run](${RUN_URL}) | ${WHEN} |"
+          } >> "${GITHUB_STEP_SUMMARY}"

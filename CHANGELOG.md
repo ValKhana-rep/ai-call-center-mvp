@@ -1,3 +1,10 @@
+## Unreleased: ACC lane evidence (lane PR 2)
+
+- `.github/workflows/acc-lane.yml`: a SHA-bound EVIDENCE comment per pull request (marker `<!-- acc-lane-evidence v1 -->`, edited in place). It shows the head SHA, verdict, mode, checks, the verdict file hash and a History table of the last 50 runs, which is the per-PR reliability record. A commit status `acc-lane/evidence` is posted on the head SHA.
+- Docs-only no-op: when every changed file is `*.md`, under `docs/` or under `.claude/skills/`, the lane records a no-op PASS (`noop: docs-only`) and skips the heavy steps. That is a recorded PASS, not a skip. Any other file, an empty diff or an error runs the full lane.
+- Permissions: `statuses: write` and `pull-requests: write` are set on the new `lane-evidence` job only. The top-level permissions stay `contents: read`.
+- No new actions, no artifacts, still advisory: acc-lane is not a required check. `ci.yml`, `REQUIRED_JOB_COUNT` and the rulesets are unchanged.
+
 ## Unreleased: docs: live-call worker runs on the Hub; laptop is a browser participant only
 
 - Docs only (no code, CI or deploy change). The live-call worker host is the Hub (Linux, user `t3code`): the voice worker, the `lk` CLI and `run-call.mjs` run there. The owner's laptop joins calls as a browser participant only and runs no worker, tests or builds.
