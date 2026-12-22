@@ -69,6 +69,9 @@ class FakeSession:
     def __init__(self, log: list[str]) -> None:
         self._log = log
 
+    def silence(self) -> None:
+        return None  # an AI session's silence switch (only the close limit calls it)
+
     async def aclose(self) -> None:
         self._log.append("session.close")
 

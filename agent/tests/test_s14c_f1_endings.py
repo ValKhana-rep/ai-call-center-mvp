@@ -158,7 +158,7 @@ def _supervisor(ports: Ports, **kw: Any) -> CallSupervisor:
 async def reach(sup: CallSupervisor, ports: Ports, state: str, model: Model) -> None:
     """Drive the call to ``state`` with the inputs the contract vectors use. A transient state is
     left with its floor check pending, so the state stays the one asked for."""
-    sup.attach_ai_session(model)  # type: ignore[arg-type]
+    sup.attach_ai_session(model)
     await _connected(sup, ports)
     if state == "ai_active":
         return
@@ -352,7 +352,7 @@ async def test_a_provider_error_ends_the_call_in_every_state_with_an_open_sessio
     await reach(sup, ports, state, model)
     # The open session of the state: a fresh one (a transfer closed the first one).
     open_model = Model(LogSession(ports.log))
-    sup.attach_ai_session(open_model)  # type: ignore[arg-type]
+    sup.attach_ai_session(open_model)
     assert provider_error_ends_call(sup.machine.state, open_model, open_model.session)
     trigger = _trigger(sup, [], [])
     ports.speak = trigger.gate_speech(ports._record)
@@ -393,7 +393,7 @@ async def test_a_provider_error_in_connecting_is_not_a_provider_end() -> None:
     ports = Ports()
     sup = _supervisor(ports)
     model = Model(LogSession(ports.log))
-    sup.attach_ai_session(model)  # type: ignore[arg-type]
+    sup.attach_ai_session(model)
     assert not provider_error_ends_call(sup.machine.state, model, model.session)
     assert sup.machine.state == cc.STATE_CONNECTING
 

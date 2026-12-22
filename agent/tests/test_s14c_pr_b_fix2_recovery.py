@@ -260,6 +260,9 @@ async def test_a_failed_release_closes_the_held_session_before_another_one_start
             self.name = name
             open_now.append(name)
 
+        def silence(self) -> None:
+            return None
+
         async def aclose(self) -> None:
             if self.name in open_now:
                 open_now.remove(self.name)
