@@ -111,7 +111,7 @@ def test_probes_use_real_records_so_they_are_refused_by_role_not_by_a_bad_id() -
             "bad-request",
         ),
         (
-            "verification.read_verification_token",
+            "verification.list_test_messages",
             (500, '{"message":{"status":"failed"}}'),
             "server-error",
         ),
@@ -309,7 +309,7 @@ def test_plan_lists_every_probe_the_refusal_rule_and_the_supporting_elements() -
     text = "\n".join(plan_lines())
     for needle in (
         "confirm_booking_choice",
-        "read_verification_token",
+        "list_test_messages",
         "end_session",
         "/api/resource/Appointment",
         "403 forbidden",

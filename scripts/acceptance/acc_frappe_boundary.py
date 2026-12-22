@@ -308,13 +308,12 @@ def run_boundary_probes(
         READ_CODE,
         http_method="POST",
         principal=receptionist,
-        params={"challenge_id": "nonexistent-probe"},
     )
     wrong_refused, wrong_cls = classify_refusal(wrong_role_env)
     _add_item(
         outcome,
         "FB-AUTH-01",
-        "wrong-role read_verification_token refused",
+        "wrong-role list_test_messages refused",
         STATUS_PASS if wrong_refused else STATUS_FAIL,
         f"{wrong_cls}: {wrong_role_env.summary()}",
     )

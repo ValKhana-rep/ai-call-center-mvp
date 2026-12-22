@@ -153,7 +153,7 @@ from acc_flow import (
 )
 
 TIER = "product-host scripted"
-ROLES = ("trusted_runtime", "receptionist", "readback")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox")
 BOOK = "ai_call_center.api.booking.book"
 DEFAULT_READY_TIMEOUT = 120.0
 READY_INTERVAL = 5.0

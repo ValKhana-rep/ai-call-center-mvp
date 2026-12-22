@@ -26,7 +26,7 @@ from acc_evidence import digest
 API = "ai_call_center.api."
 SESSION_START = API + "session.start_session"
 VERIFY_CUSTOMER = API + "verification.verify_customer"
-READ_CODE = API + "verification.read_verification_token"
+READ_CODE = API + "verification.list_test_messages"  # the simulated test inbox (BL-01)
 COMPLETE_VERIFICATION = API + "verification.complete_verification"
 FIND_SLOTS = API + "booking.find_slots"
 PROPOSE = API + "booking.propose_booking"
@@ -171,6 +171,22 @@ def challenge_for(
     return need(outcome, "verify_customer issues a challenge", challenge, "challenge_id")
 
 
+def code_from_inbox(outcome: Outcome, inbox: Envelope, challenge_id: str) -> str | None:
+    """The code of ``challenge_id`` among the pending simulated messages, or a failed check."""
+    messages = inbox.data.get("messages")
+    code = next(
+        (
+            m.get("code")
+            for m in (messages if isinstance(messages, list) else [])
+            if isinstance(m, dict) and m.get("challenge_id") == challenge_id
+        ),
+        None,
+    )
+    ok = inbox.succeeded and isinstance(code, str) and bool(code)
+    outcome.check("the test inbox holds the code", ok, inbox.summary())
+    return str(code) if ok else None
+
+
 def verified_session(
     client: AcceptanceClient,
     settings: Settings,
@@ -188,12 +204,8 @@ def verified_session(
     challenge_id = challenge_for(client, receptionist, outcome, session_token, contact_ref)
     if challenge_id is None:
         return None
-    code = client.call(
-        READ_CODE, http_method="POST", principal=trusted, params={"challenge_id": challenge_id}
-    )
-    verification_token = need(
-        outcome, "read_verification_token reads the code", code, "verification_token"
-    )
+    inbox = client.call(READ_CODE, http_method="POST", principal=settings.credential("test_inbox"))
+    verification_token = code_from_inbox(outcome, inbox, challenge_id)
     if verification_token is None:
         return None
     verified = client.call(

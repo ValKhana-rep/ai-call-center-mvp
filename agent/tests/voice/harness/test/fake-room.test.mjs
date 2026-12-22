@@ -22,7 +22,7 @@ const ROUND_MANIFEST = join(HARNESS, "round-manifest.mjs");
 const RUN = "acc-ah-protocol-r1-20261218";
 const JWT_RE = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 const FAKE_ORIGIN_RE = /https?:\/\/127\.0\.0\.1:\d+/;
-const LIVE_NAMES = /^(ACC_VOICE_|LIVEKIT_|ACC_WREN_URL$|ACC_DESK_URL$|ACC_ADMISSION_KEY_FILE$|ACC_WORKER_|ACC_SITE_CLOCK_URL$|ACC_ALLOWED_ORIGINS$|ACC_D05_|ACC_AH_WREN_CHAT$|ACC_AH_ROUND$|ACC_CHROME_PATH$)/;
+const LIVE_NAMES = /^(ACC_VOICE_|LIVEKIT_|ACC_WREN_URL$|ACC_DESK_URL$|ACC_ADMISSION_KEY_FILE$|ACC_WORKER_|ACC_SITE_CLOCK_URL$|ACC_ALLOWED_ORIGINS$|ACC_D05_|ACC_TEST_INBOX_|ACC_AH_WREN_CHAT$|ACC_AH_ROUND$|ACC_CHROME_PATH$)/;
 
 // Chrome or Edge, in the S2-8 order (section 9.1). Never a skip: a missing browser fails the suite.
 export function resolveTestChrome(env = process.env, exists = existsSync) {

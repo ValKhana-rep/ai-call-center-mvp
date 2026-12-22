@@ -9,7 +9,7 @@ Flow (each call is a real published method on the host site; keyed calls carry a
   1. ``session.start_session`` (trusted runtime, keyed) opens an anonymous session.
   2. ``verification.verify_customer`` (receptionist, bound session) starts a challenge for a
      synthetic seed contact (``@example.test`` only; anything else is refused before any call).
-  3. ``verification.read_verification_token`` (trusted runtime) reads the simulated code.
+  3. ``verification.list_test_messages`` (test inbox user) reads the simulated code.
   4. ``verification.complete_verification`` (trusted runtime, keyed) verifies and rotates the
      session.
   5. ``booking.find_slots`` (receptionist) lists free slots on the chosen date; one slot is taken.
@@ -110,7 +110,7 @@ from acc_flow import (
 
 TIER = "product-host scripted"
 ELEMENT = "E2E-08 (C)"
-ROLES = ("trusted_runtime", "receptionist", "readback")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox")
 
 
 @dataclass
@@ -135,7 +135,7 @@ def plan_lines(contact_ref: str, local_date: str, slot_index: int) -> list[str]:
         f"  slot choice: index {slot_index} of the free slots returned",
         f"  1 {SESSION_START} [trusted_runtime, Idempotency-Key]",
         f"  2 {VERIFY_CUSTOMER} [receptionist, X-AI-Session]",
-        f"  3 {READ_CODE} [trusted_runtime]",
+        f"  3 {READ_CODE} [test_inbox]",
         f"  4 {COMPLETE_VERIFICATION} [trusted_runtime, Idempotency-Key]",
         f"  5 {FIND_SLOTS} GET [receptionist, X-AI-Session]",
         f"  6 {PROPOSE} [receptionist, X-AI-Session, Idempotency-Key]",
