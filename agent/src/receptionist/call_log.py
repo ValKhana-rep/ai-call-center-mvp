@@ -9,8 +9,10 @@
   ``frappe.call_log_end`` effect) and at shutdown. Before it freezes the summary it runs the
   ``flag_evidence`` hook (an unconfirmed handoff completion is flagged there). It raises
   :class:`CallLogNotConfirmed` on an uncertain or retryable answer so the finalizer retries it with
-  the same key and the same body. A ``policy_refused`` answer drops the ticket, and then the
-  receiver, once each (at most two extra sends), audited by name. The end time is the transcript's
+  the same key. A ``policy_refused`` answer is retried with the next body of
+  :func:`fallback_bodies`: without the ticket, then with the ticket but without the receiver, then
+  without both (at most three extra sends). Each dropped field is audited by name the first time.
+  The end time is the transcript's
   instant of the transition into ``ended``; the clock is only a fallback.
 - :meth:`CallLogWriter.end_at_shutdown` makes one attempt if the end is still pending.
 
@@ -41,9 +43,32 @@ MAX_START_ATTEMPTS: Final = 3
 START_RETRY_S: Final = 1.0  # a pause before the next logical start attempt
 START_WAIT_S: Final = 3.0  # how long the end waits for a start still in flight
 COMPLETED_REASONS: Final = frozenset({"guest_hangup", "staff_hangup", "max_duration"})
-# The optional fields a policy refusal may drop, in order (the ticket first, then the receiver).
+# The optional fields a policy refusal may drop (the ticket and the receiver).
 DROPPABLE_FIELDS: Final = ("ticket_id", "staff_user")
 DROP_AUDIT: Final = {"ticket_id": "call_log.ticket_dropped", "staff_user": "call_log.staff_dropped"}
+# The fields dropped in each fallback body, in order (S1-4c F1, item B): the full body first.
+FALLBACK_DROPS: Final[tuple[tuple[str, ...], ...]] = (
+    (),
+    ("ticket_id",),
+    ("staff_user",),
+    ("ticket_id", "staff_user"),
+)
+
+
+def fallback_bodies(params: dict[str, Any]) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
+    """The bodies a policy refusal is retried with, in order: the full body, then without the
+    ticket, then with the ticket but without the receiver, then without both. A drop only applies
+    to a field the body has, and a body equal to an earlier one is not sent again. Each entry is
+    the fields it drops and the body."""
+    out: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+    for drop in FALLBACK_DROPS:
+        if not all(field in params for field in drop):
+            continue
+        body = {key: value for key, value in params.items() if key not in drop}
+        if any(body == earlier for _drop, earlier in out):
+            continue
+        out.append((drop, body))
+    return out
 
 
 class CallLogNotConfirmed(RuntimeError):
@@ -99,7 +124,9 @@ class CallLogWriter:
         self._start_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._params: dict[str, Any] | None = None  # built once: every retry sends it
-        self._drops: list[str] = []  # the optional fields a refusal may still drop
+        self._bodies: list[tuple[tuple[str, ...], dict[str, Any]]] = []  # fallback_bodies
+        self._body_at = 0  # the index of the body the last send used (kept across retries)
+        self._audited_drops: set[str] = set()
         self._state = "pending"  # pending | ended | refused | lost | skipped
 
     @property
@@ -197,13 +224,18 @@ class CallLogWriter:
                 self._state = "lost"
                 self._audit("call_log.end_lost")
                 return
-            self._drops = [field for field in DROPPABLE_FIELDS if field in self._params]
+            self._bodies = fallback_bodies(self._params)
+            self._body_at = 0
         outcome = await self._attempt()
-        while outcome.code == "policy_refused" and self._drops:
-            # The refusal wrote nothing, so the same key carries the end without the next field.
-            field = self._drops.pop(0)
-            self._params = {k: v for k, v in self._params.items() if k != field}
-            self._audit(DROP_AUDIT[field])
+        while outcome.code == "policy_refused" and self._body_at + 1 < len(self._bodies):
+            # The refusal wrote nothing, so the same key carries the end in the next body.
+            self._body_at += 1
+            drop, body = self._bodies[self._body_at]
+            self._params = body
+            for field in drop:
+                if field not in self._audited_drops:
+                    self._audited_drops.add(field)
+                    self._audit(DROP_AUDIT[field])
             outcome = await self._attempt()
         self._settle(outcome)
 
