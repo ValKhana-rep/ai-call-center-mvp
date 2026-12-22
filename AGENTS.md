@@ -45,8 +45,8 @@ The shared ValKhana rules read their project values from this table.
 | Security files (clearance needed) | names with auth, permission, secret, credential or role, plus guards, tokens, redaction and session code |
 | Full Stop paths | `.github/`, `deploy/`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`, and files with auth, permission, secret, credential or role in the name; each needs `FULL STOP OK #<n> at <full sha>` quoting the owner's approval |
 | Sensitive areas (external review before merge) | customer data, booking writes, staff handoff, what the AI may do, public endpoints |
-| Environments | Preview, then Demo, on the product host; some files there are made by hand and listed in the deploy runbook |
-| Deployment mode | window: owner approved deploying the finished fixes together in one window, 2026-12-22 |
+| Environments | Preview, then Demo, on the product host; some files there are made by hand and listed in the deployment runbook the coordinator keeps |
+| Deployment mode | One window for the work already planned on 2026-12-22 (owner, 2026-12-22: "fullsend all remaining work"), in as many deployment rounds as that work needs. Later work needs Preview and Demo evidence per PR, unless the owner approves another window. |
 | Who may dismiss code-scanning alerts | the owner only; agents never dismiss alerts |
 | Spend rules | no paid service, credit or auto-recharge without explicit owner approval |
 | Parked by the owner | live test calls and their keys, spending limits at the AI providers, data-protection registration, legal advice, telephony provider |
@@ -57,13 +57,16 @@ The shared ValKhana rules read their project values from this table.
   required `ci`, and no open owner decision. The implementing model never reviews its own
   change.
 - External models (e.g. Sol, Gemini Hydrogen) give feedback only, after the work is done.
-  They never replace the Opus review and never block a merge on their own. Two exceptions, both
-  decided by the coordinator and not by the external model:
-  - Sensitive areas (see the project profile): review starts after the coordinator's `SOL CLEAR`.
-    Only a serious finding that the coordinator has confirmed in the code holds the PR
-    (`SOL HOLD`), until it is fixed on the head being merged.
-  - Security files: no merge without `SOL CLEAR #<n> at <full sha>` for the exact head. It never
-    carries over to a new head.
+  They never replace the Opus review and never block a merge on their own. Two coordinator
+  gates apply before review starts:
+  - Sensitive areas (see the project profile): `SOL CLEAR #<n> at <full sha>` for the head. A new
+    product-code head needs a new one. Only a serious finding that the coordinator has confirmed
+    in the code holds the PR (`SOL HOLD`), until it is fixed on the head being merged. Docs-only,
+    wording-only and test-only PRs are exempt. If the external model is unavailable, the PR goes
+    on without its review and the report says so.
+  - Security files: `SOL CLEAR #<n> at <full sha>` for the exact head, always, also when the
+    external model is unavailable (the coordinator then reads the change itself).
+  - A clearance never carries over to a new head.
 - No reviewer substitution: a missing review is never a PASS. Keep the PR not-ready and report.
 - Verdicts are PASS, FAIL, INCOMPLETE or STALE. A PASS never carries to a newer head;
   that is STALE and needs a fresh review.
@@ -104,18 +107,23 @@ The shared ValKhana rules read their project values from this table.
   - d) the root pytest suite, single worker, `umask 022`
   - e) `uv run mypy` (same as the CI `root-checks` Typecheck step)
   - f) `uv run python scripts/check_md_links.py` (same as the CI `root-checks` step "Markdown relative-link check")
+  - g) agent `ruff check` and `ruff format --check`, with the agent's own config
+  - h) agent `mypy` and `pytest`, single worker
 - Result is PASS or FAIL. PARTIAL means everything passed except the Chrome-only node
   fake-room suite (`tests/test_harness_node_suite.py`), which is not run on Main;
   GitHub CI runs it.
 - Memory limit on Main: at most 3 working agents at once, back to 2 after any out-of-memory
   kill; at most 2 pre-PR checks at once, with single-worker tests.
 - By default nothing runs on the owner's laptop, one-line scripts included. If a project's design
-  needs code to run there, the coordinator asks the owner once for that project. The owner
-  approves or rejects it, and an approval is recorded in the project profile.
+  needs its own code to run there, the coordinator asks the owner once for that project. The owner
+  approves or rejects it. An approval is recorded in the project profile and covers only what the
+  owner approved.
 - Frappe test shards and the image build run only on GitHub CI.
 - The PR body needs a `## Validation` heading. Put the pre-PR script summary there and,
   for changes that deploy to the Hub, Hub Preview evidence (command output or
-  screenshots). Preview first, then Demo.
+  screenshots). Preview first, then Demo. Exception, only for work covered by a window in the
+  project profile: nothing merged deploys before the window, the PR says what was not run live,
+  and the window's Preview and Demo evidence covers the frozen commit.
 - Merge queue: `main` uses a GitHub merge queue (squash). After the required review and
   green CI, add the PR with:
 
@@ -140,6 +148,7 @@ admin override) only when:
 - required `ci` is green;
 - review findings are resolved or logged;
 - no unresolved owner decision remains;
+- any `SOL CLEAR` or `FULL STOP OK` that the project profile requires exists for this exact head;
 - no new security limitation requires explicit acceptance;
 - no unauthorized scope expansion;
 - no additional expenditure;
@@ -151,7 +160,8 @@ favourable verdict.
 **Full Stop** (the owner merges or decides) remains for: material changes to security or authorization
 policy; acceptance of new material security limitations; architectural changes outside the approved MVP;
 infrastructure or credential permission changes; additional financial commitments; destructive
-operations outside existing authorization; final MVP acceptance.
+operations outside existing authorization; final MVP acceptance. For the Full Stop paths in the project
+profile, a `FULL STOP OK` that quotes the owner's approval records that decision.
 
 Gate-test PRs on disposable branches are never merged.
 

@@ -5,6 +5,8 @@
 - The external-model rule now matches the Sol gate in the shared review rules: external models give
   feedback and never replace the Opus review; a security file or sensitive area waits for the
   coordinator's `SOL CLEAR` on the exact head, and a clearance never carries over to a new head.
-- Memory limit on Main updated to 3 working agents (2 after an out-of-memory kill) and 2 pre-PR checks.
-- Pre-PR checks: nothing runs on the owner's laptop, one-line scripts included; a needed exception is
-  asked first with the exact command.
+- Merged work covered by a recorded deployment window gets its Preview and Demo evidence in that window.
+- Memory limit on Main updated to 3 working agents (2 after an out-of-memory kill) and 2 pre-PR checks;
+  pre-PR steps g and h (agent) are listed.
+- Nothing runs on the owner's laptop by default; an exception is approved once per project and
+  recorded in the project profile.
