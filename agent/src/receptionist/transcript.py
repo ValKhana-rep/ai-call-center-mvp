@@ -3,7 +3,8 @@
 The worker keeps the call's guest and receptionist turns in memory (from the same history
 snapshots the recovery uses), the state-driven markers and the staff intervals, and stores them
 once through the server method before ``end_session`` (transcripts.md sections 3-5). The text is
-redacted here first: the exact issued code, then the worker rules in contract order.
+redacted here first: the codes the caller typed (the worker never sees a code that was only
+read out), then the worker rules in contract order. The server matches every issued code by hash.
 
 Names only in every log line: audit names, exception class names, enums and integers. Never a
 transcript text, an issued code, a call key, an identity or a payload. No ``repr`` shows any of
@@ -149,7 +150,7 @@ def _code_pattern(value: str) -> re.Pattern[str]:
 
 
 class IssuedCodes:
-    """The one-time codes issued to this call (every code entered for it)."""
+    """The one-time codes the caller entered in this call."""
 
     def __init__(self) -> None:
         self._codes: list[Secret] = []

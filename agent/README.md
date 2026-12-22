@@ -41,7 +41,7 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
 | `src/receptionist/verification.py` | `verify_customer`/`check_verification` tool logic and the non-LLM code entry (`VerificationEntry`: `complete_verification`, rotated-credential adoption) |
 | `src/receptionist/handoff.py` | Browser human handoff, agent side (HANDOFF-01; trusted runtime, not a tool): grant validation, the staff member's room token, the live-audio room watcher, `handoff.complete` with one key per grant, and the handover cleanup |
 | `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process, ONE per process for every concurrent call (loopback by default, one origin, 1 KiB, constant refusal); a router hands each single-use grant to the call that owns it |
-| `src/receptionist/caller_channel.py` | The caller's runtime-only RPC channel (R10): simulated code delivery, code entry and booking confirm/decline from the caller's browser, bypassing the LLM |
+| `src/receptionist/caller_channel.py` | The caller's runtime-only RPC channel (R10): code entry and booking confirm/decline from the caller's browser, bypassing the LLM |
 | `src/receptionist/booking.py` | Booking tool logic (`find_slots`, `propose_booking`, `book`, `reschedule`, `cancel`) and the runtime confirmation component (`RuntimeConfirmation`, trusted-runtime principal; not a model tool) |
 | `src/receptionist/frappe_client.py` | Typed async client for the docs/12 §2.1 envelope |
 | `src/receptionist/contract.py` | Published methods, §2.1 error table, model-safe tool results |
@@ -236,7 +236,7 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   (`realtime_api.py:334-336`), so user and agent text exist in the session's
   in-memory chat history only; the worker logs no transcript, tool argument or result, and the
   call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
-  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The text is redacted first (the exact issued code in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
+  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The worker redacts it first (the codes the caller typed, in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. The server re-redacts every text and masks any issued code of the session by matching 6-digit windows against the stored code hashes (`call_redaction.redact_transcript`). A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
   model never sees a verification code, token or credential: codes and confirmations travel only
   on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
   *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
@@ -373,7 +373,7 @@ worker, tests or builds.
 demo harness** that played the caller's device: it joins the room, publishes the microphone, plays
 the agent's audio (and, after an authorized takeover, the admitted staff member's: any remote
 audio track, never its own microphone), shows the connection and the agent's state (`lk.agent.state`), polls
-`receptionist.state` every 1.5 s, and offers the simulated code delivery and entry and the
+`receptionist.state` every 1.5 s, and offers the code entry and the
 confirm/decline buttons over the R10 RPC methods. It was a static page with no build step, loading
 `livekit-client@2.24.1` (UMD) from jsDelivr with an SRI digest. It holds and mints no credentials:
 the human pastes the `wss://` URL and a short-lived participant token. The page clears the pasted
@@ -449,9 +449,9 @@ the microphone. The agent appears as *Agent: … (listening)* once dispatched an
   drafts are never used).
 - Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
 - Verification: "I'd like to book a Sunrise Sound Bath; my email is <the synthetic contact's email on
-  the demo site>." The *Verification code* panel appears: press *Receive code on this device*
-  page (BL-01), type it into the field and press
-  *Submit code* (`receptionist.verification.submit` → `verified`). Never say the code aloud.
+  the demo site>." The *Verification code* panel appears. A person holding `AI Test Inbox` reads the
+  code in the Desk page `ai-test-inbox` (BL-01); type it into the field and press *Submit code*
+  (`receptionist.verification.submit` → `verified`). Never say the code aloud.
 - Booking: "Which Sunrise Sound Bath times are free on <a weekday>?" then "Please book the 10 o'clock."
   The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
   press *Confirm* (`receptionist.confirmation.answer` → `confirmed`, then the agent books it) or
