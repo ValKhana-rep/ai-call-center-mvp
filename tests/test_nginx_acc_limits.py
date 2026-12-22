@@ -79,13 +79,39 @@ def test_zones_status_and_log_level() -> None:
     assert "include /etc/nginx/snippets/acc_limits_mode.conf;" in text
 
 
-@pytest.mark.parametrize("uri", ["/azure-haven", "/azure-haven/", "/azure-haven?x=1"])
-def test_website_headers_apply_under_azure_haven_only(uri: str) -> None:
-    assert "frame-ancestors 'self'" in _map("$acc_csp", uri)
-    assert _map("$acc_permissions", uri) == "microphone=(self), camera=()"
-    for other in ("/", "/app", "/azure-havenx"):
+# (request path as sent, $uri nginx routes on: decoded, slashes merged, dot segments resolved, or
+# the path try_files rewrites a found file to)
+WEBSITE = [
+    ("/azure-haven", "/azure-haven"),
+    ("/azure-haven/", "/azure-haven/"),
+    ("/azure-haven?x=1", "/azure-haven"),
+    ("/azure%2Dhaven/", "/azure-haven/"),
+    ("//azure-haven//rooms", "/azure-haven/rooms"),
+    ("/x/../azure-haven/", "/azure-haven/"),
+    ("/azure-haven/", "/site.example/public//azure-haven/index.html"),
+]
+
+
+@pytest.mark.parametrize(("sent", "uri"), WEBSITE)
+def test_website_headers_apply_under_azure_haven_only(sent: str, uri: str) -> None:
+    assert "frame-ancestors 'self'" in _map("$acc_csp", uri), sent
+    assert _map("$acc_permissions", uri) == "microphone=(self), camera=()", sent
+    for other in (
+        "/",
+        "/app",
+        "/azure-havenx",
+        "/foo-azure-haven",
+        "/x/azure-haven/",
+        "/site.example/public//files/azure-haven.png",
+    ):
         assert _map("$acc_csp", other) == "", other
         assert _map("$acc_permissions", other) == "", other
+
+
+def test_website_header_maps_use_the_normalised_path() -> None:
+    sources = {m.group(2): m.group(1) for m in MAP.finditer(_text())}
+    assert sources["$acc_csp"] == "$uri"
+    assert sources["$acc_permissions"] == "$uri"
 
 
 def test_uploaded_active_content_is_an_attachment() -> None:
