@@ -1,3 +1,5 @@
+Pending entries live in [changelog.d/](changelog.d/README.md) until they are folded in here.
+
 ## Unreleased: ACC lane evidence (lane PR 2)
 
 - `.github/workflows/acc-lane.yml`: a SHA-bound EVIDENCE comment per pull request (marker `<!-- acc-lane-evidence v1 -->`, edited in place). It shows the head SHA, verdict, mode, checks, the verdict file hash and a History table of the last 50 runs, which is the per-PR reliability record. A commit status `acc-lane/evidence` is posted on the head SHA.
@@ -5,6 +7,7 @@
 - Verdict outputs: newlines are stripped before sanitising, so `docs-only`, an empty `first_failure` and the last check no longer end in `_`. An empty `first_failure` shows as "First failure: none", and a FAIL without one reads `FAIL (acc-lane result: ...)`.
 - Permissions: `statuses: write` and `pull-requests: write` are set on the new `lane-evidence` job only. The top-level permissions stay `contents: read`.
 - No new actions, no artifacts, still advisory: acc-lane is not a required check. `ci.yml`, `REQUIRED_JOB_COUNT` and the rulesets are unchanged.
+
 ## Unreleased: complete L-21 calendar route
 
 - **Fix (`desk_guard.py`).** The calendar method `get_events` and the Desk `Event` counter now refuse a Website User, as well as AI role holders and booking-blind principals: the method refuses the request and the counter returns no count and no rows. Frappe reads Public `Event` rows there without the permission hooks. A `DocShare` does not open the calendar; the normal document read keeps Frappe's share rules. Desk users are unchanged.

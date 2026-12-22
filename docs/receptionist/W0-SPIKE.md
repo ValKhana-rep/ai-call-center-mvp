@@ -86,7 +86,7 @@ Model status (official, retrieved 2026-12-18, https://aistudio.google.com/docs/m
 - Plugin behaviour: on `go_away` it only sets `_session_should_close` and logs a warning with the comment "this isn't a seamless reconnection just yet" (`realtime_api.py:1444-1445,1872-1877`); `_main_task` then reconnects (`:1056-1110`).
 - This repo (`agent/src/receptionist/voice.py:63-82`) passes **no** `context_window_compression`, though the plugin supports it (`realtime_api.py:200,1522`).
 
-Consequence: the 6 to 10 minute scenario caps and the 15-minute production maximum sit on or past the documented 10-minute connection and 15-minute audio-only limits. Before round 1: enable sliding-window compression and rely on resumption (2.b). There is no separate canary. Connection-longevity evidence comes only from the planned scenarios within their existing 6 to 10 minute caps, and the ledger counts each reconnect as part of the same call. If no scenario reaches 10 minutes of Gemini-active time, behaviour beyond 10 minutes stays UNVERIFIED, and any longer test needs separate owner approval. B-prime splits Gemini time at the staff segment but does not remove the need.
+Consequence: the 6 to 10 minute scenario caps and the 15-minute production maximum sit on or past the documented 10-minute connection and 15-minute audio-only limits. Before round 1: enable sliding-window compression and rely on resumption (2.b). There is no separate canary. Connection-longevity evidence comes only from the planned scenarios within their existing 6 to 10 minute caps, and the ledger counts each reconnect as part of the same call. Behaviour beyond 10 minutes stays UNVERIFIED under this protocol, because no scenario is capped above 10 minutes of Gemini-active time, and any longer test needs separate owner approval. B-prime splits Gemini time at the staff segment but does not remove the need.
 
 ### 2.b Session resumption: CONFIRMED (source); window per provider doc
 
@@ -208,7 +208,7 @@ LiveKit Cloud Build: 5 concurrent agent sessions, 100 participants, hard caps wi
 ## Open items
 
 1. W8a first test: a second-session probe under the SDK testing harness, which also asserts the ordered cleanup path in 1.a (close the active session, aggregate usage across all sessions, then close the shared clients); failure means Option B.
-2. Gemini: enable context-window compression; no separate canary: longevity beyond 10 minutes is tested only if a planned scenario reaches it, and any longer test needs owner approval. Or decide with the owner to move to `gemini-live-1` (needs a plugin allow-list check, since it is not in `KNOWN_GEMINI_API_MODELS`).
+2. Gemini: enable context-window compression; no separate canary: behaviour beyond 10 minutes stays unverified under this protocol, and any longer test needs owner approval. Or decide with the owner to move to `gemini-live-1` (needs a plugin allow-list check, since it is not in `KNOWN_GEMINI_API_MODELS`).
 3. Guest RPC versus `can_publish_data=False`: verify in W3.
 4. Set `can_update_own_metadata=False` explicitly in all minted tokens.
 5. Tailscale: confirm the installed version supports the non-443 HTTPS listener and capture forwarded headers.

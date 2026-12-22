@@ -8,8 +8,9 @@ description: Run or debug the ACC verification lane (AH-04 spa booking on a fres
 The ACC verification lane runs the AH-04 spa booking against a real Frappe site that the CI job builds
 and serves. It lives in `.github/workflows/acc-lane.yml` (job `acc-lane`) and `agent/lane/`.
 
-Scope today (lane PR 1a): lane-owned checks only. The full `ah-check` (`scripts/acceptance/`) is not
-wired in yet, and the dining request ticket is not driven. See `features/README.md`.
+Scope today (lane PR 2): lane-owned checks only. The full `ah-check` (`scripts/acceptance/`) is not
+wired in yet, and the dining request ticket is not driven. A docs-only change gets a recorded no-op
+PASS (see Launch). See `features/README.md`.
 
 ## Launch
 
@@ -17,8 +18,14 @@ wired in yet, and the dining request ticket is not driven. See `features/README.
 - Reproduce on a branch without a PR: `gh workflow run acc-lane.yml --ref <branch>`. Dispatch runs use
   the head commit of that ref and are never cancelled by a newer run.
 - The job is not in the `ci` gate. `ci.yml`, `REQUIRED_JOB_COUNT` and the rulesets do not list it.
+- Service containers (MariaDB, Redis) precede the job steps. After checkout, the job classifies scope.
+  Eligible PR and merge-group diffs containing only regular Markdown or `.claude/skills/` files record a
+  docs-only PASS with empty checks and bypass setup, pytest and cleanup. Dispatch, empty diffs,
+  special-file changes and classification errors take the full path. All 15 checks apply to the full
+  scenario.
 - Setup steps, in workflow order:
-  1. Hosted-runner tripwire (must stay first), checkout with `persist-credentials: false`, free disk.
+  1. Hosted-runner tripwire (must stay first), checkout with `persist-credentials: false`, then the scope
+     classification. Free disk and the steps below run only on the full path.
   2. Python 3.14.10 and Node 24.22.3, then Yarn and hash-locked `frappe-bench`
      (`deploy/lib/pins.py validate`, `get`, then the Yarn checksum check).
   3. MariaDB and Redis service containers (digest-pinned), plus `character_set_server` utf8mb4.
@@ -38,16 +45,19 @@ wired in yet, and the dining request ticket is not driven. See `features/README.
 - Start: `gunicorn -b` on the loopback address, port 8000, 2 workers, `frappe.app:application`, run
   from the bench `sites` folder. Its PID is saved to `RUNNER_TEMP/gunicorn.pid`. Its log is in
   `RUNNER_TEMP/gunicorn.log` and is never printed.
-- Ready: the step polls `/api/method/ping` for up to 60 checks, 2 seconds apart. Ready means both the
-  receptionist and the trusted runtime return HTTP 200 with their own token. Administrator is not
-  pinged; it is used only for read-back. If gunicorn exits, or 120 seconds pass, the job fails.
+- Ready: the step polls `/api/method/ping`. Readiness requires HTTP 200 from both token-bearing pings
+  over at most 60 attempts, with two-second sleeps. Ready means both the receptionist and the trusted
+  runtime return HTTP 200 with their own token. Administrator is not pinged; it is used only for
+  read-back. If gunicorn exits, or the attempts run out, the job fails. Curl has no explicit timeout,
+  so 120 seconds is approximate.
 - The test run is `uv run --directory agent pytest lane` with `UV_FROZEN=1`.
 
 ## Doctor
 
 Check these in order when the lane is not ready or fails before the test starts.
 
-1. Ping: `/api/method/ping` must return 200 for the receptionist and for the trusted runtime. A 401 or
+1. Ping: `/api/method/ping` must return 200 for the receptionist and for the trusted runtime within the
+   readiness attempts above. A 401 or
    403 points at the keys. A connection error points at gunicorn.
 2. Gunicorn: the saved PID must still be alive (the start step uses `kill -0` on the PID in
    `gunicorn.pid`). Read `gunicorn.log` for the startup error, and check it for secrets before you
@@ -59,8 +69,8 @@ Check these in order when the lane is not ready or fails before the test starts.
 5. Keys: the credentials file must be mode 600. The test refuses any other mode on POSIX. Keys are
    masked in the CI log. Never print them, never paste them into an issue. Check only that the file
    exists and its mode is 600, and that each of the three roles has an `api_key` and `api_secret`.
-6. Seed: `seed.contact` must find exactly one contact with the seeded email. A count of 0 gives
-   `seed_missing:contact`. The install seed is what provides it.
+6. Seed: `seed.contact` must find exactly one contact with the seeded email. Any contact count other than
+   one yields `seed_missing:contact (N)`. The install seed is what provides it.
 
 ## Drive
 
@@ -75,20 +85,22 @@ What `agent/lane/test_ah04_lane.py` does, in order:
   1. `runtime.start()`.
   2. Caller turn: the verification request with the seeded email. `verify_customer` runs, the trusted
      runtime enters `verified`.
-  3. `find_slots` for the service `sunrise-sound-bath` on a weekday two days ahead in the business
-     time zone.
+  3. `find_slots` for the service `sunrise-sound-bath` on a weekday two calendar days ahead in the
+     business time zone (`America/Jamaica`). A weekend date moves to Monday.
   4. `propose_booking` with action `book` for the first slot. It must return `committed`.
-  5. The on-screen confirmation is recorded by the trusted runtime (`harness_confirms`).
+  5. The harness directly approves the pending confirmation. Browser UI is outside this check.
   6. `book` for that slot. It must return `committed`.
   7. The call is closed. Read-back then runs as Administrator.
 - Checks (the verdict's `id` values): `seed.contact`, `seed.time_zone`, `session.started`,
   `verify.entered`, `find.slot_found`, `find.timezone`, `propose.committed`, `booking.committed`,
   `book.retry_same_key`, `appointment.count`, `appointment.status`, `appointment.operation`,
-  `event.duration`, `session.count`, `call_log.count`. All 15 must be present and ok for PASS.
+  `event.duration`, `session.count`, `call_log.count`. All 15 must be present and ok for PASS on the full scenario. A docs-only no-op records no checks.
   The meaning of each is in `features/spa-booking.md`.
-- If the scenario stops early, the missing checks make the verdict FAIL with `first_failure` set to
-  `incomplete`. An exception inside the run becomes the check `scenario`, with only the exception
-  class name as `observed`. A missing environment variable or bad credentials file becomes `env`.
+- The first failed check ID is kept as `first_failure`. Use `incomplete` only when checks are missing
+  and no failure was recorded. `LaneEnvError` (for example a missing environment variable, or a
+  credentials file not in mode 600) becomes the check `env`. Other exceptions, including an unreadable
+  or malformed credentials file, become `scenario` with the exception class name as `observed`. The
+  verdict file is written only when its path is set.
 
 To debug a failure, read the failed check in the verdict and the step summary table first, then the
 test code for that step. Use the local tests under `agent/tests/` only as a reference for the scripted
@@ -100,22 +112,25 @@ calls. The lane itself must run on the CI job or on a Linux host that has the be
   (PASS or FAIL), `first_failure`, `checks` (sorted by `id`, each with `ok`, `expected`, `observed`)
   and the reserved `exit_map` (0 PASS; 1, 4, 5, 6 FAIL). It has no timestamps and no record names,
   and is written with sorted keys, so the same outcome gives the same bytes.
-- It is written from a `finally` block. The summary step runs `if: always()`, writes a table
+- The scenario writes it from a `finally` block. On a docs-only no-op, the workflow writes the fixed
+  no-op verdict instead (`noop: docs-only`, no checks). The summary step runs `if: always()`, writes a table
   (check id and ok) to `GITHUB_STEP_SUMMARY`, and fails the job unless the verdict is PASS. A missing
   file is a FAIL.
-- Not in this PR: a SHA-bound EVIDENCE comment and a commit status. They come in lane PR 2. No
-  artifact is uploaded.
+- For same-repository PRs, `lane-evidence` posts advisory `acc-lane/evidence` on the PR head SHA and
+  updates one comment with verdict, digest, checks and the latest 50 history rows. No artifact is
+  uploaded.
 
 ## Cleanup
 
-- The last step stops gunicorn by the PID saved in `RUNNER_TEMP/gunicorn.pid` and removes the
+- The last step (not run on a docs-only no-op) stops gunicorn by the PID saved in `RUNNER_TEMP/gunicorn.pid` and removes the
   credentials file. Do the same by hand: `kill` the saved PID only, then delete the credentials file.
 - Never stop gunicorn by process name, and never kill every process on port 8000.
 
 ## Rules
 
 - The lane fails, it never skips. A missing variable, an unreadable credentials file or a failed check
-  is a FAIL.
+  is a FAIL. A docs-only change records a no-op PASS (`noop: docs-only`) and runs no scenario; that is
+  a recorded PASS, not a skip.
 - It is not a required check. Wiring it into `ci` or the rulesets is a separate owner decision. Do not
   change `ci.yml`, `REQUIRED_JOB_COUNT` or the rulesets as part of a lane fix.
 - Do not weaken the network guard in `agent/tests/conftest.py`. The lane sits outside `tests/` on

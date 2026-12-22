@@ -48,7 +48,7 @@ Nothing in this pack certifies that a particular CLI, model endpoint, Frappe app
 | the reference notes (not included in this export) | Authoritative editable Mermaid architecture and flow (v1.3) |
 | the reference notes (not included in this export) | Historical (v1.2) summary of the uploaded voice-plan boundary; its backend wording is superseded by document 14 |
 | the reference notes (not included in this export) | Complete original uploaded source, retained verbatim; current MVP scope takes precedence |
-| `CHANGELOG.md` | Revision record and verification status |
+| `CHANGELOG.md` | Revision record and verification status; pending entries in `changelog.d/` |
 
 ## Document precedence and ambiguity resolution
 

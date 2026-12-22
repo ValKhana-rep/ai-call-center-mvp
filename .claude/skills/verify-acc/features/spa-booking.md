@@ -10,10 +10,11 @@ One call from a caller to the spa, with the real HTTP transport to the Frappe si
 1. Start the call session (`runtime.start()`).
 2. The caller gives the seeded contact's email. `verify_customer` runs and the trusted runtime
    enters the `verified` state.
-3. `find_slots` for the service `sunrise-sound-bath`, on a weekday two days ahead in the business
-   time zone (`America/Jamaica`). The date is picked from the current time when the test starts.
+3. `find_slots` for the service `sunrise-sound-bath`, on a weekday two calendar days ahead in the
+   business time zone (`America/Jamaica`). A weekend date moves to Monday. The date is picked from
+   the current time when the test starts.
 4. `propose_booking` with action `book` for the first slot returned. The proposal must be `committed`.
-5. The trusted runtime records the on-screen confirmation.
+5. The harness directly approves the pending confirmation. Browser UI is outside this check.
 6. `book` for the same slot. The booking must be `committed`.
 7. The call is closed. The records are read back as Administrator.
 
@@ -26,7 +27,7 @@ These are the verdict check ids, as the test asserts them.
 
 | Check id | Asserts |
 | --- | --- |
-| `seed.contact` | Exactly one Contact has the seeded email. |
+| `seed.contact` | Exactly one Contact has the seeded email. Any other count gives `seed_missing:contact (N)`. |
 | `seed.time_zone` | System Settings `time_zone` is `America/Jamaica`. |
 | `session.started` | `runtime.start()` returns true. |
 | `verify.entered` | The trusted runtime enters the state `verified`. |
@@ -46,8 +47,8 @@ A count of 2 on `appointment.count` is how a retry that committed twice would sh
 
 ## Verdict
 
-PASS needs all 15 checks above present and `ok`. If the scenario stops before the records are read,
-the missing checks give `first_failure` `incomplete`. See `SKILL.md` for the verdict format.
+PASS needs all 15 checks above present and `ok`. The first failed check ID is kept as
+`first_failure`. `incomplete` appears only when checks are missing and no failure was recorded. See `SKILL.md` for the verdict format.
 
 ## Not covered here
 
