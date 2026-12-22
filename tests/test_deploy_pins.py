@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -135,11 +136,13 @@ def test_fetch_by_sha_verifies_head_and_refuses_existing_tree(tmp_path: Path) ->
         pins.fetch(data, dest)
 
 
-def test_fetch_fails_for_unknown_sha(tmp_path: Path) -> None:
+def test_fetch_fails_for_unknown_sha(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
     upstream, _ = _make_upstream(tmp_path)
     data = _local_pins(upstream.as_uri(), "0" * 40)
     with pytest.raises(subprocess.CalledProcessError):
         pins.fetch(data, tmp_path / "verified")
+    assert sleeps == [5, 15, 45]
 
 
 def test_verify_apps_detects_moved_head(tmp_path: Path) -> None:
@@ -267,7 +270,7 @@ def _install_fake_git(
 
 def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     sleeps: list[int] = []
-    monkeypatch.setattr(pins.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     return sleeps
 
 
@@ -301,15 +304,14 @@ def test_fetch_raises_original_error_after_four_attempts(
 ) -> None:
     data = _frappe_only()
     sha = data["sources"][0]["commit_sha"]
-    failures: list[BaseException | None] = [_git_failure(), _git_failure(), _git_failure()]
-    failures.append(_git_failure(code=128))
+    failures: list[BaseException | None] = [_git_failure(code) for code in (1, 2, 3, 128)]
     calls = _install_fake_git(monkeypatch, failures, head=sha)
     sleeps = _record_sleeps(monkeypatch)
 
     with pytest.raises(subprocess.CalledProcessError) as info:
         pins.fetch(data, tmp_path / "verified")
 
-    assert info.value.returncode == 128
+    assert info.value is failures[-1]
     assert _fetch_calls(calls) == 4
     assert sleeps == [5, 15, 45]
 

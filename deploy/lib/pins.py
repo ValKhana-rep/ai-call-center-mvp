@@ -30,8 +30,8 @@ DIGEST_RE = re.compile(r"[^\s@]+:[^\s@]+@sha256:[0-9a-f]{64}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-FETCH_ATTEMPTS = 4
 FETCH_WAITS_SECONDS: tuple[int, ...] = (5, 15, 45)
+FETCH_ATTEMPTS = len(FETCH_WAITS_SECONDS) + 1
 
 
 class PinError(Exception):
