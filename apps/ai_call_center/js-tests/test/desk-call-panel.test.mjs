@@ -1009,7 +1009,7 @@ test("a refused room token releases the grant and re-reads join_view", async () 
 // ---- tests: Join's refusals and its wait limits ------------------------------------------------------------
 
 const { WAIT_MS } = loadScripts({}).AccDeskCallPanel;
-const ROOM_TOKEN_PATH_RE = /audio server refused or could not be reached/;
+const RELAY_TEXT_RE = /audio server refused or did not answer/;
 
 test("a conflict from the room-token step is not the quiet refusal: the error is shown, the grant is released and join_view is re-read", async () => {
   const ctx = setup({ workerReplies: { room: { result: "refused", error: NOT_LIVE_CODE } } });
@@ -1089,7 +1089,7 @@ test("no answer to the room token: the wait ends at its limit, the grant is rele
   assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 1, "the room token is asked for");
   advance(ctx, WAIT_MS.roomToken);
   await click;
-  assert.match(byTestId(root, "acc-call-error").text(), ROOM_TOKEN_PATH_RE);
+  assert.match(byTestId(root, "acc-call-error").text(), RELAY_TEXT_RE);
   assert.equal(callsTo(ctx, M.RELEASE).length, 1, "the grant is released");
   assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read");
   assert.equal(byTestId(root, "acc-call-join").disabled, false, "busy is cleared");
