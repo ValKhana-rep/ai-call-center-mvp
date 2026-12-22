@@ -680,25 +680,107 @@ async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body
     assert "[redacted:" in body
 
 
+async def _stored_texts(buffer: CallTranscript, clock: FakeClock, codes: IssuedCodes) -> list[str]:
+    """The text of every segment the server would store, in the sent order."""
+    body = await _stored_body(buffer, clock, codes)
+    return [segment["text"] for segment in json.loads(body)["segments"]]
+
+
+SIX = "[redacted:number]"
+
+
 @pytest.mark.parametrize(
-    ("first", "second"),
+    ("first", "second", "stored"),
     [
-        ("it is five six\u2026", "seven eight"),
-        ("it is five six", "\u2013 seven eight"),
-        ("it is five six \u2014", "seven eight"),
-        ('it is "five six"', "seven eight"),
-        ("it is five six", "'seven eight'"),
-        ("it is \u2018five six\u2019", "seven eight"),
-        ("it is five six", "\u201cseven eight\u201d"),
+        ("it is five six\u2026", "seven eight", [f"it is {SIX}\u2026", SIX]),
+        ("it is five six", "\u2013 seven eight", [f"it is {SIX}", f"\u2013 {SIX}"]),
+        ("it is five six \u2014", "seven eight", [f"it is {SIX} \u2014", SIX]),
+        ('it is "five six"', "seven eight", [f'it is "{SIX}"', SIX]),
+        ("it is five six", "'seven eight'", [f"it is {SIX}", f"'{SIX}'"]),
+        ("it is \u2018five six\u2019", "seven eight", [f"it is \u2018{SIX}\u2019", SIX]),
+        ("it is five six", "\u201cseven eight\u201d", [f"it is {SIX}", f"\u201c{SIX}\u201d"]),
     ],
 )
 async def test_spoken_digits_split_at_edge_punctuation_are_not_stored(
-    first: str, second: str
+    first: str, second: str, stored: list[str]
 ) -> None:
     buffer, clock = _transcript_of([user(first, BASE), user(second, BASE + timedelta(seconds=1))])
-    body = await _stored_body(buffer, clock, IssuedCodes())
-    assert "five six" not in body and "seven eight" not in body
-    assert "[redacted:number]" in body
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == stored
+
+
+# Each view (all speakers, guest only, receptionist only) is matched on the original texts, so a
+# mask from one view cannot hide a run from another.
+
+
+@pytest.mark.parametrize(("outer", "inner"), [(user, assistant), (assistant, user)])
+@pytest.mark.parametrize(
+    ("between", "stored_between"),
+    [
+        ("\u201c56 is the room number.\u201d", "\u201c[redacted:code] is the room number.\u201d"),
+        ("56 is the room number.", "[redacted:code] is the room number."),
+    ],
+)
+async def test_a_code_split_around_the_other_speaker_is_not_stored(
+    outer: Any, inner: Any, between: str, stored_between: str
+) -> None:
+    buffer, clock = _transcript_of(
+        [
+            outer("12", BASE),
+            inner(between, BASE + timedelta(seconds=1)),
+            outer("34", BASE + timedelta(seconds=2)),
+        ]
+    )
+    codes = issued("1234")
+    assert await _stored_texts(buffer, clock, codes) == [
+        "[redacted:code]",
+        stored_between,
+        "[redacted:code]",
+    ]
+    assert buffer.segments(codes)[1] == {"code": 1}
+
+
+async def test_a_card_split_around_a_receptionist_number_is_not_stored() -> None:
+    buffer, clock = _transcript_of(
+        [
+            user("4111 1111", BASE),
+            assistant("12 rooms are free", BASE + timedelta(seconds=1)),
+            user("1111 1111", BASE + timedelta(seconds=2)),
+        ]
+    )
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == [
+        "[redacted:card]",
+        "[redacted:card] rooms are free",
+        "[redacted:card]",
+    ]
+    assert buffer.segments(IssuedCodes())[1] == {"card": 1}
+
+
+@pytest.mark.parametrize(
+    ("turns", "stored"),
+    [
+        # A code match and a wider digit run overlap in the second turn.
+        (
+            [user("room 12", BASE), user("34 56 today", BASE + timedelta(seconds=1))],
+            ["room [redacted:code]", "[redacted:code] today"],
+        ),
+        # The runs of two views overlap in the first turn.
+        (
+            [
+                user("12", BASE),
+                assistant("56 noted", BASE + timedelta(seconds=1)),
+                user("34 78", BASE + timedelta(seconds=2)),
+            ],
+            ["[redacted:code]", "[redacted:code] noted", "[redacted:code]"],
+        ),
+    ],
+)
+async def test_overlapping_matches_in_one_turn_are_replaced_once(
+    turns: list[Any], stored: list[str]
+) -> None:
+    buffer, clock = _transcript_of(turns)
+    codes = issued("1234")
+    assert await _stored_texts(buffer, clock, codes) == stored
+    assert buffer.segments(codes)[1] == {"code": 1}
 
 
 async def test_a_guest_split_with_an_ai_turn_between_the_halves_is_not_stored() -> None:
