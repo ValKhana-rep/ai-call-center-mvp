@@ -34,7 +34,7 @@ class OutagePorts(FakePorts):
     async def effect(self, name: str) -> None:
         if name == "frappe.call_log_end":
             assert self.writer is not None
-            await self.writer.end(disconnected=False)  # raises while uncertain: the finalizer retries
+            await self.writer.end(disconnected=False)  # raises while unconfirmed: retried
             self.effects.append(name)
             return
         await super().effect(name)

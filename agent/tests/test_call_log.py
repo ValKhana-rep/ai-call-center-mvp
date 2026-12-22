@@ -645,3 +645,85 @@ async def test_a_summary_failure_does_not_make_the_log_end_retry_for_the_window(
         await settle_tasks()
         await writer.end(disconnected=False)  # one call, no CallLogNotConfirmed
     assert len(requests_to(site, END_LOG)) == 1 and writer.state == "ended"
+
+
+# --- policy refusals: the ticket, then the receiver, each dropped once (S1-4c PR C review P2) ---
+
+
+async def test_a_refused_ticket_then_a_refused_receiver_are_each_dropped_once(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    site.tickets.append(FakeTicket("HD-OTHER", "faq", "i", "s", "Low", None, session="AIS-OTHER"))
+    audits: list[str] = []
+    async with open_call(site, credential, trusted_credential) as call:
+        call.runtime.evidence.tickets.append("HD-OTHER")  # an earlier session's ticket
+        writer = writer_for(
+            call, site, reason="guest_hangup", staff_user="robin.synthetic@example.test", audit=audits.append
+        )
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    ends = requests_to(site, END_LOG)
+    # The first send carries the ticket and the receiver; the refusals drop them in that order.
+    assert len(ends) == 3
+    assert "ticket_id" in ends[0].params and "staff_user" in ends[0].params
+    assert "ticket_id" not in ends[1].params and "staff_user" in ends[1].params
+    assert "ticket_id" not in ends[2].params and "staff_user" not in ends[2].params
+    assert {r.headers["idempotency-key"] for r in ends} == {f"end-{REF}"}
+    assert audits.count("call_log.ticket_dropped") == 1
+    assert audits.count("call_log.staff_dropped") == 1
+    assert writer.state == "ended"
+    (log,) = site.call_logs.values()
+    assert log.status == "Completed" and log.ticket_id is None
+
+
+async def test_a_refusal_that_persists_costs_at_most_two_extra_sends(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    site.method_errors["ai_call_center.api.calls.end_call_log"] = "policy_refused"
+    audits: list[str] = []
+    async with open_call(site, credential, trusted_credential) as call:
+        call.runtime.evidence.tickets.append("HD-OTHER")
+        writer = writer_for(
+            call, site, reason="guest_hangup", staff_user="robin.synthetic@example.test", audit=audits.append
+        )
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+        await writer.end(disconnected=False)  # the finalizer's next call: no more sends
+    assert len(requests_to(site, END_LOG)) == 3  # the first send and two extra
+    assert writer.state == "refused"
+    assert audits.count("call_log.ticket_dropped") == 1 and audits.count("call_log.staff_dropped") == 1
+
+
+async def test_a_refused_ticket_alone_is_dropped_and_the_end_commits(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    site.tickets.append(FakeTicket("HD-OTHER", "faq", "i", "s", "Low", None, session="AIS-OTHER"))
+    async with open_call(site, credential, trusted_credential) as call:
+        call.runtime.evidence.tickets.append("HD-OTHER")
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    first, second = requests_to(site, END_LOG)
+    assert first.params["ticket_id"] == "HD-OTHER" and "ticket_id" not in second.params
+    assert writer.state == "ended"
+
+
+# --- a skipped end: the session is already gone (S1-4c PR C review P4) -----------------------
+
+
+async def test_an_end_with_the_session_already_gone_is_skipped_and_audited(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    audits: list[str] = []
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup", audit=audits.append)
+        writer.start()
+        await settle_tasks()
+        call.client.session.end()  # the server ended or expired it: nothing can be written
+        await writer.end(disconnected=True)
+        assert writer.state == "skipped"
+    assert requests_to(site, END_LOG) == []
+    assert audits.count("call_log.end_skipped") == 1
