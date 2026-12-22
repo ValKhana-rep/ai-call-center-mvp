@@ -582,6 +582,8 @@ async function main(args) {
             log.event("call_reserved", { calls_used: reservation.calls, cap: AH_CAMPAIGN.hardCalls, campaign: campaignId, worst_case_usd: reservation.worst.usd, minutes_used: reservation.minutesUsed, est_cost_usd: reservation.estCostUsd });
             return reservation.calls;
           }
+          // Fail closed: a campaign with no reservation path must not dispatch a call with nothing recorded.
+          throw new Error(`campaign ${campaignId} has no reservation path; no call reserved (fail closed)`);
         },
       });
       if (wren) preWorkReason = "infra"; // ui: wren connects below (connectWren)
