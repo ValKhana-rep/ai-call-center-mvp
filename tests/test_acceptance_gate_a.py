@@ -940,7 +940,7 @@ def test_frappe_boundary_happy_and_negative_paths(
             "--run-id",
             "fb-unbound",
             "--probe-host",
-            "100.100.156.33",
+            "100.64.0.1",
             "--ingress-port",
             "8090",
             "--mcp-mode",
