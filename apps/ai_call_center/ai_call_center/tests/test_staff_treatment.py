@@ -383,6 +383,45 @@ class TestStaffTreatment(BookingToolsTestCase):
 		self.assertEqual((self.assigned(moved), self.assigned(longer)), ([y], [x]))
 		self.assertEqual(self.todos(moved, "Open"), {y})
 
+	def assert_event_interval(self, name: str, start: datetime.datetime, length: int) -> None:
+		frappe.db.rollback()
+		event = self.appointment(name).calendar_event
+		times = frappe.db.get_value("Event", event, ["starts_on", "ends_on"], as_dict=True)
+		self.assertEqual(
+			(get_datetime(times.starts_on), get_datetime(times.ends_on)), (start, start + minutes(length))
+		)
+
+	def test_a_move_with_a_longer_treatment_in_one_save_uses_the_new_interval(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		other = self.staff_row(base + minutes(60), None, "other")
+		moved = self.staff_row(base + minutes(180), SHORT, "moved")
+		self.assign(other, x)
+		self.assign(moved, x)
+		# Only the new length reaches the other booking: 45 minutes from base would end before it.
+		ok, value = self.staff_save(moved, scheduled_time=str(base), **{FIELD: LONG})
+		self.assertTrue(ok, value)
+		self.assert_event_interval(moved, base, 90)
+		self.assertEqual((self.assigned(moved), self.assigned(other)), ([y], [x]))
+		self.assertEqual(self.todos(moved, "Open"), {y})
+
+	def test_a_move_with_a_shorter_treatment_in_one_save_uses_the_new_interval(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		other = self.staff_row(base + minutes(60), None, "other")
+		moved = self.staff_row(base + minutes(180), LONG, "moved")
+		self.assign(other, x)
+		self.assign(moved, x)
+		original = self.open_todo_names(moved)
+		# The old length from base would overlap the other booking; the new one does not.
+		ok, value = self.staff_save(moved, scheduled_time=str(base), **{FIELD: SHORT})
+		self.assertTrue(ok, value)
+		self.assert_event_interval(moved, base, 45)
+		self.assertEqual(self.assigned(moved), [x])
+		self.assertEqual(self.open_todo_names(moved), original)
+
 	def test_nobody_free_leaves_the_assignment_as_it_is(self) -> None:
 		x, y = POOL[:2]
 		set_pool(POOL[:2])
