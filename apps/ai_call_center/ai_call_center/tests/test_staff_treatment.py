@@ -138,6 +138,12 @@ class TestStaffTreatment(BookingToolsTestCase):
 		filters = {"reference_type": "Appointment", "reference_name": name, "status": status}
 		return set(frappe.get_all("ToDo", filters=filters, pluck="allocated_to"))
 
+	@staticmethod
+	def open_todo_names(name: str) -> list[str]:
+		frappe.db.rollback()
+		filters = {"reference_type": "Appointment", "reference_name": name, "status": "Open"}
+		return frappe.get_all("ToDo", filters=filters, pluck="name")
+
 	# --- the owner's rulings ---------------------------------------------------------------------------
 
 	def test_ruling_i_ai_cannot_reschedule_a_staff_booking(self) -> None:
@@ -386,9 +392,12 @@ class TestStaffTreatment(BookingToolsTestCase):
 		moved = self.staff_row(base + minutes(180), LONG, "moved")
 		self.assign(moved, x)
 		# Capacity allows the move (the other two never run together), but each agent overlaps part of it.
+		original = self.open_todo_names(moved)
+		self.assertEqual(len(original), 1)
 		ok, value = self.staff_save(moved, scheduled_time=str(base))
 		self.assertTrue(ok, value)
 		self.assertEqual(self.assigned(moved), [x])
+		self.assertEqual(self.open_todo_names(moved), original)  # the same ToDo, still Open
 
 	def test_nobody_free_leaves_a_new_booking_unassigned(self) -> None:
 		x, y = POOL[:2]
@@ -411,6 +420,35 @@ class TestStaffTreatment(BookingToolsTestCase):
 				ok, value = self.staff_save(first, **values)
 				self.assertTrue(ok, value)
 				self.assertEqual(self.assigned(first), [x])
+
+	def test_an_unverified_booking_does_not_block_its_assignee(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		unverified = self.staff_row(base, None, "unverified")
+		self.assign(unverified, x)
+		frappe.db.rollback()
+		frappe.db.set_value("Appointment", unverified, "status", "Unverified", update_modified=False)
+		frappe.db.commit()
+		# y is the busier agent of the day, so x is picked unless the Unverified row counts.
+		for offset in (180, 240):
+			self.assign(self.staff_row(base + minutes(offset), None, f"load-{offset}"), y)
+		new = self.staff_row(base, None, "new")
+		self.assertEqual(self.assigned(new), [x])
+
+	def test_shortening_a_treatment_keeps_the_assignment(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		first = self.staff_row(base, LONG, "first")
+		second = self.staff_row(base + minutes(30), None, "second")
+		self.assign(first, x)
+		self.assign(second, x)  # still overlaps the shortened treatment
+		original = self.open_todo_names(first)
+		ok, value = self.staff_save(first, **{FIELD: SHORT})
+		self.assertTrue(ok, value)
+		self.assertEqual(self.assigned(first), [x])
+		self.assertEqual(self.open_todo_names(first), original)
 
 	def closed_on_x(self, start: datetime.datetime) -> str:
 		"""A 90-minute staff booking on the first pool agent, then closed (it keeps its assignee)."""
