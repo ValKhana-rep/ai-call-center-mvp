@@ -28,10 +28,10 @@ from tests.session_support import (
     COMPLETE,
     END,
     KB,
-    LOG,
     START,
     VERIFY,
     Call,
+    finish,
     open_call,
     seed_contacts,
     token_of,
@@ -95,7 +95,7 @@ async def call_with(
             await session.start(agent)
             yield session, agent, call
             history = json.dumps(session.history.to_dict(), default=str)
-        await call.runtime.close(disconnected=True)
+        await finish(call, disconnected=True)
     # Nothing secret reached the chat context: no credential (original or rotated), verification
     # code, challenge ID or trusted-runtime key.
     secrets = [*MARKERS, *site.issued_tokens, *(c.code for c in site.challenges.values())]
@@ -129,9 +129,9 @@ async def test_anonymous_call_answers_from_the_kb_and_ends_with_an_evidence_outc
         expect_tool_turn(result, "search_kb", {"query": "opening hours"}, answer)
         anonymous = token_of(call)
         assert not call.client.session.is_verified(site.now)
-    assert [r.path for r in site.requests] == [START, KB, LOG, END]
+    assert [r.path for r in site.requests] == [START, KB, END]
     assert site.requests[1].headers["x-ai-session"] == anonymous
-    assert site.requests[3].params == {"outcome": "resolved_by_ai"}
+    assert site.requests[2].params == {"outcome": "resolved_by_ai"}
     assert call.runtime.final_outcome == "resolved_by_ai"
 
 
@@ -202,7 +202,6 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
         PROPOSE,
         CONFIRM,
         BOOK,
-        LOG,
         END,
     ]
     for request in site.requests[4:]:

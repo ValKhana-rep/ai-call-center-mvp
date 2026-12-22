@@ -38,6 +38,16 @@ from tests.test_supervisor import (
 )
 
 CALL_LIVE_METHOD = "calls.set_call_live"
+
+
+class _NoCallLog:
+    """A call log writer that records nothing (the call-log effects are tested in test_call_log)."""
+
+    def start(self) -> None:
+        return None
+
+    async def end(self, *, disconnected: bool) -> None:
+        return None
 SET_HEAD = "frappe.call_live_set"
 CLEAR_HEAD = "frappe.call_live_clear"
 TICKET = "ticket-live-0001"
@@ -161,6 +171,7 @@ def build(
         audit=audit,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=_NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         **timing,
@@ -481,6 +492,7 @@ async def test_a_hanging_activation_does_not_block_the_queue() -> None:
         audit=ports.audit,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=_NoCallLog(),
         trusted=trusted,
         escalations=escalations,
     )

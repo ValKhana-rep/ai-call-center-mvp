@@ -8,7 +8,9 @@ from dataclasses import dataclass
 
 import httpx2
 
+from receptionist.call_log import CallLogWriter
 from receptionist.config import ApiCredential, VoiceInfo
+from receptionist.contract import SessionOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.session_runtime import SessionRuntime
 from tests.conftest import BASE_URL
@@ -21,7 +23,8 @@ CALLER_PHONE = "+1 (876) 555-0100"
 
 START = "/api/method/ai_call_center.api.session.start_session"
 END = "/api/method/ai_call_center.api.session.end_session"
-LOG = "/api/method/ai_call_center.api.calls.log_call"
+START_LOG = "/api/method/ai_call_center.api.calls.start_call_log"
+END_LOG = "/api/method/ai_call_center.api.calls.end_call_log"
 VERIFY = "/api/method/ai_call_center.api.verification.verify_customer"
 COMPLETE = "/api/method/ai_call_center.api.verification.complete_verification"
 KB = "/api/method/ai_call_center.api.kb.search_kb"
@@ -34,11 +37,19 @@ def seed_contacts(site: FakeSite) -> None:
 
 @dataclass
 class Call:
-    """One call's clients (conversational + trusted, sharing one session context) and runtime."""
+    """One call's clients (conversational + trusted, sharing one session context), runtime and
+    call log writer (not started: a test that needs the connect calls ``writer.start()``)."""
 
     client: FrappeClient
     trusted: FrappeClient
     runtime: SessionRuntime
+    writer: CallLogWriter
+
+
+async def finish(call: Call, *, disconnected: bool = False) -> SessionOutcome:
+    """The call's true end, as the finalization runs it: the call log end, then end_session."""
+    await call.writer.end(disconnected=disconnected)
+    return await call.runtime.close(disconnected=disconnected)
 
 
 @asynccontextmanager
@@ -67,9 +78,10 @@ async def open_call(
         runtime = SessionRuntime(
             client, trusted, external_session_ref=ref, clock=lambda: site.now, voice=voice
         )
+        writer = CallLogWriter(trusted, runtime, call_key=ref, clock=lambda: site.now)
         if start:
             assert await runtime.start()
-        yield Call(client, trusted, runtime)
+        yield Call(client, trusted, runtime, writer)
 
 
 def token_of(call: Call) -> str:
