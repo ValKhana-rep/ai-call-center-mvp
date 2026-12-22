@@ -269,10 +269,10 @@ def lock_capacity(*, refuse_empty: bool = True) -> int:
 	return agents
 
 
-def _open_intervals(
+def _open_rows(
 	lo: datetime.datetime, hi: datetime.datetime, *, exclude: str | None = None, for_update: bool = False
-) -> list[tuple[datetime.datetime, datetime.datetime]]:
-	"""(start, end) of every open appointment that overlaps the window ``[lo, hi)`` (end-exclusive). Copies the
+) -> list[tuple[Any, datetime.datetime, datetime.datetime]]:
+	"""(row, start, end) of every open appointment that overlaps the window ``[lo, hi)`` (end-exclusive). Copies the
 	native range read (``appointment.py:442-463``) with the treatment's own length instead of one global D."""
 	appointment = frappe.qb.DocType(APPOINTMENT)
 	query = (
@@ -282,6 +282,7 @@ def _open_intervals(
 			appointment.scheduled_time,
 			appointment.ai_service_code,
 			appointment.staff_service_code,
+			appointment["_assign"],
 		)
 		.where(appointment.scheduled_time > lo - datetime.timedelta(minutes=MAX_MINUTES))
 		.where(appointment.scheduled_time < hi)
@@ -291,13 +292,28 @@ def _open_intervals(
 		query = query.where(appointment.name != exclude)
 	if for_update:
 		query = query.for_update()
-	intervals: list[tuple[datetime.datetime, datetime.datetime]] = []
+	rows: list[tuple[Any, datetime.datetime, datetime.datetime]] = []
 	for row in query.run(as_dict=True):
 		start = get_datetime(row.scheduled_time)
 		end = start + datetime.timedelta(minutes=treatment_of(row).minutes)
 		if end > lo:
-			intervals.append((start, end))
-	return intervals
+			rows.append((row, start, end))
+	return rows
+
+
+def _open_intervals(
+	lo: datetime.datetime, hi: datetime.datetime, *, exclude: str | None = None, for_update: bool = False
+) -> list[tuple[datetime.datetime, datetime.datetime]]:
+	"""(start, end) of the rows of :func:`_open_rows`."""
+	rows = _open_rows(lo, hi, exclude=exclude, for_update=for_update)
+	return [(start, end) for _row, start, end in rows]
+
+
+def busy_agents(start: datetime.datetime, end: datetime.datetime, *, exclude: str | None) -> set[str]:
+	"""Users assigned to an open appointment that overlaps ``[start, end)``. A locking read, as the capacity
+	check's: the caller's save holds the capacity lock and must see the latest committed assignments."""
+	rows = _open_rows(start, end, exclude=exclude, for_update=True)
+	return {agent for row, _start, _end in rows for agent in frappe.parse_json(row.get("_assign") or "[]") or []}
 
 
 def peak(

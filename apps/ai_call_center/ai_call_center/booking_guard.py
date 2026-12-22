@@ -36,6 +36,7 @@ from typing import Any
 import frappe
 import frappe.permissions
 from erpnext.crm.doctype.appointment.appointment import Appointment
+from frappe.desk.form.assign_to import clear as clear_assignments
 from frappe.utils import cint, get_datetime
 
 from ai_call_center import boundary
@@ -84,7 +85,8 @@ def appointment_has_permission(
 
 
 class GuardedAppointment(Appointment):
-	"""ERPNext's ``Appointment`` controller (``override_doctype_class``), unchanged except that a failed
+	"""ERPNext's ``Appointment`` controller (``override_doctype_class``). Agent assignment counts an agent as busy
+	for the real treatment length (:meth:`get_free_agent`, :meth:`reassign_if_agent_busy`). Also, a failed
 	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
 	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
 	Frappe evaluates ``has_permission`` hooks only after role permissions allow
@@ -143,6 +145,36 @@ class GuardedAppointment(Appointment):
 		if _has_treatment(self):
 			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=treatment_of(self).minutes)
 		frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+
+	def get_free_agent(self, busy_agents: set[str]) -> str | None:
+		"""Busy means on an overlapping booking by treatment length (:meth:`_overlapping_agents`); ERPNext's own set
+		is not added, the choice itself stays native. Every open row in ERPNext's 30-minute window also overlaps by
+		real length (no treatment is shorter than 30 minutes), so the only extra rows its set adds are Unverified
+		ones. Those hold no capacity but would leave a new booking unassigned while an agent is free."""
+		return super().get_free_agent(self._overlapping_agents())
+
+	def reassign_if_agent_busy(self) -> None:
+		"""On a move, a longer treatment or a reopening, with real treatment intervals. With nobody free the
+		assignment stays, as natively."""
+		previous = self.get_doc_before_save()
+		changed = self.has_value_changed("scheduled_time") or _is_lengthened(self, previous)
+		if self.status == "Closed" or not (changed or _is_reopened(self, previous)):
+			return
+		current_agents = self.get_assigned_agents()
+		if not current_agents:
+			return
+		busy = self._overlapping_agents()
+		if busy.intersection(current_agents) and (agent := self.get_free_agent(busy)):
+			clear_assignments(self.doctype, self.name, ignore_permissions=True)
+			self.assign_agent(agent)
+
+	def _overlapping_agents(self) -> set[str]:
+		"""Agents on another open Appointment that overlaps this one by treatment length."""
+		from ai_call_center import booking  # local: booking imports this module
+
+		start = get_datetime(self.scheduled_time)
+		end = start + datetime.timedelta(minutes=booking.treatment_of(self).minutes)
+		return booking.busy_agents(start, end, exclude=self.name)
 
 
 def _has_treatment(doc: Any) -> bool:
@@ -350,6 +382,24 @@ def appointment_validate(doc: Any, method: str | None = None) -> None:
 	_warn_past_closing(doc)
 
 
+def _is_reopened(doc: Any, previous: Any) -> bool:
+	"""A saved row that goes from a status holding no capacity (:data:`booking.NON_COUNTING`) to one that does."""
+	from ai_call_center import booking  # local: booking imports this module
+
+	return (
+		previous is not None
+		and previous.get("status") in booking.NON_COUNTING
+		and doc.get("status") not in booking.NON_COUNTING
+	)
+
+
+def _is_lengthened(doc: Any, previous: Any) -> bool:
+	"""A saved row whose treatment now takes longer than before the save."""
+	from ai_call_center import booking  # local: booking imports this module
+
+	return previous is not None and booking.treatment_of(doc).minutes > booking.treatment_of(previous).minutes
+
+
 def _staff_capacity_check(doc: Any) -> None:
 	"""Every non-AI writer (Desk staff, Administrator, System Manager): the exact treatment-interval check that
 	``booking.require_free`` runs for AI bookings, so a Desk save cannot overlap a running treatment. Runs only
@@ -366,13 +416,9 @@ def _staff_capacity_check(doc: Any) -> None:
 		return
 	new = doc.is_new()
 	previous = None if new else doc.get_doc_before_save()
-	reopened = (
-		previous is not None
-		and previous.get("status") in booking.NON_COUNTING
-		and doc.get("status") not in booking.NON_COUNTING
-	)
+	reopened = _is_reopened(doc, previous)
 	minutes = booking.treatment_of(doc).minutes
-	lengthened = previous is not None and minutes > booking.treatment_of(previous).minutes
+	lengthened = _is_lengthened(doc, previous)
 	if not (new or reopened or lengthened or doc.has_value_changed("scheduled_time")):
 		return
 	start = get_datetime(doc.get("scheduled_time"))

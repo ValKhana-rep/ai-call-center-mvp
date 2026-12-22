@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 import frappe
+from frappe.desk.form.assign_to import clear as clear_assignments
 from frappe.utils import cint, get_datetime, to_timedelta
 
 from ai_call_center import booking_guard, booking_setup, service_catalogue
@@ -93,6 +94,55 @@ class TestStaffTreatment(BookingToolsTestCase):
 	def warnings(response: Response) -> list[str]:
 		messages = [json.loads(m) for m in json.loads(response.body.get("_server_messages") or "[]")]
 		return [m["message"] for m in messages if m.get("indicator") == "orange"]
+
+	def ai_row(self, start: datetime.datetime, code: str, label: str = "ai") -> str:
+		"""A booking with an AI service code (as the AI and the synthetic data loader write it)."""
+		values = appointment(start, label, party=SEED_CUSTOMER, ai_service_code=code)
+
+		def act() -> str:
+			with booking_guard.ai_booking_write():
+				return str(frappe.get_doc(values).insert().name)
+
+		ok, value = in_connection(act)
+		self.assertTrue(ok, value)
+		return value
+
+	def assign(self, name: str, agent: str) -> None:
+		"""Put the booking on ``agent``, whoever the native controller picked."""
+
+		def act() -> None:
+			clear_assignments("Appointment", name, ignore_permissions=True)
+			frappe.get_doc("Appointment", name).assign_agent(agent)
+
+		ok, value = in_connection(act)
+		self.assertTrue(ok, value)
+
+	@staticmethod
+	def assigned(name: str) -> list[str]:
+		frappe.db.rollback()
+		return frappe.parse_json(frappe.db.get_value("Appointment", name, "_assign") or "[]")
+
+	def participants(self, name: str) -> list[tuple[str, str]]:
+		event = self.appointment(name).calendar_event
+		rows = frappe.get_all(
+			"Event Participants",
+			filters={"parent": event},
+			fields=["reference_doctype", "reference_docname"],
+			order_by="idx asc",
+		)
+		return [(row.reference_doctype, row.reference_docname) for row in rows]
+
+	@staticmethod
+	def todos(name: str, status: str) -> set[str]:
+		frappe.db.rollback()
+		filters = {"reference_type": "Appointment", "reference_name": name, "status": status}
+		return set(frappe.get_all("ToDo", filters=filters, pluck="allocated_to"))
+
+	@staticmethod
+	def open_todo_names(name: str) -> list[str]:
+		frappe.db.rollback()
+		filters = {"reference_type": "Appointment", "reference_name": name, "status": "Open"}
+		return frappe.get_all("ToDo", filters=filters, pluck="name")
 
 	# --- the owner's rulings ---------------------------------------------------------------------------
 
@@ -289,3 +339,184 @@ class TestStaffTreatment(BookingToolsTestCase):
 		booking_setup.boot_treatments(boot)
 		names = [[service.code, service.name] for service in service_catalogue.SPA_SERVICES]
 		self.assertEqual(boot.acc_treatments, [*names, ["other", "Other (30 minutes)"]])
+
+	# --- an agent is never on two bookings that overlap by treatment length -----------------------------
+
+	def test_auto_assign_skips_an_agent_in_a_longer_treatment(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		self.assign(self.ai_row(base, LONG), x)  # 90 minutes
+		# y is the busier agent of the day, so only the overlap can keep x off the next booking.
+		for offset in (180, 240):
+			self.assign(self.staff_row(base + minutes(offset), None, f"load-{offset}"), y)
+		new = self.staff_row(base + minutes(60), None, "new")
+		self.assertEqual(self.assigned(new), [y])
+
+	def test_extending_a_booking_into_an_overlap_reassigns_it(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		first = self.staff_row(base, None, "first")
+		second = self.staff_row(base + minutes(60), None, "second")
+		self.assign(first, x)
+		self.assign(second, x)
+		participants = self.participants(first)
+		ok, value = self.staff_save(first, **{FIELD: LONG})
+		self.assertTrue(ok, value)
+		self.assertEqual((self.assigned(first), self.assigned(second)), ([y], [x]))
+		# The ToDo follows as natively; the Event participants are written at creation only, as natively.
+		self.assertEqual(self.todos(first, "Open"), {y})
+		self.assertIn(x, self.todos(first, "Cancelled"))
+		self.assertEqual(self.participants(first), participants)
+
+	def test_moving_a_booking_into_a_longer_treatment_reassigns_it(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		longer = self.staff_row(base, LONG, "longer")
+		moved = self.staff_row(base + minutes(180), None, "moved")
+		self.assign(longer, x)
+		self.assign(moved, x)
+		ok, value = self.staff_save(moved, scheduled_time=str(base + minutes(60)))
+		self.assertTrue(ok, value)
+		self.assertEqual((self.assigned(moved), self.assigned(longer)), ([y], [x]))
+		self.assertEqual(self.todos(moved, "Open"), {y})
+
+	def assert_event_interval(self, name: str, start: datetime.datetime, length: int) -> None:
+		frappe.db.rollback()
+		event = self.appointment(name).calendar_event
+		times = frappe.db.get_value("Event", event, ["starts_on", "ends_on"], as_dict=True)
+		self.assertEqual(
+			(get_datetime(times.starts_on), get_datetime(times.ends_on)), (start, start + minutes(length))
+		)
+
+	def test_a_move_with_a_longer_treatment_in_one_save_uses_the_new_interval(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		other = self.staff_row(base + minutes(60), None, "other")
+		moved = self.staff_row(base + minutes(180), SHORT, "moved")
+		self.assign(other, x)
+		self.assign(moved, x)
+		# Only the new length reaches the other booking: 45 minutes from base would end before it.
+		ok, value = self.staff_save(moved, scheduled_time=str(base), **{FIELD: LONG})
+		self.assertTrue(ok, value)
+		self.assert_event_interval(moved, base, 90)
+		self.assertEqual((self.assigned(moved), self.assigned(other)), ([y], [x]))
+		self.assertEqual(self.todos(moved, "Open"), {y})
+
+	def test_a_move_with_a_shorter_treatment_in_one_save_uses_the_new_interval(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		other = self.staff_row(base + minutes(60), None, "other")
+		moved = self.staff_row(base + minutes(180), LONG, "moved")
+		self.assign(other, x)
+		self.assign(moved, x)
+		original = self.open_todo_names(moved)
+		# The old length from base would overlap the other booking; the new one does not.
+		ok, value = self.staff_save(moved, scheduled_time=str(base), **{FIELD: SHORT})
+		self.assertTrue(ok, value)
+		self.assert_event_interval(moved, base, 45)
+		self.assertEqual(self.assigned(moved), [x])
+		self.assertEqual(self.open_todo_names(moved), original)
+
+	def test_nobody_free_leaves_the_assignment_as_it_is(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		self.assign(self.staff_row(base, None, "early"), x)
+		self.assign(self.staff_row(base + minutes(60), None, "late"), y)
+		moved = self.staff_row(base + minutes(180), LONG, "moved")
+		self.assign(moved, x)
+		# Capacity allows the move (the other two never run together), but each agent overlaps part of it.
+		original = self.open_todo_names(moved)
+		self.assertEqual(len(original), 1)
+		ok, value = self.staff_save(moved, scheduled_time=str(base))
+		self.assertTrue(ok, value)
+		self.assertEqual(self.assigned(moved), [x])
+		self.assertEqual(self.open_todo_names(moved), original)  # the same ToDo, still Open
+
+	def test_nobody_free_leaves_a_new_booking_unassigned(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		self.assign(self.staff_row(base, None, "early"), x)
+		self.assign(self.staff_row(base + minutes(60), None, "late"), y)
+		self.assertEqual(self.assigned(self.staff_row(base, LONG, "new")), [])
+
+	def test_without_an_overlap_the_assignment_stays(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		first = self.staff_row(base, None, "first")
+		second = self.staff_row(base + minutes(120), None, "second")
+		self.assign(first, x)
+		self.assign(second, x)
+		for values in ({FIELD: LONG}, {"scheduled_time": str(base + minutes(180))}):
+			with self.subTest(values=values):
+				ok, value = self.staff_save(first, **values)
+				self.assertTrue(ok, value)
+				self.assertEqual(self.assigned(first), [x])
+
+	def test_an_unverified_booking_does_not_block_its_assignee(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		unverified = self.staff_row(base, None, "unverified")
+		self.assign(unverified, x)
+		frappe.db.rollback()
+		frappe.db.set_value("Appointment", unverified, "status", "Unverified", update_modified=False)
+		frappe.db.commit()
+		# y is the busier agent of the day, so x is picked unless the Unverified row counts.
+		for offset in (180, 240):
+			self.assign(self.staff_row(base + minutes(offset), None, f"load-{offset}"), y)
+		new = self.staff_row(base, None, "new")
+		self.assertEqual(self.assigned(new), [x])
+
+	def test_shortening_a_treatment_keeps_the_assignment(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		first = self.staff_row(base, LONG, "first")
+		second = self.staff_row(base + minutes(30), None, "second")
+		self.assign(first, x)
+		self.assign(second, x)  # still overlaps the shortened treatment
+		original = self.open_todo_names(first)
+		ok, value = self.staff_save(first, **{FIELD: SHORT})
+		self.assertTrue(ok, value)
+		self.assertEqual(self.assigned(first), [x])
+		self.assertEqual(self.open_todo_names(first), original)
+
+	def closed_on_x(self, start: datetime.datetime) -> str:
+		"""A 90-minute staff booking on the first pool agent, then closed (it keeps its assignee)."""
+		name = self.staff_row(start, LONG, "reopened")
+		self.assign(name, POOL[0])
+		ok, value = self.staff_save(name, status="Closed")
+		self.assertTrue(ok, value)
+		return name
+
+	def test_reopening_a_booking_into_an_overlap_reassigns_it(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		reopened = self.closed_on_x(base)
+		other = self.staff_row(base + minutes(60), None, "other")
+		self.assign(other, x)
+		ok, value = self.staff_save(reopened, status="Open")
+		self.assertTrue(ok, value)
+		self.assertEqual((self.assigned(reopened), self.assigned(other)), ([y], [x]))
+		self.assertEqual(self.todos(reopened, "Open"), {y})
+		self.assertIn(x, self.todos(reopened, "Cancelled"))
+
+	def test_reopening_a_booking_without_an_overlap_keeps_its_agent(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		reopened = self.closed_on_x(base)
+		self.assign(self.staff_row(base + minutes(120), None, "other"), x)
+		ok, value = self.staff_save(reopened, status="Open")
+		self.assertTrue(ok, value)
+		self.assertEqual(self.assigned(reopened), [x])
+		self.assertEqual(self.todos(reopened, "Open"), {x})
