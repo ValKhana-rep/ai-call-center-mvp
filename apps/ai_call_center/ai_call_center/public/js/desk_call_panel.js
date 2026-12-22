@@ -107,7 +107,7 @@
     unreachable: "The server could not be reached.",
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
     preparing: "Preparing the call...",
-    relay: "The audio server refused or could not be reached. Request the call again.",
+    relay: "The audio server refused or did not answer. The call may have gone back to the AI receptionist.",
     stale: "The call changed just now. Try again.",
     notAllowed: "That action is not available now.",
     left: "You left the call.",
@@ -117,6 +117,16 @@
   // "Preparing" re-read (notifications.md §2): every 2 s for at most 30 s from the first preparing answer.
   const POLL_MS = 2000;
   const POLL_WINDOW_MS = 30000;
+  // Join's waits for the grant and for the room token. A stalled answer must not keep Join busy forever, and an
+  // answer after the limit must never connect. The room-token limit is above the worker's own ROUTE_DEADLINE
+  // (10 s, agent/src/receptionist/handoff_endpoint.py), so an honest answer is not refused. The grant limit is the
+  // client's bound on one join_view request (acc_call_notify.js, 20 s).
+  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 15000 });
+  // The envelope code of a not-live escalation (desk-methods.md; server: handoff.py, class CallNotLive). Only this
+  // code from request_grant takes the quiet path. The desk test reads the server's value, so the two cannot drift.
+  const NOT_LIVE_CODE = "conflict";
+  const CANCELLED = "cancelled"; // a Join wait ended by leave or destroy
+  const TIMEOUT = "timeout"; // a Join wait reached its limit
 
   const isObject = (value) => value !== null && typeof value === "object";
   const errText = (err) => String((err && err.message) || "failed").slice(0, 200);
@@ -163,6 +173,7 @@
   //   fetch          fetch for the worker calls (defaults to window.fetch)
   //   now            () -> ms, the clock for the hold timer (defaults to window.performance.now)
   //   setInterval, clearInterval  the "preparing" re-read timer (default: the window's)
+  //   setTimeout, clearTimeout    the Join wait limits (WAIT_MS; default: the window's)
   //   LK             optional livekit namespace for the call core (defaults to window.LivekitClient)
   //   onVisibility   (visible: boolean) -> void, so the host section can show or hide
   function createDeskCallPanel(options) {
@@ -174,6 +185,8 @@
     const now = options.now || (() => win.performance.now());
     const setIntervalFn = options.setInterval || ((fn, ms) => win.setInterval(fn, ms));
     const clearIntervalFn = options.clearInterval || ((id) => win.clearInterval(id));
+    const setTimeoutFn = options.setTimeout || ((fn, ms) => win.setTimeout(fn, ms));
+    const clearTimeoutFn = options.clearTimeout || ((id) => win.clearTimeout(id));
     if (!AC || !doc || !ticketId) throw new Error("the desk call panel needs the call core, a document and a ticket");
 
     let config = null; // validConfig(join_config), or null
@@ -553,6 +566,41 @@
         // Nothing to release, or the grant already expired: the grant expires in five minutes anyway.
       }
     }
+    // A grant that arrives after Join gave up is given back by its own id. grantId is not touched, so a grant
+    // held by a second Join is kept.
+    function releaseLateGrant(late) {
+      if (!isObject(late) || typeof late.grant_id !== "string") return;
+      serverCall(METHODS.RELEASE, { ticket_id: ticketId, grant_id: late.grant_id }, "POST").catch(() => {});
+    }
+
+    // ---- Join's waits ---------------------------------------------------------------------------
+    const joinWaits = new Set(); // cancel functions of the Join waits in progress
+    // Waits for one answer for at most ms. Gives up with a TIMEOUT error (text: failure), or with CANCELLED when
+    // leave or destroy ends the wait. An answer after that is ignored here; the caller decides what it means.
+    function bounded(promise, ms, failure) {
+      return new Promise((resolve, reject) => {
+        let done = false;
+        let timer = null;
+        const end = (settle, value) => {
+          if (done) return;
+          done = true;
+          joinWaits.delete(cancel);
+          if (timer !== null) clearTimeoutFn(timer);
+          settle(value);
+        };
+        const cancel = () => end(reject, coded("", CANCELLED));
+        joinWaits.add(cancel);
+        timer = setTimeoutFn(() => end(reject, coded(failure, TIMEOUT)), ms);
+        promise.then(
+          (value) => end(resolve, value),
+          (err) => end(reject, err),
+        );
+      });
+    }
+    // Leave and destroy end every Join wait at once, so Join is not busy until a limit.
+    function cancelWaits() {
+      for (const cancel of [...joinWaits]) cancel();
+    }
 
     // ---- the call core --------------------------------------------------------------------------
     try {
@@ -621,29 +669,44 @@
       busy = true;
       render();
       let handoffToken = null;
+      // Until the grant is held, a failure is the grant step's. Only its not-live conflict is the quiet refusal.
+      let fromGrant = true;
       try {
-        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId, call_key: target.callKey, n: target.n }, "POST");
+        const grantArgs = { ticket_id: ticketId, call_key: target.callKey, n: target.n };
+        const pendingGrant = serverCall(METHODS.REQUEST_GRANT, grantArgs, "POST");
+        let grant;
+        try {
+          grant = await bounded(pendingGrant, WAIT_MS.grant, TEXT.unreachable);
+        } catch (err) {
+          // An answer after the limit (or after leave or destroy) is never used; its grant is released by id.
+          pendingGrant.then(releaseLateGrant, () => {});
+          throw err;
+        }
         if (!isObject(grant) || typeof grant.grant_id !== "string" || typeof grant.handoff_token !== "string") {
           throw new Error(TEXT.notAvailable);
         }
         grantId = grant.grant_id;
         handoffToken = grant.handoff_token;
-        // If the staff member leaves during this call, the core returns without throwing; nothing more to do.
+        fromGrant = false;
+        // A token after the limit never connects: the core connects only what its getToken resolves, and this
+        // wait has already rejected. If the staff member leaves during the call, the core returns without throwing.
         await call.join(async () => {
-          const reply = await postRoomToken(handoffToken);
+          const reply = await bounded(postRoomToken(handoffToken), WAIT_MS.roomToken, TEXT.relay);
           return { url: config.livekitUrl, token: reply.room_token };
         });
       } catch (err) {
         const code = err && err.code;
-        if (code === "call_not_live") {
+        if (code === CANCELLED) {
+          // Leave or destroy ended the wait: the staff member has already left, so there is nothing to show.
+        } else if (fromGrant && code === NOT_LIVE_CODE) {
           // Not live (preparing, or the escalation moved on): no error copy; Join stays disabled until join_view
           // says waiting again.
           await refreshView();
         } else {
           setError(`join failed: ${errText(err)}`);
           await releaseGrant();
-          // A refused room token: the grant is released; re-read join_view so the panel shows the server's state.
-          if (code === "room_token_refused") await refreshView();
+          // A refused room token or a wait at its limit: the grant is released and join_view is re-read.
+          if (code === "room_token_refused" || code === TIMEOUT) await refreshView();
         }
       } finally {
         handoffToken = null;
@@ -655,7 +718,12 @@
     // Leave before admission completes, or after it: the core hangs up locally and the grant is released.
     async function leave() {
       try {
-        if (call) await call.hangUp();
+        if (call) {
+          // The core drops a pending room token first (its attempt is cancelled), then the Join waits return.
+          const hanging = call.hangUp();
+          cancelWaits();
+          await hanging;
+        }
       } catch {
         // the room is abandoned either way
       } finally {
@@ -750,7 +818,8 @@
       destroyed = true;
       stopPoll();
       if (typeof win.removeEventListener === "function") win.removeEventListener("pagehide", onPageHide);
-      if (call) call.destroy();
+      if (call) call.destroy(); // the core drops a pending room token first
+      cancelWaits();
       releaseGrant();
     }
 
@@ -776,5 +845,6 @@
     ACTIONS,
     TESTID,
     STATE_TEXT,
+    WAIT_MS,
   });
 });
