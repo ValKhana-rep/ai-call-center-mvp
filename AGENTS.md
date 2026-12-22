@@ -28,7 +28,8 @@ LiveKit Cloud Build free tier.
 - Retired terms and drive paths: `uv run python scripts/check_retired_terms.py`
 - Frappe test isolation: `uv run --no-project --python 3.14.10 python scripts/check_frappe_test_isolation.py`
 - Required CI check: `ci` (`.github/workflows/ci.yml`). It runs on every PR to
-  `main` with no path filter; Python steps run once `pyproject.toml` exists.
+  `main` with no path filter. It runs the `root-checks`, `frappe-tests`, `image` and `agent` jobs,
+  and the `ci` gate requires all of them.
 
 ## Pull requests
 
@@ -45,6 +46,7 @@ LiveKit Cloud Build free tier.
 - Changes under `.github/workflows/**` are pushed only through the owner-controlled
   credential/process and kept separate from feature PRs. Never elevate an agent
   token's workflow permission.
+- Changelog: add `changelog.d/<branch-slug>.md` (see [changelog.d/README.md](changelog.d/README.md)); never edit CHANGELOG.md in a normal PR.
 
 ### PR scope and review flow
 
@@ -75,7 +77,7 @@ LiveKit Cloud Build free tier.
   - c) gitleaks 8.30.1 over the PR range plus the HEAD tree, using the CI config
   - d) the root pytest suite, single worker, `umask 022`
   - e) `uv run mypy` (same as the CI `root-checks` Typecheck step)
-  - f) `uv run python scripts/check_md_links.py` (same as the CI `root-checks` docs step)
+  - f) `uv run python scripts/check_md_links.py` (same as the CI `root-checks` step "Markdown relative-link check")
 - Result is PASS or FAIL. PARTIAL means everything passed except the Chrome-only node
   fake-room suite (`tests/test_harness_node_suite.py`), which is not run on Main;
   GitHub CI runs it.
@@ -95,7 +97,7 @@ LiveKit Cloud Build free tier.
   The queue check timeout is 110 minutes.
 - No shared CI test-list edits: Frappe test modules and their test-count floors are
   discovered automatically (`scripts/ci_frappe_shards.py`). Timing hints in
-  `ci/frappe_timing_hints.json` are optional; that file lands with PR #129.
+  `ci/frappe_timing_hints.json` are optional.
 - Test literals must never look like keys: gitleaks scans every commit in the PR range.
 
 ## Merge policy
@@ -137,7 +139,7 @@ Rules a script or CI step enforces, not only documents. Each new check adds one 
 | Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (`root-checks`) | #138 |
 | Test asserts compare parsed fields, not a substring of `json.dumps` (DET001); no regex over source-file text in tests (DET002) | `scripts/check_test_determinism.py` (root-checks) | #139 |
 | Frappe test classes that write cache keys or call the rate-limited Flow gate clean up or set their budget in the same class or a base class | `scripts/check_frappe_test_isolation.py` (`root-checks`) | #140 |
-| On `pull_request` (enforced there only), no Frappe test may be removed or renamed, and no test module's count may drop, from the merge-base with `origin/main` to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py --event` | #141 |
+| On `pull_request` (enforced there only), no test module's Frappe test count may drop and no module may disappear, from the merge-base with `origin/main` to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer (the check compares counts per module, so a rename or swap inside one module that keeps its count is not detected) | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py --event` | #141 |
 
 - Make operations idempotent: a rerun of a check, script or publish reaches the same state.
 - Encode lessons in structure: a repeated mistake becomes a check, type or test whose message

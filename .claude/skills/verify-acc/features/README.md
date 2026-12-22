@@ -11,4 +11,4 @@ says what the lane drives and what it checks. Status meanings:
 | --- | --- | --- |
 | `spa-booking.md` | proven | AH-04: verify, find, propose, confirm, book, read-back. Lane-owned checks only. |
 | `caller-verification.md` | partly driven | Only the verified path of AH-04 is driven. Other cases are not driven yet. |
-| `dining-request-ticket.md` | not driven yet | The lane does not drive this. Full `ah-check` and the ticket come in a later lane PR. |
+| `dining-request-ticket.md` | not driven yet | The current lane does not exercise `request_table` or full `ah-check`. |
