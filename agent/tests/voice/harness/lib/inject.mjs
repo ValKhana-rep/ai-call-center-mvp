@@ -1,9 +1,9 @@
-// Init scripts run in the page before caller.js. They do two things and nothing else:
+// Init scripts run in the page before its own scripts (the Wren page, or the fake room). They do two things and nothing else:
 //  1. Microphone shim: getUserMedia(audio) returns a track fed by a Web Audio graph. The harness
 //     plays one WAV per step into it. Chromium's --use-file-for-fake-audio-capture takes one file
 //     per browser launch and would loop it, so per-step injection needs this shim. The track stays
 //     live (silent) between utterances.
-//  2. Remote-audio recorder: each <audio> element appended to #audio-sink (caller.js appends one per
+//  2. Remote-audio recorder: each <audio> element appended to #audio-sink (the Wren page appends one per
 //     remote audio track) is captured with captureStream() + MediaRecorder, one recorder per track.
 function micShim() {
   const S = { ctx: null, dest: null, gain: null, plays: [] };

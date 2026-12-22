@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Autonomous voice harness (Phase 1 prep). See README.md. Synthetic data only.
-//   --offline       no connect, no token, no call counter. Checks the code paths locally.
-//   --scenario F    scenario YAML under scenarios/
-//   --check-only   validate the scenario and exit
+// Autonomous voice harness (AH protocol, ui: wren only). See README.md. Synthetic data only.
+//   --fake-room     offline fake room (the only offline run): no connect, no token, no call counter.
+//   --scenario F    scenario YAML under scenarios/ (AH-01..AH-08)
+//   --wav-dir D     AH clip folder with its manifest.json (offline checks only; see README)
+//   --check-only    validate the scenario and exit
 // Live mode (NOT run in prep): checks the pre-run record snapshot that the HUB wrote (ACC_VOICE_PRERUN_SNAPSHOT),
-// reserves one call in the single ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token
-// with lk, connects caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle.
+// reserves one call in the single ledger (ACC_VOICE_CALL_COUNTER) before the call, opens the Wren page at
+// ACC_WREN_URL (the site mints the guest token), runs the scenario, hangs up, seals a redacted bundle.
 // No retry, no second call, no paid fallback. Record snapshots are taken ON THE HUB (hub-snapshot); this
 // machine holds no record credential and runs no record program.
 // A quota, rate-limit (429 / RESOURCE_EXHAUSTED) or model-access line in the worker log (ACC_WORKER_LOG)
@@ -19,8 +20,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
-import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
+import { resolveLedgerPath, settleRun, CallCapReached, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -36,8 +36,6 @@ import {
 } from "./lib/stoprules.mjs";
 import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, startTeardownNow, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
-import { mintParticipantToken, decodeClaims, deleteRoom } from "./lib/mint.mjs";
-import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
@@ -54,15 +52,12 @@ import { hasStaffSteps, liveWrenRefusal, modeRefusal } from "./lib/ah-guards.mjs
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
 const WAV_DIR = resolve(HERE, "../wavs");
-const SDK_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js";
-const PORT = 5173; // the staff origin check compares against this origin (check-origin.mjs)
 const RUN_ID_RE = /^[A-Za-z0-9._-]{1,140}$/; // same rule as the checker's run id (acc_voice_records.py)
 // A reservation id is a UUID (lib/counter.mjs reserveAhCall). --rerun-of names one; it never picks a re-run by itself.
 const RESERVATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
-const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
@@ -241,7 +236,7 @@ async function main(args) {
   // S1-3: after every input check above and before any folder, clock sample, reservation or token. A live
   // call token comes only from the worker call-token endpoint (guest_token.py). S2-10: only a ui: wren run is
   // allowed here (the site asks that endpoint and the harness mints no LiveKit token); the legacy page is retired.
-  const tokenRefusal = liveTokenRefusal(args, { wren });
+  const tokenRefusal = liveTokenRefusal({ wren });
   if (tokenRefusal) throw new Error(tokenRefusal);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -300,7 +295,6 @@ async function main(args) {
   };
 
   const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger_used: ledgerPath !== null };
-  let server = null;
   let browser = null; // connected Browser (contexts and pages)
   let browserServer = null; // BrowserServer from chromium.launchServer(): the kill handle (close, kill, process)
   // The ONE shutdown of the browser. Stop handler, monitor loss, deadline and normal teardown all call run(), which is
@@ -334,7 +328,7 @@ async function main(args) {
   const armDeadline = (startMs) => {
     deadline = startMs + scenario.max_seconds * 1000;
     const wait = Math.max(0, deadline - Date.now());
-    deadlineTimer = setTimeout(() => { aborted = "deadline"; deleteSpendRoom(); }, wait);
+    deadlineTimer = setTimeout(() => { aborted = "deadline"; }, wait);
     // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
     // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
     hard = armHardClose({
@@ -343,7 +337,6 @@ async function main(args) {
       onFire: () => {
         aborted = "deadline";
         log.event("hard_close", { after_s: scenario.max_seconds });
-        deleteSpendRoom();
       },
     });
     hardTimer = hard.timer;
@@ -380,21 +373,10 @@ async function main(args) {
     // The shared shutdown starts directly; audio capture is started but not awaited (lib/teardown.mjs startTeardownNow).
     startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
   };
-  // S2-7 Sol r12 spec 3.3: the harness ends a call whose room-bound records breach the spend cap, and deletes its room so the
-  // agent disconnects even if the worker ignores its room-empty timeout. Only the AH campaign has the spend guard.
+  // S2-7 Sol r12 spec 3.3: the harness ends a call whose room-bound records breach the spend cap. Only the AH campaign has the spend guard.
   let spendRoom = null; // the dispatched room, bound before any reservation
   let spendReason = null; // the harness-side reason that ended the call (spend:<reason>)
   let spendEnded = false;
-  // Deletes the dispatched room so the agent disconnects even if the worker ignores its room-empty timeout. Used by the spend
-  // stop, the deadline and the hard close alike (Opus r1 polish). Idempotent; AH live runs only (spendRoom is bound then).
-  let roomDeleted = false;
-  // ui: wren loads no LiveKit API key (S2-8 section 4.1), so it never deletes the room: an lk call without keys would
-  // fail or fall back to an operator lk profile. Wren relies on the browser shutdown and the worker room-empty timeout.
-  function deleteSpendRoom() {
-    if (wren || !spendRoom || roomDeleted || campaignId !== AH_CAMPAIGN.id) return;
-    roomDeleted = true;
-    deleteRoom({ room: spendRoom, env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET }, timeoutMs: 10000 }).catch(() => {});
-  }
   const endCallSpend = (reason) => {
     if (spendEnded) return;
     spendEnded = true;
@@ -404,7 +386,6 @@ async function main(args) {
     saveRemoteAudio().finally(() => {
       shutdown.run().catch(() => {});
     });
-    deleteSpendRoom();
   };
   const spendHalt = (reason) => {
     if (campaignId === AH_CAMPAIGN.id) endCallSpend(reason);
@@ -456,10 +437,6 @@ async function main(args) {
   let preWorkFailure = null;
 
   try {
-    if (!wren) {
-      server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
-      log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
-    }
 
     // A BrowserServer is the kill handle: launchServer() owns the browser process (process(), kill(), close()). The
     // Browser for pages is then connected to that server's endpoint. The plain browser launch returns no process handle.
@@ -470,15 +447,12 @@ async function main(args) {
     });
     browser = await chromium.connect(browserServer.wsEndpoint());
     const context = await browser.newContext({ permissions: ["microphone"], timezoneId: "America/Jamaica", locale: "en-US", serviceWorkers: "block", viewport: { width: 1000, height: 800 } });
-    await context.grantPermissions(["microphone"], { origin: wren ? wrenOrigin : `http://127.0.0.1:${PORT}` });
+    await context.grantPermissions(["microphone"], { origin: wrenOrigin });
     for (const script of INIT_SCRIPTS) await context.addInitScript({ content: script });
 
-    // Network policy: 127.0.0.1 (this server), the pinned SDK URL, the LiveKit host in live mode, and (ui: wren) the Wren
-    // and Desk origins only (S2-8 section 4.1).
+    // Network policy: the LiveKit host in live mode, and the Wren and Desk origins only (S2-8 section 4.1).
     const blocked = new Map();
     const allowed = (u) => {
-      if (u.protocol === "http:" && u.hostname === "127.0.0.1" && u.port === String(PORT)) return true;
-      if (u.href === SDK_URL) return true;
       if (liveKitHost && u.hostname === liveKitHost && (u.protocol === "https:" || u.protocol === "wss:")) return true;
       if (extraOrigins.has(u.origin)) return true;
       if (wrenOrigin && u.origin === wrenOrigin) return true;
@@ -521,28 +495,7 @@ async function main(args) {
         const fakeOk = await page.evaluate(() => Boolean(window.__accMic && window.__accRec));
         verdict.checks.push({ name: "fake_site_loaded", ok: fakeOk, detail: "wren.html loaded with the mic shim, remote recorder and start control" });
       }
-    } else {
-      await page.goto(`http://127.0.0.1:${PORT}/caller.html`, { waitUntil: "domcontentloaded", timeout: 30000 });
-      log.event("page_loaded", { path: "/caller.html" });
     }
-
-    // Monitor: polls the page every 250 ms; logs transitions only.
-    let snap = { agentState: null, agentPresent: false, conn: null, mic: null, err: null, verification: false, confirmation: false, rpcTop: null, tracks: 0 };
-    let prev = {};
-    const monitor = wren ? null : setInterval(async () => {
-      try {
-        const s = await page.evaluate(readPageState);
-        snap = { agentState: parseAgentState(s.agent), agentPresent: !!s.agent && s.agent.includes("("), conn: s.conn, mic: s.mic, err: s.err, verification: s.verification, confirmation: s.confirmation, rpcTop: s.rpcTop, tracks: s.tracks };
-        if (snap.agentState !== prev.agentState) log.event("agent_state", { state: snap.agentState });
-        if (snap.conn !== prev.conn) log.event("connection", { state: snap.conn });
-        if (snap.verification !== prev.verification) log.event("verification_panel", { visible: snap.verification });
-        if (snap.confirmation !== prev.confirmation) log.event("confirmation_panel", { visible: snap.confirmation });
-        if (snap.rpcTop && snap.rpcTop !== prev.rpcTop) log.event("rpc_result", { result: parseRpcResult(snap.rpcTop) });
-        if (snap.err && snap.err !== prev.err && snap.err !== "none") log.event("page_error_shown", { text: "[page error text withheld]" });
-        if (snap.tracks !== prev.tracks) log.event("remote_tracks", { count: snap.tracks });
-        prev = snap;
-      } catch { /* page closing */ }
-    }, 250);
 
     const waitFor = async (pred, timeoutS, label) => {
       const until = Math.min(Date.now() + timeoutS * 1000, deadline ?? Number.POSITIVE_INFINITY);
@@ -552,118 +505,6 @@ async function main(args) {
         await sleep(100);
       }
       throw new Error(`timeout waiting for ${label}`);
-    };
-    const waitListening = (timeoutS, label) => {
-      let since = null;
-      return waitFor(() => {
-        if (snap.agentState === "listening") { since ??= Date.now(); return Date.now() - since >= 800; }
-        since = null;
-        return false;
-      }, timeoutS, label);
-    };
-    const waitRpc = async (method, timeoutS) => {
-      let result = null;
-      await waitFor(() => {
-        if (snap.rpcTop && snap.rpcTop.includes(method)) { result = parseRpcResult(snap.rpcTop); return true; }
-        return false;
-      }, timeoutS, `rpc ${method}`);
-      return result;
-    };
-
-    const runStep = async (step) => {
-      const entry = { id: step.id, do: step.do, status: "run" };
-      verdict.steps.push(entry);
-      log.step = step.id; // tags every event this step writes (the ordering proof reads step_id)
-      if (args.offline && step.do !== "speak" && step.do !== "snapshot") {
-        entry.status = "skipped_offline";
-        log.event("step_skipped_offline", { id: step.id, do: step.do });
-        return;
-      }
-      switch (step.do) {
-        case "wait_agent":
-          await waitFor(() => snap.agentState === step.state, step.timeout_s ?? 60, `agent ${step.state}`);
-          break;
-        case "speak": {
-          if (!args.offline) await waitListening(60, "turn-taking precondition");
-          const w = wavFor(step.wav);
-          log.event("speak_start", { step: step.run_sheet_step ?? null, wav: w.file, duration_s: w.durationS, sha256_12: w.sha256.slice(0, 12) });
-          const played = await withDeadline(page.evaluate(async (b64) => window.__accMic.play(b64), w.base64), deadline, "speak");
-          await log.waitNextMarker();
-          log.event("speak_end", { wav: w.file, played_s: Number(played).toFixed(2) });
-          if (!args.offline) {
-            await waitFor(() => snap.agentState !== "listening", 8, "agent response start").catch(() => {});
-            await waitListening(60, "agent turn end");
-          }
-          break;
-        }
-        case "verify_code": {
-          await waitFor(() => snap.verification, 30, "verification panel");
-          await page.click("#deliver");
-          await waitFor(async () => (await page.textContent("#delivered-code")) !== "", 15, "delivered code");
-          const code = await page.textContent("#delivered-code");
-          await page.fill("#code", code); // the value stays in this process; it is never logged
-          log.event("code_entered", {});
-          await page.click("#submit");
-          const r = await waitRpc("verification.submit", 15);
-          log.event("verification_result", { result: r });
-          if (r !== "verified") throw new Error(`verification result ${r}`);
-          break;
-        }
-        case "click":
-          if (step.min_gap_from) {
-            // Deliberate gap (X-10): the click waits until MIN_GAP_MS (3 x T) after the named spoken utterance ended.
-            const from = log.findEvent((e) => e.kind === "speak_end" && e.step_id === step.min_gap_from);
-            if (!from) throw new Error(`gap reference not spoken: ${step.min_gap_from}`);
-            const wait = gapRemainingMs(from.epoch_ms, Date.now(), MIN_GAP_MS);
-            if (Date.now() + wait > deadline) throw new Error("gap would exceed the call limit");
-            if (wait > 0) await sleep(wait);
-            log.event("gap_enforced", { from: step.min_gap_from, required_ms: MIN_GAP_MS });
-          }
-          await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
-          await page.click(step.selector);
-          await log.waitNextMarker();
-          log.event("click", { selector: step.selector });
-          break;
-        case "expect_visible": {
-          const want = step.check !== "hidden";
-          const key = step.selector === "#confirm" || step.selector === "#decline" ? "confirmation" : "verification";
-          await waitFor(() => snap[key] === want, step.timeout_s ?? 30, step.label);
-          log.event("expect", { label: step.label, ok: true });
-          break;
-        }
-        case "expect_context_used": {
-          // Content-free: only the parsed seeded fields are checked (lib/context.mjs). Whether the AI re-asks a fact is an audio
-          // review item, not a harness judgement.
-          await waitFor(async () => {
-            if (containerReader && typeof containerReader.check === "function") await containerReader.check();
-            return contextExpectationMet(step, contextWatcher.seen());
-          }, step.timeout_s ?? 30, step.label);
-          log.event("expect", { label: step.label, ok: true, result: "seeded" });
-          entry.review = "audio: the AI does not re-ask a fact already given (AH-06/AH-07)";
-          break;
-        }
-        case "expect_rpc": {
-          const r = await waitRpc(step.method, step.timeout_s ?? 30);
-          log.event("expect", { label: step.label, result: r, ok: r === step.result });
-          if (r !== step.result) throw new Error(`expected ${step.result}, got ${r}`);
-          break;
-        }
-        case "snapshot":
-          // Record snapshots are taken on the Hub, not here (RECORD-CHECKS-AND-CLEANUP.md). Screenshot only.
-          await shot(page, runDir, step.label, log);
-          break;
-        case "hangup":
-          await log.waitNextMarker();
-          log.event("hangup", {});
-          if (snap.conn !== "disconnected") {
-            await page.click("#disconnect");
-            await waitFor(() => snap.conn === "disconnected", 15, "disconnect");
-          }
-          break;
-        default:
-          throw new Error(`unhandled action ${step.do}`);
-      }
-      entry.status = "ok";
     };
 
     if (wren) {
@@ -705,14 +546,6 @@ async function main(args) {
       if (containerReader && !(await containerReader.initialRead({ timeoutMs: 10000 }))) {
         throw new Error("worker container log: initial read failed before dispatch; no call reserved");
       }
-      // S2-7 Sol r12 finding 3: the room is bound before any reservation; every usage and call-log record must name it.
-      // ui: wren binds at call-token capture instead (the room is the returned call key; room_prefix is refused for wren).
-      const room = wren ? null : `${scenario.room_prefix}-${stamp.toLowerCase()}`;
-      if (!wren) {
-        spendRoom = room;
-        if (callUsageWatcher) callUsageWatcher.bindRoom(room);
-        if (callLogWatcher) callLogWatcher.bindRoom(room);
-      }
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
         monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
@@ -729,54 +562,9 @@ async function main(args) {
             log.event("call_reserved", { calls_used: reservation.calls, cap: AH_CAMPAIGN.hardCalls, campaign: campaignId, worst_case_usd: reservation.worst.usd, minutes_used: reservation.minutesUsed, est_cost_usd: reservation.estCostUsd });
             return reservation.calls;
           }
-          reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
-          reservedAtMs = Date.now();
-          armDeadline(reservedAtMs);
-          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP });
-          return reservation.calls;
         },
       });
       if (wren) preWorkReason = "infra"; // ui: wren connects below (connectWren)
-      if (!wren) {
-      // Live connect. The token is minted in this process and handed straight to the page.
-      preWorkReason = "infra"; // connect stage: token, room, join and dispatch
-      // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
-      await dispatchGuarded({
-        monitor: stopWatch,
-        stopped: stopObserved,
-        // F4: the durable halt state (marker file, ledger campaign_halt) is checked at every post-reservation gate.
-        durableHalt: campaignId === AH_CAMPAIGN.id ? () => durableHaltReason(ledgerPath) : null,
-        mint: async () => {
-          const token = await mintParticipantToken({
-            room,
-            identity: scenario.identity,
-            validFor: "15m",
-            agent: "ai-receptionist",
-            env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
-          });
-          const claims = decodeClaims(token);
-          log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
-          if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
-            throw new Error("token claims unexpected");
-          }
-          return token;
-        },
-        fillUrl: () => page.fill("#url", secrets.LIVEKIT_URL),
-        fillToken: (token) => page.fill("#token", token),
-        click: () => page.click("#connect"), // caller.js clears its own token field on Connect
-      });
-      await waitFor(() => snap.conn === "connected", 30, "connected");
-      await waitFor(() => snap.agentPresent, 60, "agent dispatched");
-      // S2-7 Sol r12 spec 3.3: the worker's budget line for this room must arrive within the deadline, or the call ends.
-      if (campaignId === AH_CAMPAIGN.id && callUsageWatcher) {
-        const budgetDeadline = Date.now() + AH_SPEND.budgetLineSeconds * 1000;
-        while (!callUsageWatcher.evidence.budget && !aborted && Date.now() < budgetDeadline) await sleep(250);
-        if (!callUsageWatcher.evidence.budget && !aborted) endCallSpend("budget-unverified");
-      }
-      await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
-      log.event("connected", { agent_present: true });
-      preWorkReason = "harness";
-      }
     }
 
     // ui: wren connect (S2-8 section 4.1), live and fake. Defined here, run right after the reservation (live) or at once (fake).
@@ -847,60 +635,6 @@ async function main(args) {
     };
     if (wren) await connectWren();
 
-    // Offline checks (no connect): page, SDK, mic shim, injection and remote-capture code paths.
-    if (args.offline && !wren) {
-      const probe = await page.evaluate(() => ({ sdk: typeof window.LivekitClient !== "undefined", shims: !!(window.__accMic && window.__accRec) }));
-      verdict.checks.push({ name: "page_and_shims_loaded", ok: probe.shims, detail: "caller.html loaded with the mic shim and remote recorder" });
-      verdict.checks.push({ name: "livekit_sdk_loaded_with_sri", ok: probe.sdk, detail: probe.sdk ? "pinned livekit-client@2.24.1 loaded" : "SDK not loaded (network or SRI failure)" });
-      const probeStep = scenario.steps.find((s) => s.do === "speak");
-      if (probeStep) {
-        const w = wavFor(probeStep.wav);
-        const mic = await page.evaluate(async (b64) => {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          const live = stream.getAudioTracks()[0].readyState === "live";
-          const rec = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
-          const chunks = [];
-          rec.ondataavailable = (e) => chunks.push(e.data);
-          rec.start(200);
-          await window.__accMic.play(b64);
-          await new Promise((r) => setTimeout(r, 300));
-          rec.stop();
-          await new Promise((r) => rec.addEventListener("stop", r, { once: true }));
-          const bytes = new Uint8Array(await new Blob(chunks, { type: "audio/webm" }).arrayBuffer());
-          const decoded = await new AudioContext().decodeAudioData(bytes.buffer.slice(0));
-          const ch = decoded.getChannelData(0);
-          let peak = 0; for (let i = 0; i < ch.length; i++) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
-          let bin = ""; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
-          return { live, durationS: decoded.duration, peak, webmB64: btoa(bin) };
-        }, w.base64);
-        writeFileSync(join(runDir, "audio", "offline-mic-injection.webm"), Buffer.from(mic.webmB64, "base64"));
-        verdict.checks.push({ name: "mic_track_live", ok: mic.live, detail: "getUserMedia(audio) returned a live track" });
-        verdict.checks.push({ name: "mic_injection_matches_wav", ok: Math.abs(mic.durationS - w.durationS) < 0.35 && Math.abs(mic.peak - w.peak) < 0.15, detail: `${w.file}: wav ${w.durationS}s peak ${w.peak}; captured ${mic.durationS.toFixed(2)}s peak ${mic.peak.toFixed(3)}` });
-
-        // Remote-audio path: a local <audio> element appended to #audio-sink, as caller.js does for a
-        // remote track. The recorder must capture it, and the capture must match the source.
-        const remote = await page.evaluate(async (file) => {
-          const sink = document.getElementById("audio-sink");
-          const el = document.createElement("audio");
-          el.src = `/__wavs/${file}`;
-          sink.appendChild(el);
-          await new Promise((resolve) => { el.addEventListener("ended", resolve, { once: true }); el.addEventListener("error", resolve, { once: true }); el.play().catch(resolve); });
-          const idx = Number(el.dataset.accRecIndex);
-          const entry = window.__accRec.tracks[idx];
-          if (!entry || !entry.recorder) return { captured: false };
-          await new Promise((r) => setTimeout(r, 300));
-          if (entry.recorder.state !== "inactive") await new Promise((r) => { entry.recorder.addEventListener("stop", r, { once: true }); entry.recorder.stop(); });
-          const bytes = new Uint8Array(await new Blob(entry.chunks, { type: entry.mimeType || "audio/webm" }).arrayBuffer());
-          const decoded = await new AudioContext().decodeAudioData(bytes.buffer.slice(0));
-          const ch = decoded.getChannelData(0);
-          let peak = 0; for (let i = 0; i < ch.length; i++) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
-          el.remove();
-          return { captured: true, durationS: decoded.duration, peak, bytes: bytes.length };
-        }, probeStep.wav);
-        verdict.checks.push({ name: "remote_capture_matches_source", ok: remote.captured && Math.abs(remote.durationS - w.durationS) < 0.35 && Math.abs(remote.peak - w.peak) < 0.15, detail: `captured=${remote.captured}; capture ${remote.durationS ? remote.durationS.toFixed(2) : "n/a"}s peak ${remote.peak ? remote.peak.toFixed(3) : "n/a"} vs source ${w.durationS}s peak ${w.peak}` });
-      }
-    }
-
     // ui: wren steps run through lib/ah-steps.mjs.
     const runner = wren ? createAhStepRunner({
       guest: { page, monitor: guestMonitor },
@@ -929,13 +663,9 @@ async function main(args) {
       // A ui: wren connect that did not complete runs no scenario step (S2-8 section 4.7).
       if (wren && !wrenConnected) break;
       try {
-        if (wren) {
-          verdict.steps.push({ id: step.do, do: step.do, status: "run" });
-          await runner.run(step);
-          verdict.steps[verdict.steps.length - 1].status = "ok";
-        } else {
-          await runStep(step);
-        }
+        verdict.steps.push({ id: step.do, do: step.do, status: "run" });
+        await runner.run(step);
+        verdict.steps[verdict.steps.length - 1].status = "ok";
       } catch (err) {
         const e = verdict.steps[verdict.steps.length - 1];
         if (e) e.status = "failed";
@@ -949,7 +679,6 @@ async function main(args) {
         break; // fail closed: no later steps after a failed step
       }
     }
-    clearInterval(monitor);
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (wren) {
       if (guestMonitor) { await guestMonitor.flush(); guestMonitor.stop(); }
@@ -965,7 +694,6 @@ async function main(args) {
       if (wren && wrenConnected && guestMonitor && guestMonitor.current()?.state !== "ended") {
         await page.click(tid(WREN.hangup)).catch(() => {});
       }
-      if (!wren && snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
       let callLogWritten = false;
       let callLogMsg;
       if (stopRule) {
@@ -990,7 +718,7 @@ async function main(args) {
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
     const tracks = await saveRemoteAudio();
     verdict.checks.push({ name: "remote_track_recorder_ran", ok: args.offline ? true : tracks.length > 0, detail: `${tracks.length} track recorder(s)` });
-    await shot(page, runDir, "end", log, wren ? WREN_MASKS : MASKED).catch(() => {});
+    await shot(page, runDir, "end", log, WREN_MASKS).catch(() => {});
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
     if (staffCtx) await staffCtx.context.close().catch(() => {});
     await context.close().catch(() => {});
@@ -1020,7 +748,6 @@ async function main(args) {
     if (browserClosed && hardTimer) clearTimeout(hardTimer);
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
-    if (server) server.close();
     if (fakeSite) await fakeSite.close().catch(() => {});
     // Read the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is sealed.
     // Container mode: a bounded final read (lib/container-log.mjs). File mode: a drain to EOF. Coverage that cannot be
@@ -1125,7 +852,7 @@ async function main(args) {
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,
-    masked_selectors: MASKED,
+    masked_selectors: WREN_MASKS,
     video: "not recorded: Playwright video cannot mask the verification code field; screenshots are masked instead",
     token_in_bundle: false,
   }, null, 2) + "\n");
@@ -1165,18 +892,6 @@ function wrenPendingHubSteps(scenarioId, neverConnectedRun) {
 // ONLY: the matching text (which may hold a URL, key fragment or model name) is never written.
 function reasonFor(fullText, rule) {
   return rule ? `stop-rule:${rule}` : fullText.slice(0, 200);
-}
-
-function readPageState() {
-  const t = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
-  const shown = (id) => { const e = document.getElementById(id); return !!e && !e.hidden; };
-  const rpc = document.querySelector("#rpc-log li");
-  return {
-    agent: t("agent-state"), conn: t("conn-state"), mic: t("mic-state"), err: t("error"),
-    verification: shown("verification"), confirmation: shown("confirmation"),
-    rpcTop: rpc ? rpc.textContent : null,
-    tracks: window.__accRec ? window.__accRec.tracks.length : 0,
-  };
 }
 
 class RunLog {
@@ -1258,7 +973,7 @@ function describe(kind, d) {
   }
 }
 
-async function shot(page, runDir, label, log, masks = MASKED) {
+async function shot(page, runDir, label, log, masks = WREN_MASKS) {
   const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
   await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: masks.map((s) => page.locator(s)) });
   await log.waitNextMarker();

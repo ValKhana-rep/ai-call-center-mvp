@@ -10,19 +10,17 @@ import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { AH_CAMPAIGN } from "../lib/campaigns.mjs";
-import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
 import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID, DEFAULT_CALL_CAP, upgradeCap } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
 import { gateBeforeMint } from "../lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
-import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
-import { describeWav } from "../lib/wavs.mjs";
+import { loadScenario } from "../lib/scenario.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
 import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
-import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario.mjs";
+import { assertBookingWindow } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
@@ -31,9 +29,21 @@ import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, build
 import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const WAV_DIR = join(HERE, "..", "..", "wavs");
 const HARNESS = join(HERE, "..");
 const tmp = () => mkdtempSync(join(tmpdir(), "acc-harness-test-"));
+// Env for a live ui: wren run that passes every Wren refusal (lib/ah-guards.mjs) and stops at the next gate.
+function wrenLiveEnv(extra = {}) {
+  const key = join(tmp(), "admission.key");
+  writeFileSync(key, "k".repeat(48));
+  return {
+    ACC_WREN_URL: "https://wren.example.test/",
+    ACC_ALLOWED_ORIGINS: "https://wren.example.test",
+    ACC_AH_RUN: "acc-ah-protocol-r1-20261222",
+    ACC_AH_ROUND: "1",
+    ACC_ADMISSION_KEY_FILE: key,
+    ...extra,
+  };
+}
 // The recorded call 1 reservation (the campaign's first entry; the real ledger uses the `call` key).
 const CALL_ONE = { call: "call1", reserved_at: "2026-12-08T01:49:41.639Z" };
 // A campaign ledger in the owner's format. `campaign` is present here; the existing file may omit it.
@@ -77,19 +87,6 @@ test("redactor masks secret values, JWT shapes and e-mail addresses", () => {
 test("redactor ignores very short values (avoids masking ordinary text)", () => {
   const r = makeRedactor(["abc"]);
   assert.equal(r.redact("abc def"), "abc def");
-});
-
-test("agent state is read from the trailing parenthesis of #agent-state", () => {
-  assert.equal(parseAgentState("agent-AJ_x (listening)"), "listening");
-  assert.equal(parseAgentState("agent-AJ_x (speaking)  "), "speaking");
-  assert.equal(parseAgentState("not in the room yet (waiting for dispatch)"), null);
-  assert.equal(parseAgentState("more than one agent participant: RPCs disabled"), null);
-  assert.equal(parseAgentState(null), null);
-});
-
-test("RPC result is the last column of a log line", () => {
-  assert.equal(parseRpcResult("10:01:02 AM  receptionist.verification.submit  verified"), "verified");
-  assert.equal(parseRpcResult("nothing"), null);
 });
 
 test("call counter enforces the cap of 3 and writes before use (call 1 already recorded)", () => {
@@ -178,21 +175,21 @@ test("ledger path comes only from ACC_VOICE_CALL_COUNTER: unset, relative, missi
 });
 
 test("live mode refuses the --counter flag and a missing ledger before any scenario or browser step", () => {
-  const counter = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--counter", "x.json"]);
+  const counter = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--counter", "x.json"]);
   assert.equal(counter.status, 2);
   assert.match(counter.stderr, /unknown argument --counter/);
-  const noLedger = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")]);
+  const noLedger = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")]);
   assert.equal(noLedger.status, 2);
   assert.match(noLedger.stderr, new RegExp(LEDGER_ENV));
   // --keys-file reaches the script (Node 24 would otherwise consume --env-file itself).
   const ledger = join(tmp(), "call-counter.json");
   writeLedger(ledger);
-  const noRoot = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\nonexistent.env"], { ACC_VOICE_CALL_COUNTER: ledger });
+  const noRoot = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\nonexistent.env"], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(noRoot.status, 2);
   assert.match(noRoot.stderr, /needs --run-root/);
   // Live mode without the Q14 baseline stops before the browser, the snapshot and any reservation.
   const runRoot = join(tmp(), "runs");
-  const noBaseline = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", runRoot], { ACC_VOICE_CALL_COUNTER: ledger });
+  const noBaseline = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", runRoot], wrenLiveEnv({ ACC_VOICE_CALL_COUNTER: ledger }));
   assert.equal(noBaseline.status, 2);
   assert.match(noBaseline.stderr, /ACC_VOICE_BASELINE is required/);
   assert.equal(readCounter(ledger).calls, 1, "no reservation without a baseline");
@@ -404,7 +401,7 @@ test("NODE_DEBUG=child_process (synthetic marker) is refused at every mint entry
   const env = { NODE_DEBUG: "child_process,synthetic-marker-7Qz" };
   for (const args of [
     ["mint-token.mjs", "--dry-run", "--keys-file", "C:\\nonexistent.env"],
-    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    ["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
   ]) {
     const r = runNode(args, env);
     assert.equal(r.status, 2, args[0]);
@@ -495,150 +492,6 @@ test("token claims decode without the signature, and expose only non-secret fiel
   const claims = decodeClaims(`${header}.${payload}.${sig}`);
   assert.deepEqual(claims, { room: "acc-p1-c1-x", roomJoin: true, identity: "autotest-caller-c1", ttl_seconds: 900, has_agent_dispatch: true });
   assert.ok(!JSON.stringify(claims).includes(sig));
-});
-
-test("scenarios validate: <=180 s, allowed actions, allowed click targets, manifest WAVs only", () => {
-  const dir = tmp();
-  const good = join(dir, "ok.yaml");
-  writeFileSync(good, "id: t\nmax_seconds: 180\nsteps:\n  - {id: a, do: speak, wav: step02_opening_hours.wav}\n  - {id: b, do: click, selector: '#confirm'}\n");
-  assert.equal(loadScenario(good, WAV_DIR).id, "t");
-  const tooLong = join(dir, "long.yaml");
-  writeFileSync(tooLong, "id: t\nmax_seconds: 200\nsteps:\n  - {id: a, do: hangup}\n");
-  assert.throws(() => loadScenario(tooLong, WAV_DIR), /max_seconds/);
-  const badClick = join(dir, "click.yaml");
-  writeFileSync(badClick, "id: t\nmax_seconds: 60\nsteps:\n  - {id: a, do: click, selector: '#token'}\n");
-  assert.throws(() => loadScenario(badClick, WAV_DIR), /selector not allowed/);
-  const badWav = join(dir, "wav.yaml");
-  writeFileSync(badWav, "id: t\nmax_seconds: 60\nsteps:\n  - {id: a, do: speak, wav: not_in_manifest.wav}\n");
-  assert.throws(() => loadScenario(badWav, WAV_DIR), /not in manifest/);
-  assert.ok(ALLOWED_CLICKS.has("#confirm") && !ALLOWED_CLICKS.has("#token") && !ALLOWED_CLICKS.has("#code"));
-});
-
-test("the three Phase 1 scenarios match the owner's call plan", () => {
-  const c1 = loadScenario(join(HARNESS, "scenarios", "call1.yaml"), WAV_DIR);
-  const c2 = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  const c3 = loadScenario(join(HARNESS, "scenarios", "call3.yaml"), WAV_DIR);
-  const speaks = (c) => c.steps.filter((s) => s.do === "speak").map((s) => s.run_sheet_step ?? s.id);
-  assert.deepEqual(speaks(c1), ["1", "2"]);
-  assert.ok(speaks(c2).includes("3") && speaks(c2).includes("5") && speaks(c2).includes("9") && speaks(c2).includes("10") && speaks(c2).includes("13"));
-  assert.deepEqual(speaks(c3), ["19"]);
-  for (const c of [c1, c2, c3]) {
-    assert.ok(c.max_seconds <= 180);
-    assert.deepEqual(
-      c.steps.slice(0, 2).map((s) => [s.id, s.do, s.state]),
-      [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
-      `${c.id} waits for the greeting to start and finish before speaking`,
-    );
-  }
-});
-
-test("the six extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
-  const manifest = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
-  const ids = ["call4", "call5", "call6", "call7", "call7b", "call8"];
-  for (const id of ids) {
-    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
-    assert.equal(c.id, id);
-    assert.ok(c.max_seconds <= 180 && c.max_seconds > 0, `${id} max_seconds`);
-    assert.ok(c.steps.length >= 5, `${id} has at least five steps`);
-    assert.deepEqual(
-      c.steps.slice(0, 2).map((s) => [s.id, s.do, s.state]),
-      [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
-      `${id} waits for the greeting to start and finish before speaking`,
-    );
-    assert.equal(c.steps[0].timeout_s, 30, `${id} greeting speaking step uses 30s timeout`);
-    for (const s of c.steps.filter((x) => x.do === "speak")) {
-      const entry = manifest.wavs.find((w) => w.file === s.wav);
-      assert.ok(entry, `${id}: ${s.wav} listed in manifest`);
-      if (s.wav.startsWith("c4_") || s.wav.startsWith("c5_") || s.wav.startsWith("c6_") || s.wav.startsWith("c7_") || s.wav.startsWith("c7b_") || s.wav.startsWith("c8_")) {
-        assert.equal(entry.placeholder, false, `${id}: ${s.wav} is not a placeholder`);
-        assert.equal(entry.scripted, true);
-      }
-    }
-    assert.ok(c.steps.some((s) => s.do === "hangup"), `${id} hangs up`);
-    // No new step kind and no date-dependent WAV: the six calls must not need run params.
-    assert.ok(!c.steps.some((s) => s.do === "speak" && DATED_WAVS.has(s.wav)), `${id} uses no dated WAV`);
-  }
-  // Call 5 must confirm only through the page's Confirm after the spoken yes (X-10 style gap), and never by voice.
-  const c5 = loadScenario(join(HARNESS, "scenarios", "call5.yaml"), WAV_DIR);
-  const click = c5.steps.find((s) => s.do === "click");
-  assert.equal(click.selector, "#confirm");
-  assert.ok(c5.steps.some((s) => s.id === click.min_gap_from && s.do === "speak"));
-  // Call 4 and 8 must not click anything (no confirmation may be made by the probe itself).
-  for (const id of ["call4", "call6", "call7", "call7b", "call8"]) {
-    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
-    assert.ok(!c.steps.some((s) => s.do === "click"), `${id} has no click`);
-  }
-});
-
-test("WAV description reads RIFF header and duration", () => {
-  const d = describeWav(join(WAV_DIR, "step02_opening_hours.wav"));
-  assert.equal(d.sampleRate, 16000);
-  assert.equal(d.channels, 1);
-  assert.equal(d.bits, 16);
-  assert.ok(d.durationS > 1 && d.durationS < 10);
-  assert.match(d.sha256, /^[0-9a-f]{64}$/);
-});
-
-test("the committed step 9 booking WAV is a placeholder: the live gate refuses it, the offline check does not", () => {
-  const m = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
-  const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
-  assert.equal(s9.placeholder, true, "the committed placeholder-date asset is not bound to the call date");
-  assert.equal(s9.run_params_sha256, undefined, "no binding is recorded for the committed asset");
-  // The manifest hash still matches the file on disk (the check is about binding, not corruption).
-  assert.equal(s9.sha256, describeWav(join(WAV_DIR, "step09_booking_request.wav")).sha256);
-  assert.equal(m.wavs.find((w) => w.file === "step06_identity_email.wav").placeholder, false);
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  assert.throws(() => assertLiveWavs(scenario, WAV_DIR), /step09_booking_request\.wav is a placeholder/);
-  assert.ok(DATED_WAVS.has("step09_booking_request.wav"));
-});
-
-// A throwaway WAV folder: the committed call 2 scenario's WAVs are copied, and the manifest and run params are
-// rewritten for each case, so the live gate's binding checks run on real files.
-function liveFolder({ placeholder = false, bind = "match", dateSource = "run-params:run-params-call2.json", paramsText = null } = {}) {
-  const dir = tmp();
-  for (const f of readdirSync(WAV_DIR)) if (f.endsWith(".wav")) writeFileSync(join(dir, f), readFileSync(join(WAV_DIR, f)));
-  const params = paramsText ?? readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8");
-  writeFileSync(join(dir, "run-params-call2.json"), params);
-  const m = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
-  const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
-  const paramsSha = createHash("sha256").update(params).digest("hex");
-  s9.placeholder = placeholder;
-  s9.date_source = dateSource;
-  if (bind === "match") s9.run_params_sha256 = paramsSha;
-  if (bind === "other") s9.run_params_sha256 = "0".repeat(64);
-  if (bind === "malformed") s9.run_params_sha256 = "not-a-hash";
-  writeFileSync(join(dir, "manifest.json"), JSON.stringify(m, null, 2));
-  return dir;
-}
-
-// A fixed clock for the live gate: 2026-12-08 in the harness zone. The committed run params (2026-12-09) are one day ahead.
-const NOW = new Date("2026-12-08T12:00:00Z");
-
-test("the regenerated step 9 WAV passes the live gate only when bound to the current run params", () => {
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ bind: "match" }), NOW));
-  // Run params edited after regeneration: the recorded hash no longer matches the file.
-  const edited = JSON.stringify({ weekday_date: "2026-12-10", call: "call2" });
-  const drift = liveFolder({ bind: "match", paramsText: edited });
-  writeFileSync(join(drift, "run-params-call2.json"), JSON.stringify({ weekday_date: "2026-12-11", call: "call2" }));
-  assert.throws(() => assertLiveWavs(scenario, drift, NOW), /generated from different run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "none" }), NOW), /not bound to its run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "other" }), NOW), /different run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "malformed" }), NOW), /not bound to its run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ placeholder: true, bind: "match" }), NOW), /is a placeholder/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:missing.json", bind: "match" }), NOW), /names no run-params file/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:../secret.json", bind: "match" }), NOW), /names no run-params file/);
-});
-
-test("booking window: a bound weekday_date in the past is refused at live preflight, even with a matching hash", () => {
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  const params = (d) => JSON.stringify({ weekday_date: d, call: "call2" });
-  // The pinned hash matches in every case below: only the date decides.
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2000-01-03") }), NOW), /outside the 14-day booking window/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-08") }), NOW), /outside the 14-day booking window/, "today is not ahead");
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-23") }), NOW), /outside the 14-day booking window/, "15 days ahead");
-  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-22") }), NOW), "14 days ahead is inside");
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-02-30") }), NOW), /no valid weekday_date/);
 });
 
 test("booking window counts days in the harness zone (America/Jamaica, UTC-5), not UTC", () => {
@@ -771,10 +624,9 @@ test("log tail: an unreadable worker log is refused before any reservation (miss
   const ledger = join(tmp(), "call-counter.json");
   writeLedger(ledger);
   const before = readFileSync(ledger, "utf8");
-  // call1: its WAVs are not placeholders, so the gate reaches the worker-log check.
   const res = runNode(
-    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
-    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: writeBaselineFile(), ACC_WORKER_LOG: join(dir, "missing.log") },
+    ["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    wrenLiveEnv({ ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: writeBaselineFile(), ACC_WORKER_LOG: join(dir, "missing.log") }),
   );
   assert.equal(res.status, 2);
   assert.match(res.stderr, /ACC_WORKER_LOG/);
@@ -1014,8 +866,8 @@ test("live mode refuses without ACC_WORKER_LOG before any reservation, token or 
   const baseline = join(tmp(), "baseline.json");
   writeFileSync(baseline, JSON.stringify({ counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])), names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])) }));
   const res = runNode(
-    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
-    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline },
+    ["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    wrenLiveEnv({ ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline }),
   );
   assert.equal(res.status, 2);
   assert.match(res.stderr, /ACC_WORKER_LOG/);
@@ -1524,28 +1376,6 @@ test("X-10 fetchClockSample: a fake fetch gives a timed sample; a failed request
   assert.doesNotMatch(JSON.stringify(failing), /secret-path/, "no URL in the sample");
 });
 
-test("X-10 scenario: call2 names the gap reference; a gap that names no earlier speak step is refused", () => {
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  const confirm = scenario.steps.find((s) => s.id === "step10_confirm_click");
-  assert.equal(confirm.min_gap_from, "step9_spoken_yes_no_click");
-  const dir = tmp();
-  const bad = join(dir, "bad.yaml");
-  writeFileSync(bad, "id: bad\nmax_seconds: 60\nsteps:\n  - id: a\n    do: click\n    selector: \"#confirm\"\n    min_gap_from: nowhere\n");
-  assert.throws(() => loadScenario(bad, WAV_DIR), /must name an earlier speak step/);
-});
-
-test("X-10 dry run: the synthetic timeline holds the 3 x T gap, and the capture it writes is OK with every call 2 marker", () => {
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  const events = synthesizeEvents(scenario);
-  const m = buildMarkers(events);
-  assert.ok(m.yes_end !== null && m.confirm_click !== null && m.after_step13 !== null && m.hangup !== null && m.run_start !== null);
-  assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "the dry run enforces the gap too");
-  const cap = buildOrderingCapture({ scenario: scenario.id, mode: "dry-run", events, clockStart: syntheticSample("start", 1_000_000), clockEnd: syntheticSample("end", 1_060_000) });
-  assert.equal(cap.clock.status, "OK");
-  // The synthetic site runs 1.2 s ahead; a whole-second Date header puts the estimate within its uncertainty.
-  assert.ok(Math.abs(cap.clock.offset_ms - 1200) <= cap.clock.uncertainty_ms, "the offset estimate is within its uncertainty of the synthetic 1.2 s");
-});
-
 test("X-10 live mode refuses without ACC_SITE_CLOCK_URL before any reservation", () => {
   const ledger = join(tmp(), "call-counter.json");
   writeLedger(ledger);
@@ -1554,8 +1384,8 @@ test("X-10 live mode refuses without ACC_SITE_CLOCK_URL before any reservation",
   const log = join(tmp(), "worker.log");
   writeFileSync(log, "");
   const res = runNode(
-    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
-    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline, ACC_WORKER_LOG: log },
+    ["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    wrenLiveEnv({ ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline, ACC_WORKER_LOG: log }),
   );
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /ACC_SITE_CLOCK_URL/);
@@ -1622,20 +1452,6 @@ test("upgrade-cap.mjs CLI upgrades ACC_VOICE_CALL_COUNTER from 3 to 8 and refuse
   const lower = runNode(["upgrade-cap.mjs", "--to", "3"], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(lower.status, 2);
   assert.match(lower.stderr, /cannot lower/);
-});
-
-test("X-10 dry run markers cover calls 4-8 (including call 5 yes_end, confirm_click, after_call5)", () => {
-  for (const id of ["call4", "call5", "call6", "call7", "call7b", "call8"]) {
-    const scenario = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
-    const events = synthesizeEvents(scenario);
-    const m = buildMarkers(events);
-    assert.ok(m.run_start !== null && m.hangup !== null && m.run_end !== null, id);
-    assert.ok(m[`after_${id}`] !== null, `${id} has after_${id} marker`);
-    if (id === "call5") {
-      assert.ok(m.yes_end !== null && m.confirm_click !== null, "call5 has yes_end and confirm_click");
-      assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "call5 enforces 3 x T gap");
-    }
-  }
 });
 
 test("X-10 marker tie prevention: waitNextMs advances past the previous marker epoch_ms", async () => {
@@ -1715,15 +1531,6 @@ test("isCallLogCommittedLine tolerates JSON whitespace and requires literal call
   assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.log_call",  "status":  "committed"}'), true);
   assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.log_call" , "status" : "committed"}'), true);
   assert.equal(isCallLogCommittedLine('{"ai_method": "callsXlog_call", "status": "committed"}'), false);
-});
-
-test("call6 gives ticket consent exactly once (no double-consent risk)", () => {
-  const scenario = loadScenario(join(HARNESS, "scenarios", "call6.yaml"), WAV_DIR);
-  const speaks = scenario.steps.filter((s) => s.do === "speak");
-  assert.equal(speaks.length, 6);
-  assert.equal(speaks.some((s) => s.wav === "c6_log_it.wav"), false);
-  assert.equal(speaks[speaks.length - 1].id, "c6_ticket_consent");
-  assert.equal(speaks[speaks.length - 1].wav, "c6_ticket_yes.wav");
 });
 
 test("stop rule: receptionist.usage call-usage summary with errors=none and key=unavailable telemetry do not stop", () => {
@@ -1953,19 +1760,19 @@ test("run-call --rerun-of: refuses a malformed id, an offline run, and a non-AH 
   const ledger = join(tmp(), "call-counter.json");
   writeLedger(ledger);
   const UUID = "3f2a9c10-7b1e-4d2a-9c8e-0a1b2c3d4e5f";
-  const bad = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", "not-an-id"], { ACC_VOICE_CALL_COUNTER: ledger });
+  const bad = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--rerun-of", "not-an-id"], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /--rerun-of must name one reservation id/);
-  const missing = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of"], { ACC_VOICE_CALL_COUNTER: ledger });
+  const missing = runNode(["run-call.mjs", "--scenario", "test/fixtures/ah-quiet.yaml", "--rerun-of"], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /--rerun-of must name one reservation id/);
-  const offline = runNode(["run-call.mjs", "--offline", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID]);
+  const offline = runNode(["run-call.mjs", "--offline", "--scenario", "test/fixtures/ah-quiet.yaml", "--rerun-of", UUID]);
   assert.equal(offline.status, 2);
   assert.match(offline.stderr, /live only/);
-  // call1 is the archived legacy campaign: a re-run of it is refused, and the ledger is untouched.
-  const legacy = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID], { ACC_VOICE_CALL_COUNTER: ledger });
+  // A legacy-shaped scenario is refused by the loader before any reservation, and the ledger is untouched.
+  const legacy = runNode(["run-call.mjs", "--scenario", "test/fixtures/legacy-scenario.yaml", "--rerun-of", UUID], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(legacy.status, 2);
-  assert.match(legacy.stderr, /--rerun-of applies to acc-ah-protocol only/);
+  assert.match(legacy.stderr, /legacy scenarios are retired/);
   assert.equal(readCounter(ledger).calls, 1, "no reservation for a refused re-run");
 });
 
@@ -2110,7 +1917,6 @@ test("run-call wiring: a monitor failure is checked before the reservation and i
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /gateBeforeMint\(\{\s*snapshot: \(\) => checkPrerunSnapshot\([^)]*\),\s*monitor: stopWatch,/);
   assert.match(src, /await dispatchGuarded\(\{\s*monitor: stopWatch,/);
-  assert.match(src, /click: \(\) => page\.click\("#connect"\)/);
   assert.match(src, /shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\)/);
   assert.match(src, /const shutdown = createBrowserShutdown\(\(\) => browserServer/);
 });
@@ -2182,17 +1988,12 @@ test("run-call wiring: docker mode passes commit evidence as a separate buffered
 });
 
 // S2-7 Sol r12 spec 4.3 and 4.2: the harness-side spend stop, the budget-line deadline and the exit-4 path are wired as the spec states.
-test("run-call wiring (spend): endCallSpend records spend:<reason>, runs the shared shutdown and deletes the room (bounded 10 s)", () => {
+test("run-call wiring (spend): endCallSpend records spend:<reason>, runs the shared shutdown", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   const body = src.match(/const endCallSpend = \(reason\) => \{[\s\S]*?\n  \};/);
   assert.ok(body, "endCallSpend is defined");
   assert.match(body[0], /aborted = `spend:\$\{reason\}`/);
   assert.match(body[0], /shutdown\.run\(\)/);
-  assert.match(body[0], /deleteSpendRoom\(\)/);
-  assert.match(src, /function deleteSpendRoom\(\) \{[\s\S]*?deleteRoom\(\{ room: spendRoom,[\s\S]*?timeoutMs: 10000 \}\)/, "the shared helper deletes the room, bounded 10 s");
-  // Opus r1 polish: the deadline and the hard close delete the room too.
-  assert.match(src, /aborted = "deadline"; deleteSpendRoom\(\)/);
-  assert.match(src, /log\.event\("hard_close"[\s\S]*?deleteSpendRoom\(\)/);
   assert.match(body[0], /if \(spendEnded\) return;/, "a second spend end is a no-op");
 });
 
@@ -2228,7 +2029,7 @@ test("single-quoted file URLs whose names carry ',' or '.' after an apostrophe l
 test("run-call wiring: the reservation and dispatch gates both receive the stop predicate", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   // Legacy dispatch and gateBeforeMint, plus the ui: wren connect (S2-8): three gates, each with the stop predicate.
-  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 3);
+  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 2);
   assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
   // The Wren dispatchGuarded call also gets the durable halt check, and the Wren path binds the call key, not room_prefix.
   const wrenGate = src.slice(src.indexOf("const connectWren"), src.indexOf("if (wren) await connectWren()"));
@@ -2236,7 +2037,6 @@ test("run-call wiring: the reservation and dispatch gates both receive the stop 
   assert.match(wrenGate, /endCallSpend\("budget-unverified"\)/);
   assert.match(src, /onCapture: bindWrenRoom/);
   assert.match(src, /const bindWrenRoom = \(callKey\) => \{\n {4}spendRoom = callKey;\n {4}if \(callUsageWatcher\) callUsageWatcher\.bindRoom\(callKey\);\n {4}if \(callLogWatcher\) callLogWatcher\.bindRoom\(callKey\);/);
-  assert.match(src, /const room = wren \? null : `\$\{scenario\.room_prefix\}/);
 });
 
 test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its reason, and an unparseable sidecar as unreadable", () => {

@@ -2,57 +2,14 @@ import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
-import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID, LEGACY_MAX_CALL_SECONDS } from "./campaigns.mjs";
 import { validateWrenScenario } from "./ah-scenario.mjs";
-import { validateContextStep } from "./context.mjs";
 
-export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup", "expect_context_used"]);
-export const ALLOWED_CLICKS = new Set(["#confirm", "#decline", "#disconnect", "#start-audio"]);
-// Legacy (acc-voice-phase1) ceiling. Kept for the archived campaign and its tests.
-export const MAX_CALL_SECONDS = LEGACY_MAX_CALL_SECONDS;
-
-// Per-scenario call cap range (seconds). A scenario that names campaign acc-ah-protocol carries its own
-// 6-10 minute cap (PACKET section 3.2); every other scenario keeps the legacy 1-180 second range.
-export function maxCallSecondsRange(doc) {
-  if (doc && doc.campaign === AH_CAMPAIGN.id) return [AH_CAMPAIGN.minCallSeconds, AH_CAMPAIGN.maxCallSeconds];
-  return [1, MAX_CALL_SECONDS];
-}
-
-// Loads and validates one scenario. Every speak step must name a WAV listed in wavs/manifest.json.
+// Loads and validates one scenario. Only ui: wren scenarios (AH-01..AH-08, campaign acc-ah-protocol) run: the
+// legacy call1-8 format and its page were retired in S2-10b, so any other document is refused here.
 export function loadScenario(path, wavDir) {
   const doc = YAML.parse(readFileSync(path, "utf8"));
-  // ui: wren (S2-8) scenarios have their own format and rules; the legacy path below is unchanged.
   if (doc?.ui === "wren") return validateWrenScenario(doc, wavDir);
-  const errors = [];
-  if (!doc || typeof doc.id !== "string") errors.push("id missing");
-  const campaigns = new Set([LEGACY_CAMPAIGN_ID, AH_CAMPAIGN.id]);
-  if (doc?.campaign !== undefined && !campaigns.has(doc.campaign)) errors.push(`campaign ${doc.campaign} is not a known campaign`);
-  const [minSeconds, maxSeconds] = maxCallSecondsRange(doc);
-  if (!Number.isInteger(doc?.max_seconds) || doc.max_seconds < minSeconds || doc.max_seconds > maxSeconds) {
-    errors.push(`max_seconds must be ${minSeconds}..${maxSeconds}`);
-  }
-  if (!Array.isArray(doc?.steps) || doc.steps.length === 0) errors.push("steps missing");
-  const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
-  const known = new Set(manifest.wavs.map((w) => w.file));
-  (doc?.steps || []).forEach((s, i) => {
-    const where = `step ${i + 1} (${s?.id ?? "no id"})`;
-    if (!ALLOWED_ACTIONS.has(s?.do)) errors.push(`${where}: unknown action ${s?.do}`);
-    if (s?.do === "speak") {
-      if (!known.has(s.wav)) errors.push(`${where}: wav not in manifest: ${s.wav}`);
-      else if (!existsSync(join(wavDir, s.wav))) errors.push(`${where}: wav file missing`);
-    }
-    if (s?.do === "expect_context_used") for (const e of validateContextStep(s)) errors.push(`${where}: ${e}`);
-    if (s?.do === "click" && !ALLOWED_CLICKS.has(s.selector)) errors.push(`${where}: selector not allowed`);
-    if (s?.min_gap_from !== undefined) {
-      // The click must wait for a spoken utterance that ran earlier in the same scenario (ordering proof, X-10).
-      const earlier = (doc?.steps || []).slice(0, i).some((p) => p?.id === s.min_gap_from && p?.do === "speak");
-      if (s?.do !== "click") errors.push(`${where}: min_gap_from is only for click steps`);
-      else if (!earlier) errors.push(`${where}: min_gap_from ${s.min_gap_from} must name an earlier speak step`);
-    }
-    if (s?.do === "wait_agent" && !["listening", "speaking", "thinking"].includes(s.state)) errors.push(`${where}: bad state`);
-  });
-  if (errors.length) throw new Error(`scenario ${path} invalid: ${errors.join("; ")}`);
-  return doc;
+  throw new Error(`scenario ${path} invalid: legacy scenarios are retired; only ui: wren (AH-01..AH-08) runs`);
 }
 
 // Live runs refuse any speak step whose WAV is flagged as a placeholder (step 9 until regenerated

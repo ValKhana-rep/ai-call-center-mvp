@@ -1,0 +1,11 @@
+# Minimal ui: wren fixture for the CLI and wiring tests (S2-10b). It has no speak step, so it needs no WAV folder.
+id: AH-01
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 360
+objective: Fixture scenario with no spoken step.
+persona: Synthetic test caller.
+chat: []
+steps:
+  - do: snapshot
+    label: fixture-start
