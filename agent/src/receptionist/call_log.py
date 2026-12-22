@@ -88,6 +88,11 @@ class CallLogWriter:
     def state(self) -> str:
         return self._state
 
+    @property
+    def end_params(self) -> dict[str, Any] | None:
+        """The end body, built once and sent on every retry; None before the first send."""
+        return dict(self._params) if self._params is not None else None
+
     def __repr__(self) -> str:
         return f"CallLogWriter(state={self._state})"
 

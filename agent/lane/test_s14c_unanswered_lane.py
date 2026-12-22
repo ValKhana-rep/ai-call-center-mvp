@@ -146,6 +146,7 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                 if not await call.runtime.start():
                     ledger.check("ask.committed", False)
                     return
+                call.writer.start()  # calls.start_call_log at connect; the end is in _open_call
                 committed: list[tuple[str, int | None, int | None]] = []
                 await tools.escalate(
                     call.client,
@@ -306,6 +307,7 @@ async def _run_cleared(
                 if not await call.runtime.start():
                     ledger.check(f"{reason}.escalated", False)
                     return
+                call.writer.start()  # calls.start_call_log at connect; the end is in _open_call
                 committed: list[tuple[str, int | None, int | None]] = []
                 await tools.escalate(
                     call.client,
