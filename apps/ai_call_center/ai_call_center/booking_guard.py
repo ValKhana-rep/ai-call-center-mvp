@@ -114,16 +114,39 @@ class GuardedAppointment(Appointment):
 			refuse_agent_appointment_email(self.get("name"))
 
 	def sync_calendar_event(self) -> None:
-		"""AI-booked rows: move the Event's end with its start, then run the native sync."""
-		code = self.get("ai_service_code")
-		if code and self.calendar_event and self.has_value_changed("scheduled_time"):
-			# Imported here: booking imports this module.
-			from ai_call_center.booking import service_of
-
-			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=service_of(code).minutes)
+		"""Rows with a treatment (AI or staff): set the Event's end to start plus the treatment on a move, or when
+		staff change the treatment, then run the native sync. Clearing the staff treatment removes the end."""
+		previous = self.get_doc_before_save()
+		# "" and None are both blank, so a Desk save of a blank row is not a change.
+		changed = previous is not None and (previous.get("staff_service_code") or "") != (
+			self.get("staff_service_code") or ""
+		)
+		if self.calendar_event and (
+			changed or (_has_treatment(self) and self.has_value_changed("scheduled_time"))
+		):
 			# Set before the native save, which re-reads the Event and validates the new start against this end.
-			frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+			self._set_event_end()
 		super().sync_calendar_event()
+
+	def create_calendar_event(self) -> None:
+		"""The native Event has no end. Also reached when the link was cleared, for AI and staff bookings."""
+		super().create_calendar_event()
+		if _has_treatment(self):
+			self._set_event_end()
+
+	def _set_event_end(self) -> None:
+		"""Start plus the treatment's length; no end for a row without a treatment, as natively."""
+		# Imported here: booking imports this module.
+		from ai_call_center.booking import treatment_of
+
+		end = None
+		if _has_treatment(self):
+			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=treatment_of(self).minutes)
+		frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+
+
+def _has_treatment(doc: Any) -> bool:
+	return bool(doc.get("ai_service_code") or doc.get("staff_service_code"))
 
 
 def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
