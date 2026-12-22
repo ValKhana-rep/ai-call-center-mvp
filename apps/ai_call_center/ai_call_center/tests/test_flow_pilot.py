@@ -401,6 +401,16 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 			["ai_call_center.flow_guard.admit_flow_session", "ai_call_center.flow_pilot.pin_session"],
 		)
 
+	def test_the_flow_audit_runs_after_the_pilot_step_and_before_the_insights_check(self) -> None:
+		"""P-125: the audit reports the end state of the pilot step (it switches the Assistant off), and it
+		stays before insights_security.assert_compliant, which can throw and skip the audit."""
+		after = hooks.after_migrate
+		pilot = after.index("ai_call_center.flow_pilot.ensure_pilot_config")
+		audit = after.index("ai_call_center.flow_guard.assert_flow_controls")
+		insights = after.index("ai_call_center.insights_security.assert_compliant")
+		self.assertLess(pilot, audit)
+		self.assertLess(audit, insights)
+
 	def test_the_pilot_is_off_unless_the_flag_is_strictly_true(self) -> None:
 		with _set_conf(**{flow_pilot.MODEL_KEY: MODEL}):
 			frappe.conf.pop(flow_pilot.ENABLED_KEY, None)
@@ -1420,3 +1430,45 @@ if (
 
 				sync_builtin_assistant(model=flow_pilot.MODEL_TITLE)
 				frappe.db.set_value("Flow Agent", flow_pilot.ASSISTANT_AGENT, "enabled", 1)
+
+		def _after_migrate_flow_steps(self) -> tuple[dict[str, list[str]], Any]:
+			"""The Flow steps of after_migrate in hook order: the pilot step, then the audit. Returns findings
+			and the mock that stands in for ``frappe.log_error``."""
+			flow_pilot.ensure_pilot_config()
+			with patch.object(frappe, "log_error") as log_error:
+				findings = flow_guard.assert_flow_controls()
+			return findings, log_error
+
+		def test_the_audit_does_not_flag_the_assistant_that_the_pilot_step_switches_off(self) -> None:
+			"""P-125: Flow sync re-enables the built-in Assistant on migrate. The pilot step switches it off
+			first, so the audit reports the end state and names no false alarm for frappe/Flow."""
+			self._install_with_key()
+			self._enable_assistant()
+			findings, log_error = self._after_migrate_flow_steps()
+			self.assertFalse(self._assistant_enabled())
+			self.assertNotIn(flow_pilot.ASSISTANT_AGENT, findings.get("flow_agents_outside_allowed_set", []))
+			self.assertNotIn(flow_pilot.ASSISTANT_AGENT, findings.get("flow_agents_with_daemon_tools", []))
+			for call in log_error.call_args_list:
+				self.assertNotIn(flow_pilot.ASSISTANT_AGENT, call.kwargs.get("message", ""))
+
+		def test_an_enabled_agent_outside_the_allowed_set_is_still_reported(self) -> None:
+			"""P-125 (real problem): the reorder must not hide a genuine agent outside the allowed set."""
+			self._install_with_key()
+			rogue = "ACC Rogue Test Agent"
+			doc = frappe.new_doc("Flow Agent", title=rogue)
+			doc.update(
+				{
+					"enabled": 1,
+					"public": 0,
+					"description": "test agent outside the allowed set",
+					"instructions": "test",
+					"model": flow_pilot.MODEL_TITLE,
+					"max_iterations": flow_pilot.MAX_ITERATIONS,
+				}
+			)
+			doc.set("roles", [{"role": "Desk User"}])
+			doc.insert(ignore_permissions=True)
+			findings, log_error = self._after_migrate_flow_steps()
+			self.assertIn(rogue, findings["flow_agents_outside_allowed_set"])
+			message = " ".join(str(call.kwargs.get("message", "")) for call in log_error.call_args_list)
+			self.assertIn(f"flow_agents_outside_allowed_set: {rogue}", message)
