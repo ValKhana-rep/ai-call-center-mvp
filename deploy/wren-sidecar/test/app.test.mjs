@@ -411,6 +411,115 @@ describe('S3-17 contract tests', () => {
   });
 });
 
+describe('wren route, slot accounting and origin check', () => {
+  it('junk posts do not consume rate slots', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postWren(app.url, '{"question":"x"}', { 'Content-Type': 'text/plain' });
+        assert.equal(res.status, 415, `text ${i}`);
+      }
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postWren(app.url, '{not json');
+        assert.equal(res.status, 400, `json ${i}`);
+      }
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postWren(app.url, { question: 'a'.repeat(501) });
+        assert.equal(res.status, 400, `length ${i}`);
+      }
+      for (let i = 0; i < 30; i += 1) {
+        const res = await postWren(app.url, { question: `Valid ${i}` });
+        assert.equal(res.status, 200, `valid ${i}`);
+      }
+      const res = await postWren(app.url, { question: 'Valid 30' });
+      assert.equal(res.status, 429);
+      assert.deepEqual(await res.json(), { error: 'rate_limited' });
+      assert.equal(app.stub.requests.length, 30);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cross-site posts get 403 origin_refused and take no rate slot', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postWren(app.url, { question: 'Cross' }, { 'Sec-Fetch-Site': 'cross-site' });
+        assert.equal(res.status, 403, `cross ${i}`);
+        assert.deepEqual(await res.json(), { error: 'origin_refused' });
+      }
+      assert.equal(app.ledger.snapshot().requests, 0);
+      assert.equal(app.stub.requests.length, 0);
+      for (let i = 0; i < 30; i += 1) {
+        const res = await postWren(app.url, { question: `Same ${i}` }, { 'Sec-Fetch-Site': 'same-origin' });
+        assert.equal(res.status, 200, `same ${i}`);
+      }
+      const res = await postWren(app.url, { question: 'Same 30' }, { 'Sec-Fetch-Site': 'same-origin' });
+      assert.equal(res.status, 429);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('foreign and null Origin get 403 with no slot taken', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (const origin of ['https://evil.example', 'null', 'http://127.0.0.1:9']) {
+        for (let i = 0; i < 10; i += 1) {
+          const res = await postWren(app.url, { question: 'Foreign' }, { Origin: origin });
+          assert.equal(res.status, 403, `${origin} ${i}`);
+          assert.deepEqual(await res.json(), { error: 'origin_refused' });
+        }
+      }
+      assert.equal(app.ledger.snapshot().requests, 0);
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an Origin listed in WREN_ALLOWED_ORIGINS passes; others do not', async () => {
+    const app = await makeApp({
+      upstream: answerUpstream('Yes.'),
+      env: { WREN_ALLOWED_ORIGINS: 'https://site.example' },
+    });
+    try {
+      const allowed = await postWren(app.url, { question: 'Listed' }, { Origin: 'https://site.example' });
+      assert.equal(allowed.status, 200);
+      const other = await postWren(app.url, { question: 'Other' }, { Origin: 'https://other.example' });
+      assert.equal(other.status, 403);
+      assert.equal(app.stub.requests.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('same-origin browser posts pass without an allowlist entry', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postWren(
+        app.url,
+        { question: 'Own page' },
+        { 'Sec-Fetch-Site': 'same-origin', Origin: 'https://site.example' },
+      );
+      assert.equal(res.status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('requests with neither Sec-Fetch-Site nor Origin still pass', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postWren(app.url, { question: 'No headers' });
+      assert.equal(res.status, 200);
+      assert.equal(app.stub.requests.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('wren route, health and ledger lock', () => {
   it('healthz is 503 when the ledger is locked', async () => {
     const app = await makeApp({ state: { v: 9 } });

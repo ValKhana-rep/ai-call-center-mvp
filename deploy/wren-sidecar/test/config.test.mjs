@@ -104,6 +104,25 @@ describe('config', () => {
     );
   });
 
+  it('allowed origins default to an empty list and parse a comma list', () => {
+    assert.deepEqual(loadConfig(baseEnv(), fakeFiles(baseFiles())).allowedOrigins, []);
+    const config = loadConfig(
+      baseEnv({ WREN_ALLOWED_ORIGINS: 'https://site.example, http://127.0.0.1:8080' }),
+      fakeFiles(baseFiles()),
+    );
+    assert.deepEqual(config.allowedOrigins, ['https://site.example', 'http://127.0.0.1:8080']);
+  });
+
+  it('refuses an allowed-origin entry that is not a plain origin, including null', () => {
+    for (const value of ['null', 'https://site.example/', 'ftp://site.example', 'site.example', 'https://a.example,']) {
+      assert.throws(
+        () => loadConfig(baseEnv({ WREN_ALLOWED_ORIGINS: value }), fakeFiles(baseFiles())),
+        /WREN_ALLOWED_ORIGINS/,
+        value,
+      );
+    }
+  });
+
   it('error message names the variable and never the key value', () => {
     let message = '';
     try {

@@ -61,6 +61,19 @@ function readBody(req, limit) {
   });
 }
 
+// Browser fetch metadata. A request that declares Sec-Fetch-Site other than same-origin is refused.
+// An Origin header is refused unless it is in WREN_ALLOWED_ORIGINS or the browser says same-origin
+// (browsers send Origin on every POST, including the site's own). A request with neither header
+// (curl, server-side callers, older clients) is allowed here; the rate limits still apply to it.
+function originRefused(headers, allowedOrigins) {
+  const site = headers['sec-fetch-site'];
+  if (site !== undefined && site !== 'same-origin') return true;
+  const origin = headers.origin;
+  if (origin === undefined) return false;
+  if (site === 'same-origin') return false;
+  return typeof origin !== 'string' || !allowedOrigins.includes(origin);
+}
+
 export function createHandler({ config, ledger, limiter, client, log, now, TimeoutError }) {
   const systemText = buildSystemText(config.knowledgeText);
   const state = { inFlight: 0 };
@@ -89,11 +102,8 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
       });
     };
 
-    const rate = limiter.tryTake();
-    if (!rate.ok) {
-      return finish(429, 'rate_limited', { error: 'rate_limited' }, {
-        'Retry-After': String(rate.retryAfterS),
-      });
+    if (originRefused(req.headers, config.allowedOrigins)) {
+      return finish(403, 'origin_refused', { error: 'origin_refused' }, { Connection: 'close' });
     }
 
     const contentType = typeof req.headers['content-type'] === 'string'
@@ -129,6 +139,14 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
     if (before.requests >= config.perDay) {
       return finish(429, 'daily_limit', { error: 'daily_limit' }, {
         'Retry-After': String(secondsToMidnight()),
+      });
+    }
+
+    // Only a request that passed every check above takes a rate slot, so junk never uses up the minute.
+    const rate = limiter.tryTake();
+    if (!rate.ok) {
+      return finish(429, 'rate_limited', { error: 'rate_limited' }, {
+        'Retry-After': String(rate.retryAfterS),
       });
     }
 

@@ -1,5 +1,6 @@
 // Daily spend ledger for the Demo Wren sidecar (S1-13). Integer micro-USD, UTC day, fails closed.
-// Only <stateDir>/wren-spend.json is ever written. Open reservations are not persisted.
+// Only <stateDir>/wren-spend.json is ever written. Open reservations are persisted as reservedMicroUsd;
+// on load they count as spent, so a call cut short by a restart is never free.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,6 +35,8 @@ export function createLedger({ stateDir, capMicroUsd, now, log }) {
       spentMicroUsd = 0;
       requests = 0;
       reservedMicroUsd = 0;
+      // Reservations belong to the day they were taken on; a late settle must not touch today.
+      open.clear();
     }
   }
 
@@ -44,7 +47,7 @@ export function createLedger({ stateDir, capMicroUsd, now, log }) {
 
   function persist() {
     if (locked) return false;
-    const body = JSON.stringify({ v: 1, day, spentMicroUsd, requests });
+    const body = JSON.stringify({ v: 1, day, spentMicroUsd, reservedMicroUsd, requests });
     try {
       fs.writeFileSync(tmpFile, body, { mode: 0o600 });
       fs.renameSync(tmpFile, file);
@@ -81,13 +84,16 @@ export function createLedger({ stateDir, capMicroUsd, now, log }) {
       typeof data.day === 'string' &&
       DAY_RE.test(data.day) &&
       isNonNegativeInteger(data.spentMicroUsd) &&
-      isNonNegativeInteger(data.requests);
+      isNonNegativeInteger(data.requests) &&
+      (data.reservedMicroUsd === undefined || isNonNegativeInteger(data.reservedMicroUsd));
     if (!valid) {
       lock('wren_ledger_unreadable');
       return;
     }
     day = data.day;
-    spentMicroUsd = data.spentMicroUsd;
+    // A saved open reservation is spend for that day: the call may have reached the upstream.
+    // A file written before reservedMicroUsd existed has no field and counts as 0.
+    spentMicroUsd = data.spentMicroUsd + (data.reservedMicroUsd ?? 0);
     requests = data.requests;
     reservedMicroUsd = 0;
   }
@@ -111,6 +117,7 @@ export function createLedger({ stateDir, capMicroUsd, now, log }) {
   }
 
   function settle(token, actualMicroUsd) {
+    rollover();
     const entry = open.get(token.id);
     if (!entry) return;
     open.delete(token.id);

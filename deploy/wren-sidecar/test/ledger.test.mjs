@@ -112,6 +112,65 @@ describe('ledger', () => {
     }
   });
 
+  it('restart with an open reservation counts it as spent', () => {
+    const first = open();
+    const token = first.reserve(600);
+    assert.notEqual(token, null);
+    const stored = JSON.parse(fs.readFileSync(path.join(dir, 'wren-spend.json'), 'utf8'));
+    assert.equal(stored.reservedMicroUsd, 600);
+    const second = open();
+    const snap = second.snapshot();
+    assert.equal(snap.spentMicroUsd, 600);
+    assert.equal(snap.reservedMicroUsd, 0);
+    assert.equal(snap.requests, 1);
+    assert.equal(snap.locked, false);
+    assert.equal(second.reserve(CAP - 600 + 1), null);
+    assert.notEqual(second.reserve(CAP - 600), null);
+  });
+
+  it('old file format without reservedMicroUsd still loads', () => {
+    fs.writeFileSync(
+      path.join(dir, 'wren-spend.json'),
+      JSON.stringify({ v: 1, day: '2026-12-18', spentMicroUsd: 250, requests: 2 }),
+    );
+    const ledger = open();
+    const snap = ledger.snapshot();
+    assert.equal(snap.locked, false);
+    assert.equal(snap.spentMicroUsd, 250);
+    assert.equal(snap.reservedMicroUsd, 0);
+    assert.equal(snap.requests, 2);
+  });
+
+  it('a negative or non-integer stored reservation locks the ledger', () => {
+    for (const reservedMicroUsd of [-5, 2.5, 'x']) {
+      const sub = makeTempDir('wren-ledger-case-');
+      try {
+        fs.writeFileSync(
+          path.join(sub, 'wren-spend.json'),
+          JSON.stringify({ v: 1, day: '2026-12-18', spentMicroUsd: 0, requests: 0, reservedMicroUsd }),
+        );
+        const ledger = open(sub);
+        assert.equal(ledger.snapshot().locked, true, String(reservedMicroUsd));
+      } finally {
+        removeDir(sub);
+      }
+    }
+  });
+
+  it('a settle that lands after midnight cannot touch the new day', () => {
+    clock = Date.parse('2026-12-18T23:59:00Z');
+    const ledger = open();
+    const token = ledger.reserve(300);
+    assert.notEqual(token, null);
+    clock += 120000;
+    ledger.settle(token, 300);
+    const snap = ledger.snapshot();
+    assert.equal(snap.day, '2026-12-19');
+    assert.equal(snap.spentMicroUsd, 0);
+    assert.equal(snap.reservedMicroUsd, 0);
+    assert.equal(snap.requests, 0);
+  });
+
   it('over-reserve is logged without amounts', () => {
     const ledger = open();
     ledger.settle(ledger.reserve(100), 150);
