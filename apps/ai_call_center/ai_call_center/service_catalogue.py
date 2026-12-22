@@ -38,6 +38,10 @@ SPA_SERVICES: tuple[Service, ...] = (
 )
 BY_CODE: dict[str, Service] = {service.code: service for service in SPA_SERVICES}
 MAX_MINUTES = 90  # the longest treatment; bounds the overlap window of the capacity query
+# A staff-only choice (Appointment.staff_service_code). Never in BY_CODE, so the AI can neither offer nor book it.
+# It holds a fixed 30 minutes and is otherwise treated like a row with no treatment.
+OTHER_CODE = "other"
+OTHER = Service("unassigned", "unassigned", 30)
 
 
 def service(code: str) -> Service:

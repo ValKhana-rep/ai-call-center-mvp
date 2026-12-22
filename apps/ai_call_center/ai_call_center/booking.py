@@ -143,6 +143,33 @@ def service_of(code: str | None) -> Service:
 	return service_catalogue.BY_CODE.get(code or "") or service_catalogue.legacy(code)
 
 
+def treatment_of(row: Any) -> Service:
+	"""The merge rule for an Appointment (document or row): ``ai_service_code`` if set, else the staff's choice
+	(a catalogue code, or "other" = 30 minutes), else the legacy grid length."""
+	ai, staff = row.get("ai_service_code"), row.get("staff_service_code")
+	if not ai and staff == service_catalogue.OTHER_CODE:
+		return service_catalogue.OTHER
+	return service_of(ai or staff)
+
+
+def closing_time(start: datetime.datetime) -> datetime.datetime | None:
+	"""The end of the availability row ``start`` falls in (the latest, if several); None outside every row."""
+	midnight = datetime.datetime.combine(start.date(), datetime.time())
+	ends = [
+		midnight + to_timedelta(row.to_time)
+		for row in settings().availability_of_slots
+		if row.day_of_week == WEEKDAYS[start.weekday()]
+		and midnight + to_timedelta(row.from_time) <= start < midnight + to_timedelta(row.to_time)
+	]
+	return max(ends, default=None)
+
+
+def require_ai_booking(doc: Document) -> None:
+	"""The AI never moves a booking staff made (no ``ai_service_code``), whatever treatment staff picked."""
+	if not doc.get("ai_service_code"):
+		raise PolicyRefused("staff_booking_not_reschedulable")
+
+
 @dataclass(frozen=True)
 class ResolvedSlot:
 	"""A slot resolved on the server from its ID (never from client-supplied times)."""
@@ -245,7 +272,12 @@ def _open_intervals(
 	appointment = frappe.qb.DocType(APPOINTMENT)
 	query = (
 		frappe.qb.from_(appointment)
-		.select(appointment.name, appointment.scheduled_time, appointment.ai_service_code)
+		.select(
+			appointment.name,
+			appointment.scheduled_time,
+			appointment.ai_service_code,
+			appointment.staff_service_code,
+		)
 		.where(appointment.scheduled_time > lo - datetime.timedelta(minutes=MAX_MINUTES))
 		.where(appointment.scheduled_time < hi)
 		.where(appointment.status.notin(list(NON_COUNTING)))
@@ -257,7 +289,7 @@ def _open_intervals(
 	intervals: list[tuple[datetime.datetime, datetime.datetime]] = []
 	for row in query.run(as_dict=True):
 		start = get_datetime(row.scheduled_time)
-		end = start + datetime.timedelta(minutes=service_of(row.ai_service_code).minutes)
+		end = start + datetime.timedelta(minutes=treatment_of(row).minutes)
 		if end > lo:
 			intervals.append((start, end))
 	return intervals
@@ -406,7 +438,7 @@ def check_version(doc: Document, expected_version: str) -> str:
 
 
 def current_slot(doc: Document) -> ResolvedSlot:
-	return make_slot(get_datetime(doc.scheduled_time), service_of(doc.get("ai_service_code")))
+	return make_slot(get_datetime(doc.scheduled_time), treatment_of(doc))
 
 
 def upcoming_appointments(

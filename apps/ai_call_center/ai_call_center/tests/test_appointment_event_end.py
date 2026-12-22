@@ -1,6 +1,8 @@
 """The calendar Event's end must follow a staff move of an AI booking.
 
-The fix is ``GuardedAppointment.sync_calendar_event`` in ``booking_guard.py``.
+The fix is ``GuardedAppointment.sync_calendar_event`` in ``booking_guard.py``. Bookings with a staff treatment
+(``staff_service_code``) get the same end, also on creation and on a treatment-only change; rows with neither stay
+native (no end).
 
 The AI path sets the booking Event's ``ends_on`` to start plus the treatment's minutes (``booking.insert_appointment``).
 ERPNext's ``Appointment.sync_calendar_event`` moves only ``starts_on`` and saves the Event, so a Desk move by staff
@@ -11,9 +13,10 @@ Every staff write goes through the real ``frappe.desk.form.save.savedocs`` route
 connection. The booking itself is made and confirmed through the real booking tools (``BookingToolsTestCase``),
 with two agents in the pool so a capacity check cannot interfere.
 
-Without the fix (main before this PR) the three ``test_bug_proof_*`` cases FAIL (they are not ``expectedFailure``):
+Without the fix (main before #163) its three AI-move ``test_bug_proof_*`` cases FAIL (they are not ``expectedFailure``):
 next day raises a ``ValidationError``; later the same day and earlier day save, and fail on the Event end.
-The two ``test_guard_*`` cases pass either way and must keep passing. With the fix all five pass.
+Its two ``test_guard_*`` cases pass either way and must keep passing. With the fix all five pass. The staff-treatment
+``test_bug_proof_*`` cases below fail without the staff part of the fix; their blank-row guard passes either way.
 
 Needs ERPNext 16.64.0 (#152): its ``Appointment.validate_calendar_event`` refuses a save that changes
 ``calendar_event``, so the end the fix writes can only reach the appointment's own Event. Every move also asserts
@@ -30,13 +33,15 @@ from frappe.desk.form.save import savedocs
 from frappe.utils import get_datetime
 
 from ai_call_center import service_catalogue
-from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
-from ai_call_center.tests.test_book03_capacity import POOL, future_slots, in_connection, set_pool
+from ai_call_center.tests.test_book03_3_tools import SEED_CUSTOMER, BookingToolsTestCase
+from ai_call_center.tests.test_book03_capacity import POOL, appointment, future_slots, in_connection, set_pool
 
 AI_CODE = "salt-and-cedar-ritual"  # a 90-minute treatment in service_catalogue
 MINUTES = 90
 BOOKED_AT = datetime.time(10, 0)
 LATER_AT = datetime.time(12, 0)  # 120 minutes after BOOKED_AT, so past the booked end (11:30)
+FIELD = "staff_service_code"
+SHORT = "sunrise-sound-bath"  # 45 minutes
 
 
 def ai_slot_id(start: datetime.datetime) -> str:
@@ -79,23 +84,23 @@ class TestAppointmentEventEnd(BookingToolsTestCase):
 		frappe.db.rollback()
 		return frappe.get_doc("Appointment", name).as_dict()
 
-	def assert_event(self, appointment: str, start: datetime.datetime, event: str | None = None) -> str:
-		"""The appointment and its Event start at ``start``; the Event ends one treatment length later.
+	def assert_event(
+		self, name: str, start: datetime.datetime, event: str | None = None, length: int | None = MINUTES
+	) -> str:
+		"""The appointment and its Event start at ``start``; the Event ends ``length`` minutes later (None: no end).
 
 		With ``event``, the appointment must still link to that same Event. Returns the linked Event's name."""
 		frappe.db.rollback()
-		row = frappe.db.get_value("Appointment", appointment, ["scheduled_time", "calendar_event"], as_dict=True)
+		row = frappe.db.get_value("Appointment", name, ["scheduled_time", "calendar_event"], as_dict=True)
 		self.assertEqual(get_datetime(row.scheduled_time), start)
 		self.assertTrue(row.calendar_event, "the appointment must link a calendar Event")
 		if event is not None:
 			self.assertEqual(row.calendar_event, event, "the appointment must keep its own Event")
 		values = frappe.db.get_value("Event", row.calendar_event, ["starts_on", "ends_on"], as_dict=True)
 		self.assertEqual(get_datetime(values.starts_on), start)
-		self.assertEqual(
-			get_datetime(values.ends_on),
-			start + datetime.timedelta(minutes=MINUTES),
-			"the Event end must follow the appointment's new time",
-		)
+		end = None if length is None else start + datetime.timedelta(minutes=length)
+		actual = get_datetime(values.ends_on) if values.ends_on else None
+		self.assertEqual(actual, end, "the Event end must follow the appointment's time and treatment")
 		return row.calendar_event
 
 	def staff_save(self, form: dict[str, Any]) -> tuple[bool, Any]:
@@ -193,3 +198,83 @@ class TestAppointmentEventEnd(BookingToolsTestCase):
 		)
 		self.assertEqual(response.status, 200, response.body)
 		self.assert_event(booked["appointment_id"], start, event=booked["calendar_event"])
+
+	# --- bookings with a staff treatment -----------------------------------------------------------------
+
+	def staff_row(self, code: str | None = None) -> tuple[str, datetime.datetime]:
+		"""A booking staff made at 10:00 on the middle day, written through the native controller."""
+		start = datetime.datetime.combine(self.booked_day, BOOKED_AT)
+		values = appointment(start, "event-end", party=SEED_CUSTOMER, **({FIELD: code} if code else {}))
+		ok, value = in_connection(lambda: str(frappe.get_doc(values).insert().name))
+		self.assertTrue(ok, value)
+		return value, start
+
+	def staff_edit(self, name: str, **values: Any) -> None:
+		form = self.desk_doc(name)
+		form.update(values)
+		ok, value = self.staff_save(form)
+		if not ok:
+			raise AssertionError(f"savedocs must save, but raised {value!r}") from value
+
+	def test_bug_proof_new_staff_treatment_booking_has_the_event_end(self) -> None:
+		"""BUG PROOF: the native Event has no end."""
+		name, start = self.staff_row(AI_CODE)
+		self.assert_event(name, start)
+
+	def test_bug_proof_staff_move_of_a_staff_treatment_booking_moves_the_event_end(self) -> None:
+		name, start = self.staff_row(AI_CODE)
+		event = self.assert_event(name, start)
+		for day, time in (
+			(self.next_day, BOOKED_AT),
+			(self.booked_day, LATER_AT),
+			(self.earlier_day, BOOKED_AT),
+		):
+			with self.subTest(day=day, time=time):
+				moved = datetime.datetime.combine(day, time)
+				self.staff_edit(name, scheduled_time=str(moved))
+				self.assert_event(name, moved, event=event)
+
+	def test_bug_proof_staff_treatment_change_alone_moves_the_event_end(self) -> None:
+		name, start = self.staff_row(AI_CODE)
+		event = self.assert_event(name, start)
+		for code, length in ((SHORT, 45), ("other", 30), (AI_CODE, MINUTES)):
+			with self.subTest(code):
+				self.staff_edit(name, **{FIELD: code})
+				self.assert_event(name, start, event=event, length=length)
+
+	def test_bug_proof_setting_then_clearing_a_staff_treatment_sets_then_removes_the_end(self) -> None:
+		"""A blank booking is native (no end). Clearing returns to that, so a later move has no stale end."""
+		name, start = self.staff_row()
+		event = self.assert_event(name, start, length=None)
+		self.staff_edit(name, **{FIELD: AI_CODE})
+		self.assert_event(name, start, event=event)
+		self.staff_edit(name, **{FIELD: ""})
+		self.assert_event(name, start, event=event, length=None)
+		moved = datetime.datetime.combine(self.next_day, BOOKED_AT)
+		self.staff_edit(name, scheduled_time=str(moved))
+		self.assert_event(name, moved, event=event, length=None)
+
+	def test_guard_blank_staff_booking_stays_native(self) -> None:
+		name, start = self.staff_row()
+		event = self.assert_event(name, start, length=None)
+		moved = datetime.datetime.combine(self.next_day, BOOKED_AT)
+		self.staff_edit(name, scheduled_time=str(moved))
+		self.assert_event(name, moved, event=event, length=None)
+
+	def test_bug_proof_a_new_event_for_a_cleared_link_has_the_end(self) -> None:
+		"""With the link cleared, ERPNext creates a new Event on the next save, for AI bookings too."""
+		booked = self.ai_booking()
+		ai_start = datetime.datetime.combine(self.booked_day, BOOKED_AT)
+		staff_name, staff_start = self.staff_row(AI_CODE)
+		for label, name, start in (
+			("ai", booked["appointment_id"], ai_start),
+			("staff", staff_name, staff_start),
+		):
+			with self.subTest(label):
+				frappe.db.rollback()
+				old = frappe.db.get_value("Appointment", name, "calendar_event")
+				frappe.db.set_value("Appointment", name, "calendar_event", None, update_modified=False)
+				frappe.db.commit()
+				self.addCleanup(self.delete_event, old)
+				self.staff_edit(name, customer_details="synthetic staff note")
+				self.assertNotEqual(self.assert_event(name, start), old)

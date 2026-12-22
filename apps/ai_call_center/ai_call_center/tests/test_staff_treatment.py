@@ -1,0 +1,255 @@
+"""Staff pick the treatment on an Appointment (``Appointment.staff_service_code``).
+
+One ``test_ruling_*`` case per owner ruling, plus the capacity, value and form contracts. The verified-session and
+staff fixtures come from ``BookingToolsTestCase``; rows made here carry the ``BOOK03 `` customer name, so its
+cleanup removes them. Ruling v (what the reads tell a customer) is covered with the read change.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+from typing import Any
+
+import frappe
+from frappe.utils import cint, get_datetime, to_timedelta
+
+from ai_call_center import booking_guard, booking_setup, service_catalogue
+from ai_call_center.boundary import ProtectedRecordError
+from ai_call_center.tests.support import Principal, Response, http
+from ai_call_center.tests.test_book03_3_tools import REASON, SEED_CUSTOMER, BookingToolsTestCase
+from ai_call_center.tests.test_book03_capacity import (
+	POOL,
+	SETTINGS,
+	Outcome,
+	appointment,
+	in_connection,
+	is_capacity_error,
+	set_pool,
+)
+
+FIELD = "staff_service_code"
+SHORT = "sunrise-sound-bath"  # 45 minutes
+LONG = "salt-and-cedar-ritual"  # 90 minutes
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def minutes(count: int) -> datetime.timedelta:
+	return datetime.timedelta(minutes=count)
+
+
+def sid(start: datetime.datetime, code: str) -> str:
+	return f"slot-{start:%Y%m%d-%H%M}-{code}"
+
+
+def closing_time(day: datetime.date) -> datetime.datetime:
+	rows = frappe.get_cached_doc(SETTINGS).availability_of_slots
+	ends = [to_timedelta(row.to_time) for row in rows if row.day_of_week == WEEKDAYS[day.weekday()]]
+	return datetime.datetime.combine(day, datetime.time()) + max(ends)
+
+
+class TestStaffTreatment(BookingToolsTestCase):
+	def staff_row(self, start: datetime.datetime, code: str | None, label: str = "staff") -> str:
+		"""A booking staff made for the seeded customer, written through the native controller."""
+		values = appointment(start, label, party=SEED_CUSTOMER)
+		if code:
+			values[FIELD] = code
+		ok, value = in_connection(lambda: str(frappe.get_doc(values).insert().name))
+		self.assertTrue(ok, value)
+		return value
+
+	def staff_save(self, name: str, **values: Any) -> Outcome:
+		def act() -> None:
+			doc = frappe.get_doc("Appointment", name)
+			doc.update(values)
+			doc.save()
+
+		return in_connection(act)
+
+	def offers(self, session: dict[str, str], day: datetime.date, code: str = SHORT) -> set[str]:
+		response = self.call("find_slots", session, {"service_code": code, "local_date": day.isoformat()})
+		self.assertEqual(response.status, 200, response.body)
+		return {slot["slot_id"] for slot in response.message["data"]["slots"]}
+
+	def version(self, name: str) -> str:
+		return str(self.appointment(name).modified)
+
+	def rest(
+		self, who: Principal | dict[str, str], method: str, path: str, body: dict[str, Any]
+	) -> tuple[Response, list[Any]]:
+		auth = who.auth if isinstance(who, Principal) else who
+		correlation = self.residue.correlation("staff-treatment")
+		response = http(method, path, headers={**auth, **correlation}, json_body=body)
+		return response, self.residue.audit_by_correlation(correlation["X-Correlation-ID"])
+
+	@staticmethod
+	def warnings(response: Response) -> list[str]:
+		messages = [json.loads(m) for m in json.loads(response.body.get("_server_messages") or "[]")]
+		return [m["message"] for m in messages if m.get("indicator") == "orange"]
+
+	# --- the owner's rulings ---------------------------------------------------------------------------
+
+	def test_ruling_i_ai_cannot_reschedule_a_staff_booking(self) -> None:
+		session = self.verified_session()
+		start, later, third = next(self.slots), next(self.slots), next(self.slots)
+		name = self.staff_row(start, SHORT)
+		body = {
+			"action": "reschedule",
+			"appointment_id": name,
+			"slot_id": sid(later, SHORT),
+			"expected_version": self.version(name),
+		}
+		response = self.call("propose_booking", session, body)
+		self.assertRefused(response, 403, "policy_refused", "staff_booking_not_reschedulable")
+		# AI cancel of a staff row is unchanged.
+		self.propose_ok(
+			session, action="cancel", appointment_id=name, expected_version=self.version(name), reason=REASON
+		)
+
+		# Execution refuses too: an AI row that is a staff row by the time the confirmed move runs.
+		set_pool(POOL[:2])
+		booked = self.book_ok(session, later)
+		token = self.confirmed(
+			session,
+			action="reschedule",
+			slot_id=sid(third, SHORT),
+			appointment_id=booked["appointment_id"],
+			expected_version=booked["version"],
+		)
+		frappe.db.rollback()
+		frappe.db.set_value(
+			"Appointment",
+			booked["appointment_id"],
+			{"ai_service_code": None, FIELD: SHORT},
+			update_modified=False,
+		)
+		frappe.db.commit()
+		response = self.call(
+			"reschedule",
+			session,
+			{
+				"appointment_id": booked["appointment_id"],
+				"new_slot_id": sid(third, SHORT),
+				"expected_version": booked["version"],
+				"confirmation_token": token,
+			},
+		)
+		self.assertRefused(response, 403, "policy_refused", "staff_booking_not_reschedulable")
+		self.assertEqual(get_datetime(self.appointment(booked["appointment_id"]).scheduled_time), later)
+
+	def test_ruling_ii_staff_treatment_past_closing_time_warns_but_saves(self) -> None:
+		set_pool(POOL[:2])
+		day = next(self.slots).date()
+		closing = closing_time(day)
+		staff = self.residue.user("staff-treatment-late", ["Sales User"])
+		for label, start, expected in (("fits", closing - minutes(90), 0), ("late", closing - minutes(30), 1)):
+			with self.subTest(label):
+				body = appointment(start, label, **{FIELD: LONG})
+				response, _ = self.rest(staff, "POST", "/api/resource/Appointment", body)
+				self.assertEqual(response.status, 200, response.body)
+				warnings = self.warnings(response)
+				self.assertEqual(len(warnings), expected, warnings)
+				self.assertEqual(self.appointment(response.body["data"]["name"]).get(FIELD), LONG)
+		self.assertIn(f"{closing + minutes(60):%H:%M}", warnings[0])  # when the treatment ends
+		self.assertIn(f"{closing:%H:%M}", warnings[0])  # when closing time is
+
+	def test_ruling_iii_staff_cannot_change_the_treatment_on_an_ai_booking(self) -> None:
+		session = self.verified_session()
+		name = self.book_ok(session, next(self.slots))["appointment_id"]
+		staff = self.residue.user("staff-treatment-ai", ["Sales User"])
+		for who, label in ((staff, "staff"), (self.admin_auth(), "administrator")):
+			with self.subTest(label):
+				response, rows = self.rest(who, "PUT", f"/api/resource/Appointment/{name}", {FIELD: LONG})
+				self.assertEqual(response.status, 403, response.body)
+				self.assertEqual([r.reason for r in rows], [f"protected_field_update:{FIELD}"])
+				self.assertFalse(self.appointment(name).get(FIELD))
+
+		# A row with a service code and no AI operation (as the synthetic data loader writes it) is covered too.
+		values = appointment(next(self.slots), "loader", ai_service_code=SHORT)
+
+		def loader_row() -> str:
+			with booking_guard.ai_booking_write():
+				return str(frappe.get_doc(values).insert().name)
+
+		ok, loader = in_connection(loader_row)
+		self.assertTrue(ok, loader)
+		ok, value = self.staff_save(loader, **{FIELD: LONG})
+		self.assertFalse(ok, "a treatment on a row with an AI service code must be refused")
+		self.assertIsInstance(value, ProtectedRecordError)
+
+	def test_ruling_iv_existing_rows_are_not_backfilled_and_count_30_minutes(self) -> None:
+		self.assertEqual(cint(frappe.db.get_single_value(SETTINGS, "appointment_duration")), 30)
+		session = self.verified_session()
+		start = next(self.slots)
+		name = self.staff_row(start, None)
+		booking_setup.setup()  # the after_migrate step
+		ok, value = self.staff_save(name, customer_details="synthetic staff note")
+		self.assertTrue(ok, value)
+		self.assertFalse(self.appointment(name).get(FIELD))
+		offers = self.offers(session, start.date())
+		self.assertNotIn(sid(start, SHORT), offers)
+		self.assertIn(sid(start + minutes(30), SHORT), offers)
+
+	def test_ruling_vi_other_is_never_bookable_by_the_ai(self) -> None:
+		self.assertNotIn("other", service_catalogue.BY_CODE)
+		session = self.verified_session()
+		start = next(self.slots)
+		found = self.call("find_slots", session, {"service_code": "other", "local_date": str(start.date())})
+		self.assertEqual(found.status, 400, found.body)
+		body = {"action": "book", "slot_id": sid(start, "other")}
+		self.assertEqual(self.call("propose_booking", session, body).status, 400)
+		# A staff "Other" row is a fixed 30 minutes.
+		self.staff_row(start, "other")
+		offers = self.offers(session, start.date())
+		self.assertNotIn(sid(start, SHORT), offers)
+		self.assertIn(sid(start + minutes(30), SHORT), offers)
+
+	# --- capacity, values and the Desk form -------------------------------------------------------------
+
+	def test_staff_treatment_length_holds_capacity(self) -> None:
+		session = self.verified_session()
+		start = next(self.slots)
+		self.staff_row(start, LONG)
+		offers = self.offers(session, start.date())
+		self.assertNotIn(sid(start + minutes(60), SHORT), offers)
+		self.assertIn(sid(start + minutes(90), SHORT), offers)
+
+	def test_only_a_longer_treatment_is_capacity_checked_again(self) -> None:
+		start = next(self.slots)
+		first = self.staff_row(start, None, "first")
+		self.staff_row(start + minutes(60), None, "second")
+		ok, value = self.staff_save(first, **{FIELD: LONG})
+		self.assertFalse(ok, "lengthening into a full interval must be refused")
+		self.assertTrue(is_capacity_error(value), value)
+		# An existing overlap stays editable: unrelated edits, shortening and clearing all save.
+		set_pool(POOL[:2])
+		ok, value = self.staff_save(first, **{FIELD: LONG})
+		self.assertTrue(ok, value)
+		set_pool(POOL[:1])
+		for values in ({"customer_details": "synthetic staff note"}, {FIELD: SHORT}, {FIELD: ""}):
+			with self.subTest(values=values):
+				ok, value = self.staff_save(first, **values)
+				self.assertTrue(ok, value)
+
+	def test_a_treatment_outside_the_list_is_refused(self) -> None:
+		name = self.staff_row(next(self.slots), None)
+		ok, value = self.staff_save(name, **{FIELD: "no-such-treatment"})
+		self.assertFalse(ok)
+		self.assertIsInstance(value, frappe.ValidationError)
+
+	def test_form_field_contract_after_a_repeated_setup(self) -> None:
+		booking_setup.setup()
+		booking_setup.setup()
+		frappe.clear_cache(doctype="Appointment")
+		meta = frappe.get_meta("Appointment")
+		field = meta.get_field(FIELD)
+		self.assertEqual((field.label, field.fieldtype), ("Treatment", "Select"))
+		codes = [service.code for service in service_catalogue.SPA_SERVICES]
+		self.assertEqual(field.options.split("\n"), ["", *codes, "other"])
+		self.assertTrue(field.mandatory_depends_on)
+		self.assertEqual(cint(meta.quick_entry), 0, "quick entry would skip the form's required rule")
+		self.assertNotIn(FIELD, booking_setup.AI_APPOINTMENT_FIELDS)
+		boot = frappe._dict()
+		booking_setup.boot_treatments(boot)
+		names = [[service.code, service.name] for service in service_catalogue.SPA_SERVICES]
+		self.assertEqual(boot.acc_treatments, [*names, ["other", "Other (30 minutes)"]])

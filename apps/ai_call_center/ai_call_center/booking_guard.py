@@ -114,16 +114,39 @@ class GuardedAppointment(Appointment):
 			refuse_agent_appointment_email(self.get("name"))
 
 	def sync_calendar_event(self) -> None:
-		"""AI-booked rows: move the Event's end with its start, then run the native sync."""
-		code = self.get("ai_service_code")
-		if code and self.calendar_event and self.has_value_changed("scheduled_time"):
-			# Imported here: booking imports this module.
-			from ai_call_center.booking import service_of
-
-			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=service_of(code).minutes)
+		"""Rows with a treatment (AI or staff): set the Event's end to start plus the treatment on a move, or when
+		staff change the treatment, then run the native sync. Clearing the staff treatment removes the end."""
+		previous = self.get_doc_before_save()
+		# "" and None are both blank, so a Desk save of a blank row is not a change.
+		changed = previous is not None and (previous.get("staff_service_code") or "") != (
+			self.get("staff_service_code") or ""
+		)
+		if self.calendar_event and (
+			changed or (_has_treatment(self) and self.has_value_changed("scheduled_time"))
+		):
 			# Set before the native save, which re-reads the Event and validates the new start against this end.
-			frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+			self._set_event_end()
 		super().sync_calendar_event()
+
+	def create_calendar_event(self) -> None:
+		"""The native Event has no end. Also reached when the link was cleared, for AI and staff bookings."""
+		super().create_calendar_event()
+		if _has_treatment(self):
+			self._set_event_end()
+
+	def _set_event_end(self) -> None:
+		"""Start plus the treatment's length; no end for a row without a treatment, as natively."""
+		# Imported here: booking imports this module.
+		from ai_call_center.booking import treatment_of
+
+		end = None
+		if _has_treatment(self):
+			end = get_datetime(self.scheduled_time) + datetime.timedelta(minutes=treatment_of(self).minutes)
+		frappe.db.set_value("Event", self.calendar_event, "ends_on", end, update_modified=False)
+
+
+def _has_treatment(doc: Any) -> bool:
+	return bool(doc.get("ai_service_code") or doc.get("staff_service_code"))
 
 
 def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
@@ -319,13 +342,19 @@ def appointment_validate(doc: Any, method: str | None = None) -> None:
 		_refuse(
 			doc.name, result_code="protected_field", reason=f"protected_field_{operation}:{','.join(changed)}"
 		)
+	if doc.get("ai_service_code") and doc.get("staff_service_code"):  # the treatment of an AI booking is fixed
+		_refuse(
+			doc.name, result_code="protected_field", reason=f"protected_field_{operation}:staff_service_code"
+		)
 	_staff_capacity_check(doc)
+	_warn_past_closing(doc)
 
 
 def _staff_capacity_check(doc: Any) -> None:
 	"""Every non-AI writer (Desk staff, Administrator, System Manager): the exact treatment-interval check that
 	``booking.require_free`` runs for AI bookings, so a Desk save cannot overlap a running treatment. Runs only
-	on an insert, a ``scheduled_time`` change, or a status change from a non-counting status to a counting one.
+	on an insert, a ``scheduled_time`` change, a longer treatment, or a status change from a non-counting status to a
+	counting one.
 	Other edits, and closing a row, are never refused, so an existing overlap stays editable and closable. The
 	capacity lock is already held here: ``check_if_latest`` takes it before ``validate`` on insert and update
 	(ERPNext ``appointment.py:49-53``; Frappe ``document.py:717``, ``:827`` before ``:725``, ``:833``).
@@ -342,12 +371,36 @@ def _staff_capacity_check(doc: Any) -> None:
 		and previous.get("status") in booking.NON_COUNTING
 		and doc.get("status") not in booking.NON_COUNTING
 	)
-	if not (new or reopened or doc.has_value_changed("scheduled_time")):
+	minutes = booking.treatment_of(doc).minutes
+	lengthened = previous is not None and minutes > booking.treatment_of(previous).minutes
+	if not (new or reopened or lengthened or doc.has_value_changed("scheduled_time")):
 		return
 	start = get_datetime(doc.get("scheduled_time"))
-	end = start + datetime.timedelta(minutes=booking.service_of(doc.get("ai_service_code")).minutes)
+	end = start + datetime.timedelta(minutes=minutes)
 	agents = booking.lock_capacity(refuse_empty=False)  # idempotent under the held lock; the locked count
 	booking.require_free_interval(start, end, agents, exclude=None if new else doc.name)
+
+
+def _warn_past_closing(doc: Any) -> None:
+	"""A staff treatment that runs past closing time warns and saves (owner decision). Checked when a booking with a
+	staff treatment is new, moved or given another treatment, and is not Closed."""
+	from ai_call_center import booking  # local: booking imports this module
+
+	if doc.get("status") == "Closed" or not doc.get("staff_service_code"):
+		return
+	if not (doc.is_new() or any(map(doc.has_value_changed, ("scheduled_time", "staff_service_code")))):
+		return
+	start = get_datetime(doc.get("scheduled_time"))
+	end = start + datetime.timedelta(minutes=booking.treatment_of(doc).minutes)
+	closing = booking.closing_time(start)
+	if closing and end > closing:
+		frappe.msgprint(
+			frappe._("This treatment ends at {0}, after closing time {1}.").format(
+				f"{end:%H:%M}", f"{closing:%H:%M}"
+			),
+			title=frappe._("Past closing time"),
+			indicator="orange",
+		)
 
 
 # Records the Appointment controller creates for a booking (R1, round 4 G1/G2): the Public calendar Event and

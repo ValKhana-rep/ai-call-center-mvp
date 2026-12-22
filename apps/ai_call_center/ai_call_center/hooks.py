@@ -121,7 +121,12 @@ after_request = ["ai_call_center.boundary.after_request"]
 notification_config = "ai_call_center.desk_guard.get_notification_config"
 
 # P2 staff join: a "Join AI call" button on the Desk HD Ticket form while a warm transfer is pending.
-doctype_js = {"HD Ticket": "public/js/hd_ticket_join.js"}
+doctype_js = {
+	"HD Ticket": "public/js/hd_ticket_join.js",
+	"Appointment": "public/js/appointment_treatment.js",
+}
+# The Appointment Treatment field stores codes; the form script shows the catalogue names sent at boot.
+extend_bootinfo = "ai_call_center.booking_setup.boot_treatments"
 
 # W7 staff notice (Desk only): a realtime toast for an escalated call that needs a human, a form headline and a
 # Desk list "On the line" indicator. The list file is the only place that reads the protected acc_call_live field

@@ -14,7 +14,10 @@ from typing import Any
 import frappe
 import frappe.permissions
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.utils import cint
+
+from ai_call_center import service_catalogue
 
 APPOINTMENT = "Appointment"
 # Set only by the booking tools (docs/12 §3 OC-3, OC-6): booking_guard refuses every other change.
@@ -28,12 +31,26 @@ AI_APPOINTMENT_FIELDS = (
 )
 # Site config switch (B3): set to 0 so that seeding never refills an emptied booking agent pool.
 SEED_POOL_CONFIG_KEY = "ai_call_center_seed_booking_pool"
+# Staff pick the treatment of their own bookings here. Not an AI field: booking_guard refuses it on an AI booking.
+STAFF_SERVICE_FIELD = "staff_service_code"
 
 
 def custom_fields() -> dict[str, list[dict]]:
 	common = {"read_only": 1, "no_copy": 1}
 	return {
 		APPOINTMENT: [
+			{
+				"fieldname": STAFF_SERVICE_FIELD,
+				"fieldtype": "Select",
+				"label": "Treatment",
+				"insert_after": "status",
+				# A code removed from the catalogue must stay listed here, or a later save of a row holding it fails.
+				"options": "\n".join(("", *service_catalogue.BY_CODE, service_catalogue.OTHER_CODE)),
+				# Desk form rules only (Frappe does not enforce them on the server): required on a new booking and
+				# once set (public/js/appointment_treatment.js sets __treatment_was_set); fixed on an AI booking.
+				"mandatory_depends_on": "eval:!doc.ai_service_code && (doc.__islocal || doc.__treatment_was_set)",
+				"read_only_depends_on": "eval:doc.ai_service_code",
+			},
 			{
 				"fieldname": "ai_section",
 				"fieldtype": "Section Break",
@@ -177,8 +194,18 @@ def ensure_agent_appointment_read() -> None:
 	frappe.clear_cache(doctype=APPOINTMENT)
 
 
+def boot_treatments(bootinfo: Any) -> None:
+	"""``extend_bootinfo``: the Treatment field's values and the names staff see (no second copy in JavaScript)."""
+	names = [[service.code, service.name] for service in service_catalogue.SPA_SERVICES]
+	bootinfo["acc_treatments"] = [*names, [service_catalogue.OTHER_CODE, "Other (30 minutes)"]]
+
+
 def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
+	# Quick entry does not run the form script, so it is off: every new booking uses the full form.
+	make_property_setter(
+		APPOINTMENT, None, "quick_entry", 0, "Check", for_doctype=True, validate_fields_for_doctype=False
+	)
 	ensure_agent_appointment_read()
 	frappe.db.commit()
