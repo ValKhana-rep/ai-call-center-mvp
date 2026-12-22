@@ -134,6 +134,8 @@ async def test_validated_staff_with_live_audio_completes_the_handoff_exactly_onc
         assert count(site, END_LOG) == 1 and count(site, END) == 1
         order = [r.path for r in site.requests if r.path in (END_LOG, END)]
         assert order == [END_LOG, END]
+        (end_request,) = [r for r in site.requests if r.path == END_LOG]
+        assert end_request.params["staff_user"] == STAFF_USER  # from the committed completion
         (log,) = site.call_logs.values()
         assert log.outcome == "escalated" and log.ticket_id == ticket
         assert "Handoff: transferred." in log.summary
@@ -395,6 +397,8 @@ async def test_a_refused_completion_removes_the_human_and_claims_nothing(
         (log,) = site.call_logs.values()
         assert "Handoff: requested." in log.summary and "transferred" not in log.summary
         assert count(site, END_LOG) == 1 and count(site, END) == 1
+        (end_request,) = [r for r in site.requests if r.path == END_LOG]
+        assert "staff_user" not in end_request.params  # a refused completion names no receiver
 
 
 async def test_the_participant_identity_is_checked_by_the_server(
@@ -453,6 +457,8 @@ async def test_an_unconfirmed_completion_is_never_claimed_and_a_later_retry_reus
         assert len({r.headers["idempotency-key"] for r in completes}) == 1
         assert site.transfers == 1 and ticket_status(site, ticket) == "transferred"
         assert h.transfers == ["transferred"]
+        (end_request,) = [r for r in site.requests if r.path == END_LOG]
+        assert end_request.params["staff_user"] == STAFF_USER  # the retry committed: the receiver
 
 
 def test_the_completion_key_is_stable_printable_and_within_the_header_limit() -> None:

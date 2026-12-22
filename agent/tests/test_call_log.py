@@ -15,6 +15,7 @@ import pytest
 
 from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
+from receptionist.agent import external_ref
 from receptionist.contract import PUBLISHED_METHODS, CallOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.session_runtime import SessionEvidence
@@ -27,6 +28,8 @@ START_LOG = "/api/method/ai_call_center.api.calls.start_call_log"
 END_LOG = "/api/method/ai_call_center.api.calls.end_call_log"
 REF = "room-synthetic-0001"
 START_LOG_METHOD = "calls.start_call_log"
+END_LOG_METHOD = "calls.end_call_log"
+LOG_CALL = "/api/method/ai_call_center.api.calls.log_call"  # retired: never sent
 END_REASONS = (
     ("guest_hangup", "Completed"),
     ("staff_hangup", "Completed"),
@@ -51,12 +54,13 @@ def writer_for(
     *,
     reason: str | None = None,
     staff_user: str | None = None,
+    key: str = REF,
     audit: Any = None,
 ) -> CallLogWriter:
     return CallLogWriter(
         call.trusted,
         call.runtime,
-        call_key=REF,
+        call_key=key,
         clock=lambda: site.now,
         audit=audit or (lambda name: None),
         end_reason=lambda: reason,
@@ -465,3 +469,86 @@ async def test_a_committed_escalation_with_a_mistyped_handoff_status_never_raise
     result = json.loads(await escalate(client, KeyLedger(), "callback", "synthetic summary"))
     assert result["status"] != "committed"  # unusable data is not reported as success
     assert evidence.handed_off and evidence.tickets == ["HD-00009"]
+
+
+async def test_end_key_is_end_dash_external_ref(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    (request,) = requests_to(site, END_LOG)
+    assert request.headers["idempotency-key"] == f"end-{REF}"
+    assert writer.state == "ended"  # the fake's key check accepted the key and committed the end
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        (START_LOG_METHOD, {"direction": "inbound", "started_at": "2026-12-22T10:00:00+00:00"}),
+        (
+            END_LOG_METHOD,
+            {
+                "started_at": "2026-12-22T10:00:00+00:00",
+                "ended_at": "2026-12-22T10:01:00+00:00",
+                "status": "Completed",
+                "outcome": "unknown",
+                "summary": "x",
+            },
+        ),
+    ],
+)
+async def test_a_wrong_key_is_refused_as_invalid_request(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    method: str,
+    params: dict[str, Any],
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        outcome = await call.trusted.call(
+            method, params, idempotency_key="wrong-key", max_attempts=1
+        )
+    # The wire answer is the boundary's `invalid_request` (HTTP 400); the reason
+    # `idempotency_key_mismatch` is in the body only (call_logs.py `_require_idempotency`).
+    assert outcome.code == "invalid_request"
+    assert not outcome.succeeded
+    assert (method, "idempotency_key_mismatch") in site.denials
+    assert site.call_logs == {}  # nothing was written under the wrong key
+
+
+async def test_a_hashed_room_ref_keys_start_and_end(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    ref = external_ref("room-" + "synthetic" * 30)  # longer than the 140-character ref limit
+    assert ref.startswith("room-") and len(ref) == len("room-") + 64
+    async with open_call(site, credential, trusted_credential, ref=ref) as call:
+        writer = writer_for(call, site, reason="guest_hangup", key=ref)
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    (start,) = requests_to(site, START_LOG)
+    (end,) = requests_to(site, END_LOG)
+    assert start.headers["idempotency-key"] == f"start-{ref}"
+    assert end.headers["idempotency-key"] == f"end-{ref}"
+    assert writer.state == "ended"
+
+
+@pytest.mark.parametrize("reason", [*(reason for reason, _ in END_REASONS), None])
+async def test_log_call_is_never_sent(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    reason: str | None,
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason=reason)
+        writer.start()
+        await settle_tasks()
+        await search_kb(call.client, "opening hours")
+        await writer.end(disconnected=True)
+        await call.runtime.close(disconnected=True)
+    assert LOG_CALL not in paths(site)
+    assert START_LOG in paths(site) and END_LOG in paths(site)

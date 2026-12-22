@@ -13,6 +13,7 @@ from typing import Any
 import httpx2
 from livekit import rtc
 
+from receptionist.call_log import CallLogWriter
 from receptionist.config import ApiCredential
 from receptionist.handoff import HandoffRuntime, WarmTickets, server_order
 from receptionist.secrets import Secret
@@ -203,6 +204,14 @@ async def handoff_call(
     started at connect, as the worker does on ``call.connected``."""
     add_staff(site, STAFF_USER, OTHER_STAFF)
     async with open_call(site, credential, trusted_credential, ref=ref) as call:
+        # The call log takes its receiver from the handoff, as the worker wires it (agent.py).
+        call.writer = CallLogWriter(
+            call.trusted,
+            call.runtime,
+            call_key=ref,
+            clock=lambda: site.now,
+            staff_user=lambda: handoff.completed_staff_user,
+        )
         await connect_log(call)
         room, minter = FakeRoom(), FakeMinter()
         notes: list[str] = []
