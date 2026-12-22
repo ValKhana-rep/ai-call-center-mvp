@@ -1,18 +1,17 @@
-// Preflight for the acc-ah-protocol campaign (PACKET 4.2 P-01..P-14) plus the budget and ledger checks (B-rows).
-// Every row must be PASS before any live dispatch. Offline rows are computed here. Rows that need live services
-// (Hub, Preview, LiveKit, Gemini, CI) take an evidence entry recorded by the run: { pass: true, evidence: "<relative path>" }
-// and a missing entry is a FAIL. Nothing in this module reads or prints a secret value: key checks report NAMES only.
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+// Preflight for the acc-ah-protocol campaign: the P-01..P-14 evidence rows plus the offline B-rows.
+// Offline rows are computed here. Rows that need live services (Hub, Preview, LiveKit, Gemini, CI) take an evidence
+// entry recorded by the run: { pass: true, evidence: "<relative path>" } and a missing entry is a FAIL.
+// The budget (P-09) and ledger (P-11) reconciliation is not built yet (S2-9b): both rows FAIL and this module never
+// allows a dispatch. Nothing here reads or prints a secret value: key checks report NAMES only.
+import { existsSync, statSync } from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
 import * as callerModels from "./caller-models.mjs";
-import { AH_CAMPAIGN, roundUsd } from "./campaigns.mjs";
-import {
-  assertAhLedgerShape, ahWorstCase, finalizeAhReservation, haltPathFor, readCounter, reserveAhCall, summarizeAhLedger, DONE,
-} from "./counter.mjs";
+import { AH_CAMPAIGN } from "./campaigns.mjs";
 import { runMediaProbe, PROBE_SECONDS } from "./preflight-media.mjs";
 
 export const REPORT_SCHEMA = "acc-ah-preflight/1";
+// Why dispatch_allowed is always false in this build.
+export const DISPATCH_BLOCKED_REASON = "reconciliation pending (S2-9b)";
 
 // Fixed model IDs of the 2026-12-18 owner choice (TESTING-PLAN-v2 section 2 and the closing note).
 export const TTS_MODEL_ID = "fish-audio/s3-pro:free";
@@ -44,9 +43,9 @@ export const P_ROWS = Object.freeze([
   { id: "P-06", kind: "evidence", title: "D-05 account login and least-privilege probe", pass: "pass" },
   { id: "P-07", kind: "evidence", title: "Booking, CRM, Helpdesk snapshot equals baseline; reset dry run", pass: "pass" },
   { id: "P-08", kind: "evidence", title: "10 s capture dry run: three tracks plus video; CSS mask verified", pass: "pass" },
-  { id: "P-09", kind: "budget", title: "Pricing captures stored; budget.json worst case within the cap", pass: "pass" },
+  { id: "P-09", kind: "deferred", title: "Pricing captures stored; budget.json worst case within the cap", pass: "pass" },
   { id: "P-10", kind: "media", title: "Reviewer direct-media proof (media 4/5 or better, control below 2/5)", pass: "4/5 or better on media, below 2/5 on the control" },
-  { id: "P-11", kind: "ledger", title: "Ledger: new campaign, calls == history.length, no .lock or .halt, mock reserve and finalize", pass: "OK" },
+  { id: "P-11", kind: "deferred", title: "Ledger: new campaign, calls == history.length, no .lock or .halt, mock reserve and finalize", pass: "OK" },
   { id: "P-12", kind: "evidence", title: "CI full deterministic and mock suite green on the deployed head", pass: "green" },
   { id: "P-13", kind: "evidence", title: "Zero open blockers; Council conditions resolved or waived", pass: "zero" },
   { id: "P-14", kind: "evidence", title: "Frappe 16.65 contract tests and mocked handoff on Preview", pass: "green" },
@@ -116,43 +115,6 @@ export function checkP10(entry, evidenceDir, probe, probeError = null) {
   return result(row.id, row.title, rule.ok, rule.ok ? `probe passed; ${rule.reason}` : rule.reason, ev.rel);
 }
 
-// P-11: the real ledger is a fresh acc-ah-protocol ledger with no lock and no halt marker; a mock reserve and finalize
-// on a temporary copy proves the write path. The temporary folder is removed afterwards.
-export function checkLedger(path) {
-  const row = P_ROWS.find((r) => r.id === "P-11");
-  if (typeof path !== "string" || path.length === 0) return result(row.id, row.title, false, "ledger path not supplied");
-  if (!existsSync(path)) return result(row.id, row.title, false, "ledger file does not exist");
-  if (existsSync(`${path}.lock`)) return result(row.id, row.title, false, "lock file present");
-  if (existsSync(haltPathFor(path))) return result(row.id, row.title, false, "halt marker present");
-  let state;
-  try {
-    state = readCounter(path);
-    assertAhLedgerShape(state);
-  } catch (err) {
-    return result(row.id, row.title, false, `ledger not valid: ${err.message}`);
-  }
-  if (state.calls !== 0 || state.history.length !== 0) return result(row.id, row.title, false, "ledger is not a new campaign (calls must be 0)");
-  const dir = mkdtempSync(join(tmpdir(), "acc-p11-"));
-  try {
-    const mock = join(dir, "call-counter.json");
-    const fresh = { campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 };
-    writeFileSync(mock, JSON.stringify(fresh, null, 2) + "\n");
-    const r = reserveAhCall(mock, { callId: "AH-01", round: 1, worstCaseSeconds: AH_CAMPAIGN.minCallSeconds });
-    finalizeAhReservation(mock, r.reservationId, { status: DONE, minutes: 0 });
-    const sum = summarizeAhLedger(mock);
-    if (sum.calls !== 1 || sum.halted || existsSync(`${mock}.lock`)) {
-      return result(row.id, row.title, false, "mock reserve and finalize did not leave a clean ledger");
-    }
-    return result(row.id, row.title, true, "new campaign; no lock or halt; mock reserve and finalize clean");
-  } catch (err) {
-    return result(row.id, row.title, false, `mock reserve and finalize failed: ${err.message}`);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-// ---- budget and ledger rows ----------------------------------------------------------------------------------
-
 export function checkCaps(campaign = AH_CAMPAIGN) {
   const ok = campaign.stopAndReportUsd === 6.5 && campaign.hardStopUsd === 7.5 && campaign.geminiMinutesCap === 300;
   return result("B-01", "Caps: stop-and-report US$6.50, hard US$7.50, 300 Gemini-active minutes", ok,
@@ -166,7 +128,7 @@ export function checkDispatches(campaign = AH_CAMPAIGN) {
     `hard ${campaign.hardCalls}, protocol ${campaign.protocolCalls}, re-runs ${campaign.rerunReserve}`);
 }
 
-// Allow-list of exact model IDs. Fails closed when the brain allow-list is not exported (S2-7 fix pending).
+// Allow-list of exact model IDs. Fails closed when an allow-list is not exported.
 export function checkModelAllowList(cm = callerModels) {
   const problems = [];
   if (!Array.isArray(cm.TTS_ALLOW) || cm.TTS_ALLOW.length !== 1 || cm.TTS_ALLOW[0] !== EXPECTED_MODELS.tts) problems.push("TTS allow-list differs");
@@ -196,43 +158,11 @@ export function checkKeyNames(env = process.env, names = REQUIRED_KEY_NAMES) {
   return result("B-05", "Key presence by name (values never read or printed)", ok, parts.join(", "));
 }
 
-// budget.json: { calls: [{ callId, round, worst_case_seconds, extra_usd? }], models: [ID, ...] }.
-// Planned worst case = sum of per-call reservations; it must fit the US$7.50 hard cap, the 300-minute cap and the
-// 32 protocol calls, and every named model must be on the allow-list.
-export function checkBudgetFile(budget, { campaign = AH_CAMPAIGN, allowList = [] } = {}) {
-  const row = { id: "B-06", title: "budget.json: worst case within the caps, calls within protocol count, models on allow-list" };
-  if (!plain(budget) || !Array.isArray(budget.calls) || !Array.isArray(budget.models)) {
-    return result(row.id, row.title, false, "budget.json not supplied or malformed");
-  }
-  if (budget.calls.length === 0 || budget.calls.length > campaign.protocolCalls) {
-    return result(row.id, row.title, false, `planned calls ${budget.calls.length} outside 1..${campaign.protocolCalls}`);
-  }
-  let usd = 0;
-  let minutes = 0;
-  try {
-    for (const c of budget.calls) {
-      const w = ahWorstCase({ worstCaseSeconds: c.worst_case_seconds, extraUsd: c.extra_usd ?? 0 });
-      usd += w.usd;
-      minutes += w.minutes;
-    }
-  } catch (err) {
-    return result(row.id, row.title, false, `call entry refused: ${err.message}`);
-  }
-  usd = roundUsd(usd);
-  const unknown = budget.models.filter((m) => !allowList.includes(m));
-  if (unknown.length > 0) return result(row.id, row.title, false, `models not on allow-list: ${unknown.length}`);
-  if (usd > campaign.hardStopUsd) return result(row.id, row.title, false, `worst case US$${usd} exceeds the hard cap ${campaign.hardStopUsd}`);
-  if (minutes > campaign.geminiMinutesCap) return result(row.id, row.title, false, `worst-case minutes ${minutes} exceed ${campaign.geminiMinutesCap}`);
-  const note = usd > campaign.stopAndReportUsd ? "; above the stop-and-report line, so the ledger stops and reports before the cap" : "";
-  return result(row.id, row.title, true, `worst case US$${usd}, ${minutes} min, ${budget.calls.length} calls${note}`);
-}
-
 // ---- report --------------------------------------------------------------------------------------------------
 
-export function runPreflight({ evidenceDir, evidence = {}, budget = null, ledgerPath = null, env = process.env, cm = callerModels, campaign = AH_CAMPAIGN, probeSeconds = PROBE_SECONDS, mediaSamples = null } = {}) {
+export function runPreflight({ evidenceDir, evidence = {}, env = process.env, cm = callerModels, campaign = AH_CAMPAIGN, probeSeconds = PROBE_SECONDS, mediaSamples = null } = {}) {
   if (typeof evidenceDir !== "string" || !isAbsolute(evidenceDir)) throw new Error("evidence folder must be an absolute path");
   if (!plain(evidence)) throw new Error("evidence must be a JSON object keyed by row id");
-  const allowList = [...(cm.TTS_ALLOW ?? []), ...(cm.STT_ALLOW ?? []), ...(cm.BRAIN_ALLOW ?? [])];
 
   let probe = null;
   let probeError = null;
@@ -244,17 +174,12 @@ export function runPreflight({ evidenceDir, evidence = {}, budget = null, ledger
 
   const rows = [];
   for (const row of P_ROWS) {
-    const entry = evidence[row.id];
-    if (row.id === "P-09") {
-      const b = checkBudgetFile(budget, { campaign, allowList });
-      const e = checkEvidenceRow(row, entry, evidenceDir);
-      rows.push(result(row.id, row.title, b.status === "PASS" && e.status === "PASS", `${b.detail}; captures: ${e.detail}`, e.evidence));
+    if (row.kind === "deferred") {
+      rows.push(result(row.id, row.title, false, DISPATCH_BLOCKED_REASON));
     } else if (row.id === "P-10") {
-      rows.push(checkP10(entry, evidenceDir, probe ? { pass: probe.pass } : null, probeError));
-    } else if (row.id === "P-11") {
-      rows.push(checkLedger(ledgerPath));
+      rows.push(checkP10(evidence[row.id], evidenceDir, probe, probeError));
     } else {
-      rows.push(checkEvidenceRow(row, entry, evidenceDir));
+      rows.push(checkEvidenceRow(row, evidence[row.id], evidenceDir));
     }
   }
   rows.push(checkCaps(campaign));
@@ -262,14 +187,12 @@ export function runPreflight({ evidenceDir, evidence = {}, budget = null, ledger
   rows.push(checkModelAllowList(cm));
   rows.push(checkNoPaidFallback(cm));
   rows.push(checkKeyNames(env));
-  rows.push(checkBudgetFile(budget, { campaign, allowList }));
   return buildReport(rows, probe);
 }
 
 export function buildReport(rows, probe = null) {
   const failed = rows.filter((r) => r.status !== "PASS");
   const ids = new Set(rows.map((r) => r.id));
-  const coverage = P_ROWS.every((r) => ids.has(r.id));
   return {
     schema: REPORT_SCHEMA,
     rows,
@@ -277,13 +200,15 @@ export function buildReport(rows, probe = null) {
     pass_count: rows.length - failed.length,
     fail_count: failed.length,
     blocking_ids: failed.map((r) => r.id),
-    coverage_complete: coverage,
-    dispatch_allowed: coverage && rows.length > 0 && failed.length === 0,
+    coverage_complete: P_ROWS.every((r) => ids.has(r.id)),
+    // Never true until S2-9b adds the budget and ledger reconciliation, whatever the rows say.
+    dispatch_allowed: false,
+    dispatch_blocked_reason: DISPATCH_BLOCKED_REASON,
   };
 }
 
 export function formatReport(report) {
   const lines = report.rows.map((r) => `${r.id.padEnd(5)} ${r.status.padEnd(4)} ${r.detail}`);
-  lines.push(report.dispatch_allowed ? "DISPATCH ALLOWED" : `DISPATCH BLOCKED by ${report.blocking_ids.join(", ") || "incomplete coverage"}`);
+  lines.push(`DISPATCH BLOCKED: ${report.dispatch_blocked_reason}; failing rows: ${report.blocking_ids.join(", ") || "none"}`);
   return lines.join("\n");
 }

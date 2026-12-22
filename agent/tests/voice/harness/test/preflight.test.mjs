@@ -1,21 +1,18 @@
-// Offline tests for the preflight kit: P-10 media probe and control, the P-01..P-14 report, budget and ledger checks,
-// model allow-list, paid-fallback refusal, key presence by name, and the report runner. No network, no browser, no keys.
+// Offline tests for the preflight kit: P-10 media probe and control, the evidence rows, model allow-list, paid-fallback
+// refusal, key presence by name, the always-refused dispatch and the report runner. No network, no browser, no keys.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as callerModels from "../lib/caller-models.mjs";
-import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
+import { AH_CAMPAIGN } from "../lib/campaigns.mjs";
 import {
-  reserveAhCall, finalizeAhReservation, DONE,
-} from "../lib/counter.mjs";
-import {
-  P_ROWS, BRAIN_MODEL_ID, TTS_MODEL_ID, STT_MODEL_ID, REQUIRED_KEY_NAMES, P10_MEDIA_MIN,
-  runPreflight, buildReport, formatReport, checkBudgetFile, checkCaps, checkDispatches, checkModelAllowList,
-  checkNoPaidFallback, checkKeyNames, checkLedger, checkP10, checkEvidenceRow, evaluateP10Scores, validateEvidencePath,
+  P_ROWS, BRAIN_MODEL_ID, REQUIRED_KEY_NAMES, P10_MEDIA_MIN, DISPATCH_BLOCKED_REASON,
+  runPreflight, buildReport, formatReport, checkCaps, checkDispatches, checkModelAllowList,
+  checkNoPaidFallback, checkKeyNames, checkP10, checkEvidenceRow, evaluateP10Scores, validateEvidencePath,
 } from "../lib/preflight.mjs";
 import {
   encodePcm16Wav, parsePcm16Wav, audioStats, classifyAudio, buildProbeSignal, runMediaProbe,
@@ -25,18 +22,6 @@ import {
 const here = fileURLToPath(new URL(".", import.meta.url));
 const CLI = join(here, "..", "preflight-report.mjs");
 const dir = () => mkdtempSync(join(tmpdir(), "acc-preflight-test-"));
-const brainCm = { ...callerModels, BRAIN_ALLOW: Object.freeze([BRAIN_MODEL_ID]) };
-const allowList = [TTS_MODEL_ID, STT_MODEL_ID, BRAIN_MODEL_ID];
-const goodBudget = () => ({
-  models: [TTS_MODEL_ID, STT_MODEL_ID, BRAIN_MODEL_ID],
-  calls: Array.from({ length: 32 }, (_, i) => ({ callId: `AH-${String(i + 1).padStart(2, "0")}`, round: 1, worst_case_seconds: 360 })),
-});
-const freshLedger = (extra = {}) => {
-  const d = dir();
-  const path = join(d, "call-counter.json");
-  writeFileSync(path, JSON.stringify({ campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0, ...extra }, null, 2));
-  return path;
-};
 // Writes an evidence file under the run folder and returns its relative name.
 const evidenceFile = (root, name) => {
   mkdirSync(join(root, "live"), { recursive: true });
@@ -46,11 +31,10 @@ const evidenceFile = (root, name) => {
 const fullEvidence = (root) => {
   const ev = {};
   for (const row of P_ROWS) {
-    if (row.kind === "media" || row.kind === "ledger") continue;
+    if (row.kind !== "evidence") continue;
     const rel = evidenceFile(root, `${row.id}.json`);
     ev[row.id] = row.id === "P-13" ? { pass: true, evidence: rel, open_blockers: 0 } : { pass: true, evidence: rel };
   }
-  ev["P-09"] = { pass: true, evidence: evidenceFile(root, "P-09-captures.json") };
   ev["P-10"] = { scores: { media: { correct: 5, total: 5 }, control: { correct: 0, total: 5 } }, evidence: evidenceFile(root, "P-10-review.json") };
   return ev;
 };
@@ -172,7 +156,7 @@ test("P-13 needs zero open blockers", () => {
   assert.equal(checkEvidenceRow(row, { pass: true, evidence: rel }, d).status, "FAIL");
 });
 
-// ---- budget and ledger ---------------------------------------------------------------------------------------
+// ---- campaign, models and keys -------------------------------------------------------------------------------
 
 test("caps: US$6.50 stop, US$7.50 hard, 300 minutes; dispatches 34 = 32 + 2", () => {
   assert.equal(checkCaps().status, "PASS");
@@ -183,18 +167,18 @@ test("caps: US$6.50 stop, US$7.50 hard, 300 minutes; dispatches 34 = 32 + 2", ()
   assert.equal(checkDispatches({ ...AH_CAMPAIGN, rerunReserve: 3 }).status, "FAIL");
 });
 
-test("model allow-list: the brain model must be exported; fails closed when it is not", () => {
-  assert.equal(checkModelAllowList(brainCm).status, "PASS");
-  const missing = checkModelAllowList(callerModels);
+test("model allow-list: exact :free IDs only; fails closed when a list is missing or differs", () => {
+  assert.equal(checkModelAllowList(callerModels).status, "PASS");
+  const missing = checkModelAllowList({ ...callerModels, BRAIN_ALLOW: undefined });
   assert.equal(missing.status, "FAIL");
   assert.match(missing.detail, /brain allow-list/);
-  assert.equal(checkModelAllowList({ ...brainCm, BRAIN_ALLOW: [BRAIN_MODEL_ID.replace(":free", "")] }).status, "FAIL");
-  assert.equal(checkModelAllowList({ ...brainCm, TTS_ALLOW: ["fish-audio/s3-pro"] }).status, "FAIL");
+  assert.equal(checkModelAllowList({ ...callerModels, BRAIN_ALLOW: [BRAIN_MODEL_ID.replace(":free", "")] }).status, "FAIL");
+  assert.equal(checkModelAllowList({ ...callerModels, TTS_ALLOW: ["fish-audio/s3-pro"] }).status, "FAIL");
 });
 
 test("no paid fallback: real module refuses the Gemini flag and paid twins", () => {
-  assert.equal(checkNoPaidFallback(brainCm).status, "PASS");
-  const leaky = { ...brainCm, assertNoGeminiFallback: () => {} };
+  assert.equal(checkNoPaidFallback(callerModels).status, "PASS");
+  const leaky = { ...callerModels, assertNoGeminiFallback: () => {} };
   assert.equal(checkNoPaidFallback(leaky).status, "FAIL");
 });
 
@@ -210,97 +194,44 @@ test("key presence reports names and present/missing only", () => {
   assert.equal(checkKeyNames({ ...env, GOOGLE_API_KEY: "   " }).status, "FAIL");
 });
 
-test("budget.json: good plan passes; over the hard cap, unknown model, too many calls fail", () => {
-  const opts = { allowList };
-  assert.equal(checkBudgetFile(goodBudget(), opts).status, "PASS");
-  assert.equal(checkBudgetFile(null, opts).status, "FAIL");
-  const big = goodBudget();
-  big.calls = Array.from({ length: 32 }, () => ({ callId: "x", round: 1, worst_case_seconds: 600 }));
-  // 32 * 10 min = 320 minutes, over the 300-minute cap: the minutes cap binds before the US$7.50 hard cap.
-  assert.equal(checkBudgetFile(big, opts).status, "FAIL");
-  assert.match(checkBudgetFile(big, opts).detail, /minutes/);
-  const over = { ...goodBudget(), calls: Array.from({ length: 32 }, () => ({ callId: "x", round: 1, worst_case_seconds: 600, extra_usd: 0.5 })) };
-  assert.equal(checkBudgetFile(over, opts).status, "FAIL");
-  const unknown = { ...goodBudget(), models: [...goodBudget().models, "fish-audio/s3-pro"] };
-  assert.equal(checkBudgetFile(unknown, opts).status, "FAIL");
-  const tooMany = { ...goodBudget(), calls: Array.from({ length: 33 }, () => ({ callId: "x", round: 1, worst_case_seconds: 360 })) };
-  assert.equal(checkBudgetFile(tooMany, opts).status, "FAIL");
-  const badCall = { ...goodBudget(), calls: [{ callId: "x", round: 1, worst_case_seconds: 30 }] };
-  assert.equal(checkBudgetFile(badCall, opts).status, "FAIL");
-});
-
-test("budget.json: a plan above the stop-and-report line still passes when under the hard cap, and says so", () => {
-  // 32 * 9 min = 288 minutes (under 300) and US$6.62 (above the US$6.50 stop line, under the US$7.50 hard cap).
-  const b = { ...goodBudget(), calls: Array.from({ length: 32 }, () => ({ callId: "x", round: 1, worst_case_seconds: 540 })) };
-  const r = checkBudgetFile(b, { allowList });
-  assert.equal(r.status, "PASS");
-  assert.match(r.detail, /stop-and-report/);
-});
-
-test("ledger check: fresh campaign passes and leaves no files behind", () => {
-  const path = freshLedger();
-  assert.equal(checkLedger(path).status, "PASS");
-  assert.equal(existsSync(`${path}.lock`), false);
-  assert.equal(existsSync(join(path, "..", "call-counter.json.halt")), false);
-});
-
-test("ledger check: lock, halt, missing, non-new and wrong-campaign ledgers fail", () => {
-  const path = freshLedger();
-  writeFileSync(`${path}.lock`, "");
-  assert.equal(checkLedger(path).status, "FAIL");
-  rmSync(`${path}.lock`);
-  writeFileSync(`${path}.halt`, "{}");
-  assert.equal(checkLedger(path).status, "FAIL");
-  rmSync(`${path}.halt`);
-  assert.equal(checkLedger(path).status, "PASS");
-  assert.equal(checkLedger(join(dir(), "absent.json")).status, "FAIL");
-  assert.equal(checkLedger(null).status, "FAIL");
-  const used = freshLedger();
-  const r = reserveAhCall(used, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  finalizeAhReservation(used, r.reservationId, { status: DONE, minutes: 0 });
-  assert.equal(checkLedger(used).status, "FAIL");
-  const wrong = freshLedger({ campaign: LEGACY_CAMPAIGN_ID });
-  assert.equal(checkLedger(wrong).status, "FAIL");
-});
-
 // ---- report --------------------------------------------------------------------------------------------------
 
 test("P-rows cover P-01..P-14 exactly", () => {
   assert.deepEqual(P_ROWS.map((r) => r.id), Array.from({ length: 14 }, (_, i) => `P-${String(i + 1).padStart(2, "0")}`));
 });
 
-test("full evidence and a good budget and ledger allow dispatch", () => {
+test("full evidence still refuses dispatch: only the deferred budget and ledger rows fail", () => {
   const d = dir();
-  const report = runPreflight({
-    evidenceDir: d,
-    evidence: fullEvidence(d),
-    budget: goodBudget(),
-    ledgerPath: freshLedger(),
-    env: Object.fromEntries(REQUIRED_KEY_NAMES.map((n) => [n, "present"])),
-    cm: brainCm,
-  });
+  const ev = fullEvidence(d);
+  // An evidence entry cannot turn a deferred row into a PASS.
+  for (const id of ["P-09", "P-11"]) ev[id] = { pass: true, evidence: evidenceFile(d, `${id}.json`) };
+  const env = Object.fromEntries(REQUIRED_KEY_NAMES.map((n) => [n, "present"]));
+  const report = runPreflight({ evidenceDir: d, evidence: ev, env });
   assert.equal(report.coverage_complete, true);
-  assert.equal(report.fail_count, 0, formatReport(report));
-  assert.equal(report.dispatch_allowed, true);
+  assert.deepEqual(report.blocking_ids, ["P-09", "P-11"], formatReport(report));
+  assert.equal(report.dispatch_allowed, false);
+  assert.equal(report.dispatch_blocked_reason, DISPATCH_BLOCKED_REASON);
   assert.equal(report.probe.pass, true);
 });
 
-test("missing live evidence blocks dispatch and names the blocking rows", () => {
+test("missing live evidence and keys are named among the failing rows", () => {
   const d = dir();
   const ev = fullEvidence(d);
   delete ev["P-03"];
-  const report = runPreflight({ evidenceDir: d, evidence: ev, budget: goodBudget(), ledgerPath: freshLedger(), env: {}, cm: brainCm });
-  assert.equal(report.dispatch_allowed, false);
+  const report = runPreflight({ evidenceDir: d, evidence: ev, env: {} });
   assert.ok(report.blocking_ids.includes("P-03"));
   assert.ok(report.blocking_ids.includes("B-05"));
   assert.match(formatReport(report), /DISPATCH BLOCKED/);
 });
 
-test("the current caller-models module (no brain allow-list yet) blocks dispatch", () => {
+test("a probe error fails the single P-10 row and keeps the reason", () => {
   const d = dir();
-  const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), budget: goodBudget(), ledgerPath: freshLedger(), env: {}, cm: callerModels });
-  assert.equal(report.dispatch_allowed, false);
-  assert.ok(report.blocking_ids.includes("B-03"));
+  writeFileSync(join(d, "p10"), "not a folder");
+  const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), env: {} });
+  const p10 = report.rows.filter((r) => r.id === "P-10");
+  assert.equal(p10.length, 1);
+  assert.equal(p10[0].status, "FAIL");
+  assert.match(p10[0].detail, /probe error/);
 });
 
 test("runPreflight refuses a relative evidence folder and a non-object evidence", () => {
@@ -308,15 +239,16 @@ test("runPreflight refuses a relative evidence folder and a non-object evidence"
   assert.throws(() => runPreflight({ evidenceDir: dir(), evidence: [] }), /JSON object/);
 });
 
-test("buildReport with no rows never allows dispatch", () => {
+test("buildReport never allows dispatch, with no rows or with every row passing", () => {
   assert.equal(buildReport([]).dispatch_allowed, false);
+  const rows = P_ROWS.map((r) => ({ id: r.id, title: r.title, status: "PASS", detail: "", evidence: null }));
+  assert.equal(buildReport(rows).dispatch_allowed, false);
 });
 
-test("CLI: no evidence exits 1, writes the report, prints no key value", () => {
+test("CLI: exits 1, writes every row to the report, prints no key value", () => {
   const d = dir();
-  const led = freshLedger();
   const secret = "zz-cli-secret-value-456";
-  const res = spawnSync(process.execPath, [CLI, "--evidence-dir", d, "--ledger", led], {
+  const res = spawnSync(process.execPath, [CLI, "--evidence-dir", d], {
     encoding: "utf8",
     env: { ...process.env, LIVEKIT_API_SECRET: secret, GOOGLE_API_KEY: secret },
   });
@@ -325,27 +257,10 @@ test("CLI: no evidence exits 1, writes the report, prints no key value", () => {
   const report = JSON.parse(readFileSync(join(d, "preflight-report.json"), "utf8"));
   assert.equal(report.dispatch_allowed, false);
   assert.ok(!JSON.stringify(report).includes(secret));
-  assert.equal(report.rows.length, P_ROWS.length + 6);
-});
-
-test("runPreflight: a probe error yields exactly one P-10 row, FAIL, carrying the error", () => {
-  const d = dir();
-  const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), budget: goodBudget(), ledgerPath: freshLedger(), env: {}, cm: brainCm, probeSeconds: -1 });
-  const p10 = report.rows.filter((r) => r.id === "P-10");
-  assert.equal(p10.length, 1);
-  assert.equal(p10[0].status, "FAIL");
-  assert.match(p10[0].detail, /probe error/);
-  assert.equal(report.dispatch_allowed, false);
-});
-
-test("CLI: a --budget path that does not exist is refused with exit 2", () => {
-  const d = dir();
-  const res = spawnSync(process.execPath, [CLI, "--evidence-dir", d, "--ledger", freshLedger(), "--budget", join(dir(), "absent.json")], { encoding: "utf8" });
-  assert.equal(res.status, 2);
+  assert.deepEqual(report.rows.map((r) => r.id), [...P_ROWS.map((r) => r.id), "B-01", "B-02", "B-03", "B-04", "B-05"]);
 });
 
 test("CLI: relative paths are refused with exit 2", () => {
   const res = spawnSync(process.execPath, [CLI, "--evidence-dir", "relative"], { encoding: "utf8" });
   assert.equal(res.status, 2);
 });
-

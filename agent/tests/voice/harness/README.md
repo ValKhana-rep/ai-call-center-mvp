@@ -393,6 +393,13 @@ The AH protocol runs AH-01 to AH-08 through the Wren guest page and the Front De
 - **Record checks.** See [RECORD-CHECKS-AND-CLEANUP.md](RECORD-CHECKS-AND-CLEANUP.md) section 2.5 for `acc_voice_records.py ah-snapshot` (before the call and after the finalize window) and `ah-check` (per call). Exit 5 means the session expired before finalization (INCOMPLETE); exit 6 means the call never connected.
 - **Tests.** `npm test` runs the unit, portable, AH and fake-room suites. T-A12 needs S2-2 merged.
 
+## Preflight report (S2-9a)
+
+`node preflight-report.mjs --evidence-dir <absolute folder>` (or `npm run preflight -- --evidence-dir <folder>`) writes `preflight-report.json` with the rows P-01..P-14 and B-01..B-05, offline, with no network, browser or key value. **It never allows a dispatch yet:** `dispatch_allowed` is always false (`reconciliation pending (S2-9b)`), P-09 (budget) and P-11 (ledger) always FAIL, and the exit code is 1 (2 for bad input).
+
+- Live rows read `<folder>/preflight-evidence.json` (or `--evidence <file>`): `{ "P-xx": { "pass": true, "evidence": "<path relative to the folder>" } }`. The file must exist. P-13 also needs `"open_blockers": 0`.
+- P-10 writes a beep WAV and a silent control under `<folder>/p10/`, reads both back, and needs reviewer `scores` (`media` and `control` as `{ "correct": n, "total": 5 }`; media 4 or more, control below 2) plus `evidence`. The live recorder check still runs on the Hub.
+
 ## Web journeys (S3-8)
 
 The web-journey and staff-day suite (WJ-01..WJ-06) lives in `journeys/`. It drives the Helpdesk portal, the staff Desk and two guest browser contexts on Preview, with native REST only and no paid call. Its default run is an offline plan (`npm run journeys:plan`), which launches no browser. See `journeys/README.md` for the journeys, the environment key names, the guards and the exit codes.
