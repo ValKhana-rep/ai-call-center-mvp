@@ -8,3 +8,4 @@
 - `without_timing` has direct tests, and the flow ticket-context catalogue cases each start from the seeded appointment.
 - The `transcript.py` docstrings say "the codes the caller typed" (the worker holds only typed codes).
 - Comments and docs for the booking guard, the staff treatment rules and the ERPNext busy window now match the code.
+- docs/12: the Flow section says which migrate finding is expected where the pilot is enabled (`frappe/Flow` under `flow_agents_with_daemon_tools` / `flow_agents_outside_allowed_set`) and that any other agent name is real (P-125, kept as a limitation: the audit stays before the pilot step so running sessions are judged before the pilot agents are reset).
