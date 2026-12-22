@@ -378,8 +378,7 @@ jobs:
         run: |
           set -uo pipefail
           export LC_ALL=C
-          # SANITISER (lane PR 2). This function must stay byte-identical to the one in the TEMPORARY
-          # self-test step "Sanitiser self-test (lane PR 2 proof)". Newlines are stripped BEFORE tr,
+          # SANITISER (lane PR 2). Newlines are stripped BEFORE tr,
           # so jq's trailing newline never becomes "_"; an empty or null field stays "".
           sanitise_verdict() {
             SAN_FIRST="$(jq -r '.first_failure // ""' "$1" | tr -d '\n' | tr -c 'A-Za-z0-9._:-' '_' | cut -c1-80)"
@@ -402,55 +401,6 @@ jobs:
             echo "checks=${checks}"
             echo "noop=${noop}"
           } >> "${GITHUB_OUTPUT}"
-
-      # TEMPORARY proof step: remove before merge (lane PR 2). Proves the sanitiser on a GitHub runner.
-      # It runs the same sanitise_verdict text as verdict-out (keep the two identical) on three fixtures.
-      # It writes only to the log and the step summary, never to GITHUB_OUTPUT or any real output.
-      - name: Sanitiser self-test (lane PR 2 proof)
-        if: always()
-        run: |
-          set -uo pipefail
-          export LC_ALL=C
-          # SANITISER (lane PR 2). This function must stay byte-identical to the one in the TEMPORARY
-          # self-test step "Sanitiser self-test (lane PR 2 proof)". Newlines are stripped BEFORE tr,
-          # so jq's trailing newline never becomes "_"; an empty or null field stays "".
-          sanitise_verdict() {
-            SAN_FIRST="$(jq -r '.first_failure // ""' "$1" | tr -d '\n' | tr -c 'A-Za-z0-9._:-' '_' | cut -c1-80)"
-            SAN_CHECKS="$(jq -r '[.checks[]? | "\(.id)=\(.ok)"] | join(";")' "$1" | tr -d '\n' | tr -c 'A-Za-z0-9._:=;-' '_' | cut -c1-1000)"
-            SAN_NOOP="$(jq -r '.noop // ""' "$1" | tr -d '\n' | tr -c 'A-Za-z0-9._:-' '_' | cut -c1-40)"
-          }
-          fx_a="${RUNNER_TEMP}/fixture-a.json"
-          fx_b="${RUNNER_TEMP}/fixture-b.json"
-          fx_c="${RUNNER_TEMP}/fixture-c.json"
-          printf '%s\n' '{"schema":"acc-lane-verdict/1","verdict":"PASS","noop":"docs-only","first_failure":null,"checks":[]}' > "${fx_a}"
-          printf '%s\n' '{"schema":"acc-lane-verdict/1","verdict":"PASS","first_failure":null,"checks":[{"id":"booking.committed","ok":true},{"id":"event.duration","ok":true}]}' > "${fx_b}"
-          printf '%s\n' '{"schema":"acc-lane-verdict/1","verdict":"FAIL","first_failure":"appointment.count","checks":[{"id":"appointment.count","ok":false}]}' > "${fx_c}"
-          fails=""
-          expect() {
-            if [ "$2" != "$3" ]; then
-              fails="${fails} $1"
-              echo "MISMATCH $1: got [$2] want [$3]"
-            fi
-          }
-          show() {
-            v="$(jq -r '.verdict // ""' "$2")"
-            sanitise_verdict "$2"
-            line="fixture=$1 verdict=[${v}] noop=[${SAN_NOOP}] first_failure=[${SAN_FIRST}] checks=[${SAN_CHECKS}]"
-            echo "${line}"
-            echo "- \`${line}\`" >> "${GITHUB_STEP_SUMMARY}"
-          }
-          show a "${fx_a}"
-          expect "a.noop" "${SAN_NOOP}" "docs-only"
-          show b "${fx_b}"
-          expect "b.first_failure" "${SAN_FIRST}" ""
-          expect "b.checks" "${SAN_CHECKS}" "booking.committed=true;event.duration=true"
-          show c "${fx_c}"
-          expect "c.first_failure" "${SAN_FIRST}" "appointment.count"
-          if [ -n "${fails}" ]; then
-            echo "Sanitiser self-test FAILED:${fails}" >> "${GITHUB_STEP_SUMMARY}"
-            exit 1
-          fi
-          echo "Sanitiser self-test passed (3 fixtures)." >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Write the lane verdict to the step summary (a missing or non-PASS verdict fails)
         if: always()
@@ -502,7 +452,7 @@ jobs:
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
       LANE_RESULT: ${{ needs.acc-lane.result }}
       LANE_VERDICT: ${{ needs.acc-lane.outputs.verdict }}
       LANE_FIRST_FAILURE: ${{ needs.acc-lane.outputs.first_failure }}
