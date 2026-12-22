@@ -162,8 +162,7 @@ class CallbackDetailsFixtures:
 
 	def drop_event_deliveries(self) -> None:
 		"""Removes the AI Event Delivery rows (and their audit rows) that staff actions on these tickets emit, as
-		test_s3_11_staff_loop.py does."""
-		frappe.db.rollback()  # the fresh snapshot TicketResidue.cleanup starts with
+		test_s3_11_staff_loop.py does. Part of :meth:`clean_side_effects`: it does not commit by itself."""
 		tickets = tuple(str(name) for name in self.tickets.tickets) or ("",)
 		events = tuple(
 			frappe.get_all(
@@ -177,7 +176,6 @@ class CallbackDetailsFixtures:
 			("AI Event Delivery", events),
 		)
 		frappe.db.sql("DELETE FROM `tabAI Event Delivery` WHERE name IN %s", (events,))
-		frappe.db.commit()
 
 	def clean_side_effects(self) -> None:
 		"""Every row the S1-4c G1 tests write that the existing residue cleanups do not remove, so the merge-queue
@@ -185,8 +183,14 @@ class CallbackDetailsFixtures:
 
 		Registered AFTER ``TicketResidue.cleanup``, so it runs BEFORE it (LIFO) while the ticket names are still known.
 		Every delete is limited to what this test created: this run's start time, or these tickets, or the test's own
-		users. The tests run one at a time, so a start time is a safe lower bound."""
-		frappe.db.rollback()
+		users. The tests run one at a time, so a start time is a safe lower bound.
+
+		The whole cleanup is ONE transaction, retried from a fresh snapshot on a snapshot conflict: MariaDB 1020 ("Record
+		has changed since last read", Frappe ``QueryDeadlockError``) arrives when an AI Event Delivery worker writes the
+		same rows between this transaction's read and its delete. See :func:`retry_cleanup`."""
+		retry_cleanup(self._clean_side_effects_once)
+
+	def _clean_side_effects_once(self) -> None:
 		frappe.set_user("Administrator")
 		self.drop_event_deliveries()
 		since = self.started_at
@@ -225,4 +229,23 @@ class CallbackDetailsFixtures:
 			"DELETE FROM `tabVersion` WHERE ref_doctype = %s AND docname IN %s",
 			(TICKET, tickets),
 		)
-		frappe.db.commit()
+
+
+CLEANUP_ATTEMPTS = 3
+
+
+def retry_cleanup(step) -> None:
+	"""Runs one cleanup transaction ``step``: rollback first (a fresh snapshot), commit at the end. On a snapshot
+	conflict (``QueryDeadlockError``: MariaDB 1020 or 1213) it rolls back and runs the whole step again from a fresh
+	snapshot, at most :data:`CLEANUP_ATTEMPTS` times, then lets the error propagate. Other errors are not caught. No
+	sleep: a fresh read view is what the conflict needs, and the concurrent writer has already committed."""
+	for attempt in range(1, CLEANUP_ATTEMPTS + 1):
+		frappe.db.rollback()
+		try:
+			step()
+			frappe.db.commit()
+			return
+		except frappe.QueryDeadlockError:
+			frappe.db.rollback()
+			if attempt == CLEANUP_ATTEMPTS:
+				raise
