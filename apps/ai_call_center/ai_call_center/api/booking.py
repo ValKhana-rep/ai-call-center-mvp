@@ -261,6 +261,7 @@ def _prepare(
 	booking.check_version(doc, str(expected_version))
 	if action == "cancel":
 		return booking.proposed_cancel(doc), booking.summary(action, booking.current_slot(doc))
+	booking.require_ai_booking(doc)
 	slot = booking.resolve_slot(str(slot_id))
 	before = booking.current_slot(doc)
 	if slot.start == before.start and slot.service.code == before.service.code:
@@ -548,6 +549,7 @@ def reschedule(
 			booking.require_open(doc)
 			booking.require_future(doc)
 			booking.check_version(doc, expected_version)
+			booking.require_ai_booking(doc)
 			slot = booking.resolve_slot(new_slot_id)
 			before = booking.current_slot(doc)
 			if slot.start == before.start and slot.service.code == before.service.code:
