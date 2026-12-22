@@ -1050,7 +1050,7 @@ class TestVerificationRedaction(VerificationTestCase):
 
 		# (3) The test inbox fails after the code was read.
 		tester = self.residue.user("inbox", ["AI Test Inbox"])
-		challenge = self.challenge(session, self.email)
+		self.challenge(session, self.email)
 		read_codes: list[str] = []
 		original_pop = verification._outbox_pop
 
