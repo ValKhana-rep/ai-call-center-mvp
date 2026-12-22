@@ -19,6 +19,7 @@ import frappe
 from frappe.utils import add_days, get_datetime, getdate
 
 from ai_call_center import booking, mis, service_catalogue
+from ai_call_center.api import ticket as ticket_api
 from ai_call_center.boundary import InvalidRequest
 from ai_call_center.tests.support import Response, events_for, http, unique
 from ai_call_center.tests.test_book03_3_tools import REASON, BookingToolsTestCase
@@ -347,7 +348,10 @@ class TestRequestBlock(BookingToolsTestCase):
 		self.addCleanup(self.remove_ticket, last.message["data"]["ticket_id"])
 		late = self.create(session, self.body(self.dining(day, hour=22, minute=31)))
 		self.assertEqual(late.status, 400, late.body)
-		self.assertIn("outside_outlet_hours", str(late.body))
+		# The 400 body names no reason (boundary); the reason is checked on the parser itself.
+		with self.assertRaises(InvalidRequest) as refused:
+			ticket_api._dining(self.dining(day, hour=22, minute=31))
+		self.assertEqual(refused.exception.reason, "outside_outlet_hours")
 
 	def test_invalid_dining_blocks_are_400(self) -> None:
 		day = next(self.slots).date()
