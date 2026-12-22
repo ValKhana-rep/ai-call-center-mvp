@@ -4,6 +4,7 @@ finalization path (the call log end). A failure of the flag never stops the log 
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,6 +14,7 @@ from receptionist.keepalive import SilenceKeepalive
 from receptionist.session_runtime import HANDOFF_UNCONFIRMED_TEXT
 from tests.contract_fake import FakeSite
 from tests.handoff_support import END, END_LOG, Harness, handoff_call
+from tests.test_handoff import done
 from tests.test_review_round2 import paused_completion
 
 
@@ -35,7 +37,9 @@ class Idle:
         return None
 
 
-def real_shutdown(h: Harness, *, disconnected: bool = False) -> CallShutdown:
+def real_shutdown(
+    h: Harness, *, disconnected: bool = False, transcript: Any = None
+) -> CallShutdown:
     """agent.py's CallShutdown with the real call log, handoff and runtime. Only the steps these
     tests do not exercise (supervisor, usage, transcript, lifecycle, clients) are stubs."""
     idle = Idle()
@@ -52,7 +56,7 @@ def real_shutdown(h: Harness, *, disconnected: bool = False) -> CallShutdown:
         handoff=lambda: h.handoff,
         endpoint=lambda: None,
         silence=SilenceKeepalive(),
-        transcript=idle,
+        transcript=transcript if transcript is not None else idle,
         call_log=h.call.writer,
     )
 
@@ -109,3 +113,41 @@ async def test_a_failing_flag_neither_stops_the_log_nor_end_session(
 
 def count_paths(site: FakeSite, path: str) -> int:
     return [r.path for r in site.requests].count(path)
+
+
+async def test_a_completion_that_commits_during_the_transcript_write_is_not_flagged(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    # S1-4c PR C review R2-2: the flag is set right before the summary is frozen, so a completion
+    # that commits while the shutdown is still writing the transcript is reported as transferred.
+    async with handoff_call(
+        site, credential, trusted_credential, close_on_transfer=False
+    ) as h:
+        gated, _pub = await paused_completion(h, site)
+
+        class SlowTranscript:
+            async def store_at_shutdown(self) -> None:
+                gated.gate.set()  # the reply arrives during the transcript write
+                await done(h)  # the completion commits: the handoff is transferred
+
+        await real_shutdown(h, transcript=SlowTranscript())()
+        assert h.handoff.transferred
+    summary = logged_summary(site)
+    assert "Handoff: transferred." in summary
+    assert HANDOFF_UNCONFIRMED_TEXT not in summary
+
+
+async def test_a_completion_still_uncertain_at_the_freeze_is_flagged(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(
+        site, credential, trusted_credential, close_on_transfer=False
+    ) as h:
+        await paused_completion(h, site)
+
+        class SlowTranscript:
+            async def store_at_shutdown(self) -> None:
+                await asyncio.sleep(0)  # the completion is still in flight at the freeze
+
+        await real_shutdown(h, transcript=SlowTranscript())()
+    assert HANDOFF_UNCONFIRMED_TEXT in logged_summary(site)
