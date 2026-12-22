@@ -8,7 +8,8 @@
 // Tolerance T (TOLERANCE_S = 3 s, inside the register's 2-5 s band). It is used for: the largest allowed
 // start-to-end clock drift, the largest allowed round trip, and the margin inside which a harness-vs-server
 // ordering is INCONCLUSIVE (which the checker treats as FAIL). The spoken "yes" to confirm click gap is at least
-// 3 x T = 9 s, enforced by the harness before the click (min_gap_from in the scenario).
+// 3 x T = 9 s (min_gap_from in a scenario). No ui: wren scenario sets it at present, so the harness does not
+// enforce it in AH runs and the ordering dry run does not exercise it (backlog P-146).
 
 export const TOLERANCE_S = 3;
 export const TOLERANCE_MS = TOLERANCE_S * 1000;
