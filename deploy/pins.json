@@ -13,9 +13,9 @@
     {
       "name": "erpnext",
       "url": "https://github.com/frappe/erpnext",
-      "ref": "v16.63.0",
-      "version": "16.63.0",
-      "commit_sha": "316a03a7b660b672b40f23c75c920128a924669e",
+      "ref": "v16.64.0",
+      "version": "16.64.0",
+      "commit_sha": "d22758970c61af330a666f1e2720eb8ed78750c4",
       "license": "GPL-3.0"
     },
     {
