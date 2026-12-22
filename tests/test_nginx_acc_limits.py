@@ -31,9 +31,7 @@ def _text() -> str:
 
 def _map(variable: str, source: str) -> str:
     body = {m.group(2): m.group(3) for m in MAP.finditer(_text())}[variable]
-    entries: list[tuple[str, str]] = [
-        (k.strip('"'), v.strip('"')) for k, v in ENTRY.findall(body)
-    ]
+    entries: list[tuple[str, str]] = [(k.strip('"'), v.strip('"')) for k, v in ENTRY.findall(body)]
     default = dict(entries)["default"]
     for key, value in entries:
         if key != "default" and not key.startswith("~") and key.lower() == source.lower():
