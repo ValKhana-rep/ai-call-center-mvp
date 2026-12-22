@@ -8,8 +8,8 @@ The test never skips. A missing environment variable, an unreadable credential o
 is a FAIL. The verdict file is written from a finally block whenever its path is set. It holds no
 timestamps, record names or credentials, so the same outcome gives the same bytes.
 
-Since BL-01 the lane cannot enter the verification code (see _enter_code), so the checks that need
-a verified caller are recorded as not_run with the reason. A PASS does not cover them.
+The verification code is read from the simulated test inbox (BL-01) by the person the job creates
+for it, and typed on the code entry. The code is never written to the verdict or the output.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import json
 import os
 import stat
 import uuid
-import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -56,11 +55,15 @@ SERVICE = "sunrise-sound-bath"
 RECEPTIONIST = "receptionist"
 TRUSTED = "trusted_runtime"
 ADMIN = "administrator"
-# The principal names the Frappe side seeds (seed/02_user.json); Administrator reads back only.
+INBOX = "test_inbox"
+INBOX_LIST = "/api/method/ai_call_center.api.verification.list_test_messages"
+# The seeded principal names (seed/02_user.json); Administrator reads back only. The inbox person
+# (role AI Test Inbox only) is created by the job on its own disposable site, never by a seed.
 PRINCIPALS = {
     RECEPTIONIST: "ai-receptionist",
     TRUSTED: "ai-trusted-runtime",
     ADMIN: "Administrator",
+    INBOX: "lane.inbox@example.test",
 }
 
 # Every check the verdict must contain and pass. A run that stops early is FAIL (incomplete).
@@ -74,26 +77,14 @@ REQUIRED_CHECKS = (
     "event.duration",
     "find.slot_found",
     "find.timezone",
+    "inbox.admin_refused",
+    "inbox.ai_refused",
     "propose.committed",
     "seed.contact",
     "seed.time_zone",
     "session.count",
     "session.started",
     "verify.entered",
-)
-
-# These need a verified caller. When the code cannot be read they are recorded as not run.
-NOT_RUN = "not_run"
-NOT_RUN_REASON = "verification code read needs a test-inbox identity, parked by the owner"
-NEEDS_VERIFIED = (
-    "verify.entered",
-    "propose.committed",
-    "booking.committed",
-    "book.retry_same_key",
-    "appointment.count",
-    "appointment.status",
-    "appointment.operation",
-    "event.duration",
 )
 
 # Caller turns. The FakeLLM answers a turn only when its text matches one of these exactly.
@@ -109,7 +100,7 @@ class LaneEnvError(RuntimeError):
 
 @dataclass
 class Ledger:
-    """The verdict's checks. Each check carries only ids, booleans (or not_run) and counts."""
+    """The verdict's checks. Each check carries only ids, booleans and counts."""
 
     checks: list[dict[str, Any]] = field(default_factory=list)
     first_failure: str | None = None
@@ -122,16 +113,12 @@ class Ledger:
     def fail(self, check_id: str, observed: str) -> None:
         self.check(check_id, False, "no error", observed)
 
-    def not_run(self, check_id: str, reason: str) -> None:
-        """Neither passed nor failed: `ok` is the string not_run, so the summary table shows it."""
-        self.checks.append({"id": check_id, "ok": NOT_RUN, "expected": NOT_RUN, "observed": reason})
-
     def _complete(self) -> bool:
         return set(REQUIRED_CHECKS) <= {str(c["id"]) for c in self.checks}
 
     @property
     def verdict(self) -> str:
-        passed = all(c["ok"] is True or c["ok"] == NOT_RUN for c in self.checks)
+        passed = all(c["ok"] is True for c in self.checks)
         return "PASS" if passed and self._complete() and self.first_failure is None else "FAIL"
 
     def document(self) -> dict[str, Any]:
@@ -353,24 +340,60 @@ async def _check_seed(ledger: Ledger, admin: _Admin) -> None:
     ledger.check("seed.time_zone", zone == BUSINESS_TZ, BUSINESS_TZ, str(zone))
 
 
-def _enter_code() -> str | None:
-    """The verification entry result, or None when the lane cannot read the code.
+class _Inbox:
+    """The simulated test inbox (BL-01) on the job's own site, as the lane's inbox person."""
 
-    It cannot (BL-01): the code is only in the simulated test inbox, which serves a person holding
-    AI Test Inbox and refuses Administrator and the AI principals. No identity the lane holds has
-    that right. Parked by the owner: the lane adds no role, credential or other read path."""
-    return None
+    def __init__(
+        self,
+        http: httpx2.AsyncClient,
+        admin: _Admin,
+        creds: dict[str, ApiCredential],
+        ref: str,
+    ) -> None:
+        self._http = http
+        self._admin = admin
+        self._creds = creds
+        self._ref = ref
+
+    async def _list(self, role: str) -> httpx2.Response:
+        headers = {"Authorization": self._creds[role].authorization()}
+        return await self._http.post(INBOX_LIST, json={}, headers=headers)
+
+    async def check_refusals(self, ledger: Ledger) -> None:
+        """Administrator and the AI receptionist are refused. Only the status is recorded."""
+        for check_id, role in (("inbox.admin_refused", ADMIN), ("inbox.ai_refused", RECEPTIONIST)):
+            status = (await self._list(role)).status_code
+            ledger.check(check_id, status == 403, "HTTP 403", f"HTTP {status}")
+
+    async def code(self) -> Secret | None:
+        """The code of the challenge this lane started, or None when it cannot be read. No error
+        text or response body leaves this method, so the code cannot reach the output."""
+        try:
+            sessions = await self._admin.rows(
+                "AI Session", [["external_session_ref", "=", self._ref]], ["name"]
+            )
+            challenges = await self._admin.rows(
+                "AI Verification Challenge", [["session", "=", sessions[0]["name"]]], ["name"]
+            )
+            started = {row["name"] for row in challenges}
+            response = await self._list(INBOX)
+            response.raise_for_status()
+            messages = response.json()["message"]["data"]["messages"]
+            codes = [m["code"] for m in messages if m["challenge_id"] in started]
+            return Secret(codes[0]) if len(codes) == 1 else None
+        except Exception:
+            return None
 
 
 async def _converse(
     ledger: Ledger,
     call: _Call,
     transport: FaultOnceTransport,
+    inbox: _Inbox,
     day: str,
 ) -> _Booked | None:
     """Verify the caller, find a slot, propose it, confirm it on the trusted screen, and book.
-    Returns the booked slot, or None once a check has failed. Without the code it stops after
-    finding a slot (availability is open to an unverified caller)."""
+    Returns the booked slot, or None once a check has failed."""
     started = await call.runtime.start()
     ledger.check("session.started", started, "true", str(started).lower())
     if not started:
@@ -383,17 +406,16 @@ async def _converse(
     async with AgentSession(llm=llm) as session:
         await session.start(agent)
         await say(session, T_VERIFY)
-        entered = _enter_code()
-        if entered is None:
-            for check_id in NEEDS_VERIFIED:
-                ledger.not_run(check_id, NOT_RUN_REASON)
-            warnings.warn(
-                f"ACC lane: {', '.join(NEEDS_VERIFIED)} not run: {NOT_RUN_REASON}", stacklevel=1
-            )
-        else:
-            ledger.check("verify.entered", entered == "verified", "verified", entered)
-            if entered != "verified":
-                return None
+        await inbox.check_refusals(ledger)
+        entry = agent.verification_entry
+        code = await inbox.code()
+        if entry is None or code is None:
+            ledger.check("verify.entered", False, "verified", "code could not be read")
+            return None
+        verified = await entry.submit(code.reveal()) == "verified"
+        ledger.check("verify.entered", verified, "verified", "verified" if verified else "refused")
+        if not verified:
+            return None
 
         await say(session, T_FIND)
         found = _tool_output(session, "find_slots")
@@ -409,7 +431,7 @@ async def _converse(
         )
         zone = data.get("timezone")
         ledger.check("find.timezone", zone == BUSINESS_TZ, BUSINESS_TZ, str(zone))
-        if not slots or entered is None:
+        if not slots:
             return None
         first = slots[0]
         slot_id = str(first["slot_id"])
@@ -531,10 +553,11 @@ async def _run(ledger: Ledger, env: LaneEnv, creds: dict[str, ApiCredential]) ->
         ) as http:
             admin = _Admin(http, creds[ADMIN])
             await _check_seed(ledger, admin)
+            inbox = _Inbox(http, admin, creds, ref)
             async with _open_call(
                 env.frappe_url, creds[RECEPTIONIST], creds[TRUSTED], transport, ref
             ) as call:
-                booked = await _converse(ledger, call, transport, day)
+                booked = await _converse(ledger, call, transport, inbox, day)
             # The runtime closed on exit above, so the call log exists before the read-back.
             if booked is not None:
                 await _check_records(ledger, admin, booked)

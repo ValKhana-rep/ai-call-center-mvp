@@ -9,6 +9,6 @@ says what the lane drives and what it checks. Status meanings:
 
 | File | Status | Notes |
 | --- | --- | --- |
-| `spa-booking.md` | partly driven | AH-04: find and read-back of the call. Verify, propose, book are `not_run` (BL-01). |
-| `caller-verification.md` | partly driven | Only the challenge is started; code entry is `not_run`. |
+| `spa-booking.md` | proven | AH-04: verify, find, propose, confirm, book, read-back. Lane-owned checks only. |
+| `caller-verification.md` | partly driven | Only the verified path of AH-04 is driven. Other cases are not driven yet. |
 | `dining-request-ticket.md` | not driven yet | The current lane does not exercise `request_table` or full `ah-check`. |
