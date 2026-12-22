@@ -255,8 +255,9 @@ def _redact(
 def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
     """Redact one piece of speech, in the transcripts.md section 5 order.
 
-    The exact issued codes come first, then e-mail, secret, token, booking, card (Luhn checked),
-    digit runs and spoken digit runs. Returns the text and the non-zero count of each kind. Pure:
+    The exact codes the caller typed come first, then e-mail, secret, token, booking, card
+    (Luhn checked), digit runs and spoken digit runs. Returns the text and the non-zero count of
+    each kind. Pure:
     nothing is logged.
     """
     redacted, counts, _ = _redact(text, codes)
@@ -354,12 +355,12 @@ def redact_across(
     """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
 
     Every view (a list of turn positions) is matched with the ``rules`` ("code", "card", "number":
-    the issued codes, the Luhn-valid cards, the digit and spoken digit runs) on the original texts,
-    before anything is masked. A turn that has such a range also takes everything ``redact_text``
-    masks in the original turn (``_redact``): replacing only the range could leave the rest of an
-    e-mail, secret or token unmatched and readable. In each turn the overlapping and adjacent
-    ranges of all matches are merged and replaced once. Matches that share a merged range are one
-    run: it is counted once, with the kind that ranks highest. Pure.
+    the codes the caller typed, the Luhn-valid cards, the digit and spoken digit runs) on the
+    original texts, before anything is masked. A turn that has such a range also takes everything
+    ``redact_text`` masks in the original turn (``_redact``): replacing only the range could leave
+    the rest of an e-mail, secret or token unmatched and readable. In each turn the overlapping and
+    adjacent ranges of all matches are merged and replaced once. Matches that share a merged range
+    are one run: it is counted once, with the kind that ranks highest. Pure.
     """
     matches = [match for view in views for match in _view_matches(texts, view, codes, rules)]
     ranges: list[list[tuple[int, int, int]]] = [[] for _ in texts]

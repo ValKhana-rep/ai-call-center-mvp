@@ -166,6 +166,7 @@ def closing_time(start: datetime.datetime) -> datetime.datetime | None:
 
 def reported_code(ai_code: str | None, staff_code: str | None) -> str | None:
 	"""The treatment a read names: the AI code as stored, else the staff's catalogue code; "other" and blank are null."""
+	# Checked at read time on purpose: a staff code retired from the catalogue later reads as null.
 	return ai_code or (staff_code if staff_code in service_catalogue.BY_CODE else None)
 
 
