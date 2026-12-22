@@ -9,7 +9,7 @@ from typing import Any
 
 from receptionist.config import ApiCredential
 from tests.contract_fake import FakeSite
-from tests.handoff_support import REQUEST_GRANT, STAFF_USER, add_staff, staff_post
+from tests.handoff_support import REQUEST_GRANT, STAFF_USER, add_staff, request_grant, staff_post
 from tests.session_support import Call, open_call
 
 LIVE = "calls.set_call_live"
@@ -163,3 +163,38 @@ async def test_request_grant_needs_a_live_escalation_and_a_clear_takes_it_away(
         assert (validated.status, validated.code) == ("rejected", "policy_refused")
         after = await staff_post(site, STAFF_USER, REQUEST_GRANT, body)
         assert (after["status"], after["code"]) == ("rejected", "conflict")
+
+
+async def test_a_late_activation_after_a_committed_clear_is_closed_and_not_live(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential, ref=REF_A) as call:
+        ticket = (await escalate_warm(call))["ticket_id"]
+        await set_live(call, ticket, 1)  # the one committed activation: one ping
+        cleared = await set_clear(call, ticket, 1)
+        late = await set_live(call, ticket, 1, key=f"live-{REF_A}-1-on-late")
+    assert cleared.status == "committed" and cleared.data["changed"] is True
+    assert late.status == "committed"
+    assert late.data["changed"] is False
+    assert late.data["reason"] == "escalation_closed"
+    assert site.pings == [{"ticket_id": ticket, "n": 1, "epoch": 7}]  # no second ping
+    (stored,) = [t for t in site.tickets if t.ticket_id == ticket]
+    assert stored.acc_call_live is False
+
+
+async def test_complete_after_the_clear_is_policy_refused(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    add_staff(site, STAFF_USER)
+    async with open_call(site, credential, trusted_credential, ref=REF_A) as call:
+        ticket = (await escalate_warm(call))["ticket_id"]
+        token = await request_grant(site, ticket)  # live for n=1, then a grant
+        await set_clear(call, ticket, 1)
+        completed = await call.trusted.call(
+            "handoff.complete",
+            {"handoff_token": token, "participant_identity": STAFF_USER},
+            idempotency_key="complete-after-clear",
+        )
+    assert (completed.status, completed.code) == ("rejected", "policy_refused")
+    (stored,) = [t for t in site.tickets if t.ticket_id == ticket]
+    assert stored.handoff_status != "transferred"

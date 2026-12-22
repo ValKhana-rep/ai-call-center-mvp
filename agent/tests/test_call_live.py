@@ -382,7 +382,7 @@ def _activated(escalations: EscalationMap, ticket: str = TICKET, n: int = 1) -> 
     escalations.record(ticket, n)
     entry = escalations.current()
     assert entry is not None
-    entry.live_on = True
+    entry.sent = entry.live_on = True  # an activation was sent and committed
 
 
 async def test_the_clear_is_retried_by_the_finalizer_with_the_same_key() -> None:
@@ -484,3 +484,120 @@ async def test_a_hanging_activation_does_not_block_the_queue() -> None:
     assert later is not None
     hang.set()
     await settle()
+
+
+# --- fix round 1: the in-flight activation, the stale entry and the closed entry ---------------
+
+OFF_COMMITTED = outcome("committed", changed=True, live=False, n=1)
+
+
+class LiveOnHangs:
+    """The activation (``live`` true) is held until ``release`` is set; every other call (the clear)
+    answers at once. Each call is recorded as (method, params, key)."""
+
+    def __init__(self, release: asyncio.Event) -> None:
+        self.release = release
+        self.calls: list[tuple[str, dict[str, Any], str | None]] = []
+
+    async def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        idempotency_key: str | None = None,
+        max_attempts: int | None = None,
+    ) -> CallOutcome:
+        self.calls.append((method, dict(params or {}), idempotency_key))
+        if params is not None and params.get("live") is True:
+            await self.release.wait()
+            return COMMITTED
+        return OFF_COMMITTED
+
+
+async def test_a_clear_while_the_activation_is_unanswered_sends_the_off_key() -> None:
+    release = asyncio.Event()
+    trusted = LiveOnHangs(release)
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    ports = FakePorts()
+    effects = build(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audit=ports.audit
+    )
+    await effects[SET_HEAD](SET_HEAD)
+    await until(lambda: len(trusted.calls) == 1)  # the -on is sent and not answered
+    await effects[CLEAR_HEAD](CLEAR_HEAD)
+    assert [key for _m, _p, key in trusted.calls] == [
+        f"live-{CALL_KEY}-1-on",
+        f"live-{CALL_KEY}-1-off",
+    ]
+    (entry,) = escalations.entries()
+    assert entry.live_off is True
+    release.set()  # the late committed -on answer reopens nothing: no further call
+    await asyncio.sleep(0.02)
+    assert len(trusted.calls) == 2
+    assert entry.live_off is True
+
+
+async def test_a_clear_during_the_metadata_wait_sends_no_on_and_no_off() -> None:
+    ports = SlowWrite()  # the T10 epoch is not written yet
+    sup = _supervisor(ports)
+    escalations = EscalationMap()
+    trusted = Scripted(COMMITTED)
+    ports.handlers = build(
+        trusted=trusted, supervisor=sup, escalations=escalations, audit=ports.audit
+    )
+    await _connected(sup, ports)
+    await SupervisorEscalationGate(sup, ports, escalations).escalated(TICKET, 1, 2)
+    await settle()
+    await ports.handlers[CLEAR_HEAD](CLEAR_HEAD)  # the call ends before the epoch is written
+    ports.gate.set()
+    await settle()
+    assert trusted.calls == []  # never an -on, and nothing was sent, so no -off either
+
+
+async def test_an_activation_whose_entry_is_closed_stops_retrying() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    # The -on answers pending (a retry is due); the clear's -off then commits.
+    trusted = Scripted(outcome("pending"), OFF_COMMITTED)
+    ports = FakePorts()
+    effects = build(
+        trusted=trusted,
+        supervisor=StubSupervisor(),
+        escalations=escalations,
+        audit=ports.audit,
+        retry_ms=(40, 40),
+    )
+    await effects[SET_HEAD](SET_HEAD)
+    await until(lambda: len(trusted.calls) == 1)
+    await effects[CLEAR_HEAD](CLEAR_HEAD)  # the entry is closed during the retry pause
+    await asyncio.sleep(0.09)  # past the pause: no further -on is sent
+    assert [key for _m, _p, key in trusted.calls] == [
+        f"live-{CALL_KEY}-1-on",
+        f"live-{CALL_KEY}-1-off",
+    ]
+
+
+async def test_a_malformed_n_after_a_valid_one_forgets_the_first_entry() -> None:
+    ports = Wired()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    escalations = EscalationMap()
+    trusted = Scripted(COMMITTED)
+    ports.handlers = build(
+        trusted=trusted, supervisor=sup, escalations=escalations, audit=ports.audit
+    )
+    gate = SupervisorEscalationGate(sup, ports, escalations)
+    await gate.escalated(TICKET, 1, 2)
+    await settle()
+    assert [key for _m, _p, key in trusted.calls] == [f"live-{CALL_KEY}-1-on"]
+    await gate.escalated(TICKET, None, 1)  # a second escalation with no trusted n
+    await settle()
+    assert escalations.current() is None
+    ports.audits.clear()
+    await ports.handlers[SET_HEAD](SET_HEAD)  # T10 must not re-activate the first entry
+    await settle()
+    assert len(trusted.calls) == 1
+    assert ports.audits == ["call_live.no_escalation"]
+    await ports.handlers[CLEAR_HEAD](CLEAR_HEAD)  # the first entry is still cleared
+    assert trusted.calls[-1][2] == f"live-{CALL_KEY}-1-off"
