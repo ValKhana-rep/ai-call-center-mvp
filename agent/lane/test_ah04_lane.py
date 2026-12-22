@@ -124,9 +124,7 @@ class Ledger:
 
     def not_run(self, check_id: str, reason: str) -> None:
         """Neither passed nor failed: `ok` is the string not_run, so the summary table shows it."""
-        self.checks.append(
-            {"id": check_id, "ok": NOT_RUN, "expected": NOT_RUN, "observed": reason}
-        )
+        self.checks.append({"id": check_id, "ok": NOT_RUN, "expected": NOT_RUN, "observed": reason})
 
     def _complete(self) -> bool:
         return set(REQUIRED_CHECKS) <= {str(c["id"]) for c in self.checks}
