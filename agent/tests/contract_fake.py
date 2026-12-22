@@ -1528,6 +1528,111 @@ def _mark_unanswered(call: Call) -> Result:
     return Result("committed", {"ticket_id": ticket.ticket_id, "changed": True})
 
 
+# --- S1-4c PR C: `calls.start_call_log` and `calls.end_call_log` (call-logs.md sections 3-4) -----
+
+
+def _call_key_check(call: Call, verb: str, state: FakeSessionState) -> None:
+    """`api/call_logs.py` `_require_idempotency`: the key is the call's own form, `<verb>-<ck>`."""
+    if call.idempotency_key != f"{verb}-{state.external_session_ref or ''}":
+        site = call.site
+        site.denials.append((f"calls.{verb}_call_log", "idempotency_key_mismatch"))
+        raise Refusal("invalid_request")  # InvalidRequest: the reason is in the body only
+
+
+def _start_call_log(call: Call) -> Result:
+    """`calls.start_call_log`: both rows at connect (`In Progress`); `call_already_logged` once
+    either row exists (`write_start`)."""
+    site, fields = call.site, call.fields
+    state = _session(call)
+    assert call.session_name is not None
+    _call_key_check(call, "start", state)
+    if call.session_name in site.call_logs:
+        site.denials.append(("calls.start_call_log", "call_already_logged"))
+        raise Refusal("policy_refused")
+    started = fields["started_at"]
+    log = FakeCallLog(
+        call_log_id=f"{CALL_ID_PREFIX}{call.session_name}",
+        session=call.session_name,
+        principal=call.principal.user,
+        direction=fields["direction"],
+        started_at=started,
+        ended_at=started,
+        summary="",
+        ticket_id=None,
+        outcome="",
+        contact=state.contact if state.verified else None,
+        status="In Progress",
+    )
+    site.call_logs[call.session_name] = log
+    site.writes += 1
+    return Result(
+        "committed",
+        {"call_log_id": log.call_log_id, "crm_call_log_id": f"AI-CRM-CALL-{call.session_name}"},
+    )
+
+
+def _end_call_log(call: Call) -> Result:
+    """`calls.end_call_log`: finalises the rows once (`write_end`). Refusals are checked before any
+    write, and the fake rolls a refused call back, so the same key may carry another body."""
+    site, fields = call.site, call.fields
+    state = _session(call)
+    assert call.session_name is not None
+    _call_key_check(call, "end", state)
+    log = site.call_logs.get(call.session_name)
+    if log is not None and log.status != "In Progress":
+        site.denials.append(("calls.end_call_log", "call_already_ended"))
+        raise Refusal("policy_refused")
+    ended = fields["ended_at"]
+    connect = log.started_at if log is not None else fields["started_at"]
+    if ended < connect or ended - connect > MAX_CALL:
+        raise Refusal("invalid_request")  # invalid_interval
+    if ended > site.now + FUTURE_SKEW:
+        raise Refusal("invalid_request")  # ended_at_in_future
+    staff = fields["staff_user"]
+    if staff is not None and not any(
+        g.session == call.session_name and g.staff_user == staff and g.status == "consumed"
+        for g in site.grants.values()
+    ):
+        site.denials.append(("calls.end_call_log", "receiver_not_admitted"))
+        raise Refusal("policy_refused")
+    ticket_id = fields["ticket_id"]
+    if ticket_id is not None and not any(
+        t.ticket_id == ticket_id and t.session == call.session_name for t in site.tickets
+    ):
+        site.denials.append(("calls.end_call_log", "ticket_out_of_scope"))
+        raise Refusal("policy_refused")
+    if log is None:  # a lost start is repaired by the end (started_at)
+        log = FakeCallLog(
+            call_log_id=f"{CALL_ID_PREFIX}{call.session_name}",
+            session=call.session_name,
+            principal=call.principal.user,
+            direction="inbound",
+            started_at=connect,
+            ended_at=ended,
+            summary="",
+            ticket_id=None,
+            outcome="",
+            contact=state.contact if state.verified else None,
+            status="In Progress",
+        )
+        site.call_logs[call.session_name] = log
+    log.ended_at = ended
+    log.status = fields["status"]
+    log.summary = fields["summary"]
+    log.outcome = fields["outcome"]
+    log.ticket_id = ticket_id
+    log.receiver = staff
+    site.writes += 1
+    return Result(
+        "committed",
+        {
+            "call_log_id": log.call_log_id,
+            "crm_call_log_id": f"AI-CRM-CALL-{call.session_name}",
+            "status": log.status,
+        },
+    )
+
+
 def _not_yet_implemented(call: Call) -> Result:
     """The S1-9 / S1-7 rows that a later slice (PR B, PR C) lands; no worker code calls them yet."""
     raise AssertionError("not implemented before its slice")
@@ -1611,6 +1716,8 @@ class FakeCallLog:
     ticket_id: str | None
     outcome: str
     contact: str | None  # the session's verified Contact (never from the request)
+    status: str = "Completed"  # `In Progress` from calls.start_call_log until calls.end_call_log
+    receiver: str | None = None  # the staff user of a consumed grant (calls.end_call_log only)
 
 
 def timestamp_field() -> FakeField:
@@ -2307,8 +2414,7 @@ METHODS: dict[str, FakeMethod] = {
         _request_grant,
         session=UNBOUND,
     ),
-    # S1-4c rows (docs/12 §2.1; desk-methods.md §1-§4). `calls.set_call_live` lands here (PR A); the
-    # other five are registered so the client publishes them, and their handlers wait for PR B / C.
+    # S1-4c rows (docs/12 §2.1; desk-methods.md §1-§4). The call log pair lands here (PR C).
     "ai_call_center.api.calls.set_call_live": FakeMethod(
         "POST",
         (AI_TRUSTED_RUNTIME,),
@@ -2325,8 +2431,8 @@ METHODS: dict[str, FakeMethod] = {
     "ai_call_center.api.calls.start_call_log": FakeMethod(
         "POST",
         (AI_TRUSTED_RUNTIME,),
-        {"direction": choice("inbound"), "started_at": text(1, 64)},
-        _not_yet_implemented,
+        {"direction": choice("inbound"), "started_at": timestamp_field()},
+        _start_call_log,
         keyed=True,
         kind="calls.start_call_log",
     ),
@@ -2334,15 +2440,15 @@ METHODS: dict[str, FakeMethod] = {
         "POST",
         (AI_TRUSTED_RUNTIME,),
         {
-            "ended_at": text(1, 64),
+            "ended_at": timestamp_field(),
             "status": choice("Completed", "Failed"),
             "outcome": choice(*SESSION_OUTCOMES),
             "summary": text(1, 2000),
-            "started_at": text(1, 64),
+            "started_at": timestamp_field(),
             "ticket_id": text(1, 140, required=False),
             "staff_user": text(1, 140, required=False),
         },
-        _not_yet_implemented,
+        _end_call_log,
         keyed=True,
         kind="calls.end_call_log",
     ),

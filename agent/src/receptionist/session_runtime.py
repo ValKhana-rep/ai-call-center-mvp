@@ -6,13 +6,14 @@
   shares; that client then sends it as ``X-AI-Session``. A lost response is recovered by replaying
   with the same key: the server issues a fresh credential and invalidates the lost one (OC-2, S3),
   so only the credential actually received is ever used.
-- On close :meth:`SessionRuntime.close` first writes the call log (``calls.log_call``, CALL-01)
-  and then calls ``session.end_session``, both with the trusted-runtime client and the outcome
-  derived from :class:`SessionEvidence` — the outcomes of the runtime's own calls — never from
-  model text. ``log_call`` needs the still-bound session, so it runs before ``end_session``; a
-  failure of ``log_call`` (refusal, error, timeout or exception) never prevents ``end_session``.
-  The context is then final: no header is sent again, and the runtime never starts a
-  replacement session (a new call starts a new job).
+- On close :meth:`SessionRuntime.close` calls ``session.end_session`` with the outcome derived
+  from :class:`SessionEvidence` (the outcomes of the runtime's own calls, never model text). The
+  call log (``calls.start_call_log`` at connect, ``calls.end_call_log`` at the true end) is
+  written by :class:`receptionist.call_log.CallLogWriter` in the finalization before this close;
+  it takes its outcome and summary from :meth:`SessionRuntime.freeze_outcome`, so both report the
+  same outcome. A failure of the call log never prevents ``end_session``. The context is then
+  final: no header is sent again, and the runtime never starts a replacement session (a new call
+  starts a new job).
 
 The call-log summary (:meth:`SessionEvidence.summary`) is built only from structured evidence:
 the outcome, how the call ended, whether verification was established (``yes``: a validated
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -49,7 +51,6 @@ logger = logging.getLogger("receptionist.session")
 
 START_METHOD: Final = "session.start_session"
 END_METHOD: Final = "session.end_session"
-LOG_METHOD: Final = "calls.log_call"
 HANDOFF_COMPLETE_METHOD: Final = "handoff.complete"  # HANDOFF-01: the only `transferred` writer
 VERIFY_COMPLETE_METHOD: Final = "verification.complete_verification"
 CALL_DIRECTION: Final = "inbound"  # the caller reached the receptionist (browser channel)
@@ -297,6 +298,14 @@ HANDOFF_DIVERGENCE_TEXT: Final = (
 RuntimeState = Literal["new", "active", "ended"]
 
 
+@dataclass(frozen=True)
+class FrozenOutcome:
+    """The outcome and call-log summary of one call (:meth:`SessionRuntime.freeze_outcome`)."""
+
+    outcome: SessionOutcome
+    summary: str
+
+
 class SessionRuntime:
     """Starts, holds and ends one call's ``AI Session`` (trusted runtime only)."""
 
@@ -323,7 +332,6 @@ class SessionRuntime:
         self._trusted = trusted
         self._params: dict[str, str] = {"channel": channel, "external_session_ref": ref}
         self._start_key = new_idempotency_key()  # one logical start per runtime
-        self._log_key = new_idempotency_key()  # one logical call log per runtime (CALL-01)
         self._clock = clock
         self._voice = voice
         self._state: RuntimeState = "new"
@@ -336,7 +344,7 @@ class SessionRuntime:
         self.expires_at: datetime | None = None
         self.started_at: datetime | None = None
         self.final_outcome: SessionOutcome | None = None
-        self.call_log: CallOutcome | None = None  # the `log_call` outcome, if one was sent
+        self._frozen: FrozenOutcome | None = None  # set once, by freeze_outcome
 
     @property
     def state(self) -> RuntimeState:
@@ -383,9 +391,23 @@ class SessionRuntime:
         self.started_at = self._clock()
         return True
 
+    def freeze_outcome(self, *, disconnected: bool) -> FrozenOutcome:
+        """The outcome and the call-log summary, fixed at the first call: the call log's end and
+        ``end_session`` report the same outcome even when evidence arrives in between."""
+        if self._frozen is None:
+            outcome = self.evidence.outcome(disconnected=disconnected)
+            summary = self.evidence.summary(
+                outcome,
+                disconnected=disconnected,
+                verified=self._trusted.session.ever_verified,
+                voice=self._voice,
+            )
+            self._frozen = FrozenOutcome(outcome, summary)
+        return self._frozen
+
     async def close(self, *, disconnected: bool = False) -> SessionOutcome:
-        """Write the call log, then end the session, with the evidence-derived outcome.
-        Idempotent: the call log and ``end_session`` are attempted at most once per runtime.
+        """End the session with the frozen outcome (see :meth:`freeze_outcome`).
+        Idempotent: ``end_session`` is attempted at most once per runtime.
 
         Every termination path ends here: a normal close, the caller's disconnect (the job's
         shutdown callback), an error or timeout (the outcome is then ``unknown`` or
@@ -394,57 +416,16 @@ class SessionRuntime:
         would refuse both calls (401 ``session_expired``)."""
         if self.final_outcome is not None:
             return self.final_outcome
-        outcome = self.evidence.outcome(disconnected=disconnected)
+        outcome = self.freeze_outcome(disconnected=disconnected).outcome
         self.final_outcome = outcome
         session = self._trusted.session
         try:
             if self._state == "active" and not session.ended:
-                try:
-                    await self._log_call(outcome, disconnected=disconnected)
-                except Exception as error:  # never blocks end_session
-                    logger.warning(
-                        "call log failed; ending the session anyway",
-                        extra={"error_type": type(error).__name__},
-                    )
-                if not session.ended:
-                    await self._trusted.call(END_METHOD, {"outcome": outcome})
+                await self._trusted.call(END_METHOD, {"outcome": outcome})
         finally:
             session.end()  # whatever the server answered, the credential is never used again
             self._state = "ended"
         return outcome
-
-    async def _log_call(self, outcome: SessionOutcome, *, disconnected: bool) -> None:
-        """``calls.log_call`` once per runtime (one key; the client retries a lost response with
-        the same key, so the server replays instead of writing twice). ``ticket_id`` is the most
-        recent ticket the server returned for this session's ticket writes; if the server
-        refuses it as out of scope (an escalated ticket created in an earlier session), the log
-        is written without a ticket under a new key (the refusal wrote nothing)."""
-        if self.started_at is None:
-            return
-        started = self.started_at
-        ended = max(self._clock(), started)
-        params: dict[str, str] = {
-            "direction": CALL_DIRECTION,
-            "started_at": started.isoformat(),
-            "ended_at": ended.isoformat(),
-            "summary": self.evidence.summary(
-                outcome,
-                disconnected=disconnected,
-                verified=self._trusted.session.ever_verified,
-                voice=self._voice,
-            ),
-            "outcome": outcome,
-        }
-        ticket_id = self.evidence.tickets[-1] if self.evidence.tickets else None
-        if ticket_id is not None:
-            params["ticket_id"] = ticket_id
-        result = await self._trusted.call(LOG_METHOD, params, idempotency_key=self._log_key)
-        if ticket_id is not None and result.code == "policy_refused":
-            del params["ticket_id"]
-            result = await self._trusted.call(
-                LOG_METHOD, params, idempotency_key=new_idempotency_key()
-            )
-        self.call_log = result
 
     def __repr__(self) -> str:
         return f"SessionRuntime(state={self.state!r}, outcome={self.final_outcome!r})"
