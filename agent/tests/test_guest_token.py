@@ -594,13 +594,32 @@ async def test_a_client_over_its_limit_is_rate_limited_without_reserving(tmp_pat
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
     endpoint = endpoint_for(ledger, clock)
-    for _ in range(3):
-        refused = await endpoint.handle(post(body_of(JWT_SHAPED)))
-        assert refused.status == 403 and error_of(refused) == {"error": "admission_invalid"}
+    statuses = [
+        (await endpoint.handle(post(body_of(admission_token(clock))))).status for _ in range(3)
+    ]
+    assert 429 not in statuses  # the first three signed requests are within the client's limit
+    before = reservation_rows(ledger)
     limited = await endpoint.handle(post(body_of(admission_token(clock))))
     assert limited.status == 429 and error_of(limited) == {"error": "rate_limited"}
     assert limited.headers["Retry-After"] == "60"
-    assert reservation_rows(ledger) == []  # the admission was never consumed
+    assert reservation_rows(ledger) == before  # the fourth admission was never consumed
+
+
+async def test_malformed_and_unsigned_requests_never_consume_a_rate_bucket(tmp_path: Path) -> None:
+    """Far more refusals than the global (6) and per-client (3) allowances, each refused before
+    any bucket is charged: a valid request afterwards is still admitted, not rate limited."""
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock)
+    refusals = []
+    for _ in range(10):
+        refusals.append(await endpoint.handle(post(body_of(JWT_SHAPED))))  # unsigned: 403
+        refusals.append(await endpoint.handle(post(body_of(NOT_A_JWT))))  # malformed: 400
+    assert [r.status for r in refusals] == [403, 400] * 10
+    assert all(error_of(r)["error"] in {"admission_invalid", "invalid_request"} for r in refusals)
+    admitted = await endpoint.handle(post(body_of(admission_token(clock))))
+    assert admitted.status == 201, error_of(admitted)
+    assert len(reservation_rows(ledger)) == 1
 
 
 # --- settlement and the connected hook ---------------------------------------------------------

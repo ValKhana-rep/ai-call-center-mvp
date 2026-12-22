@@ -50,12 +50,13 @@ Sources: PACKET W3 and §2.2, SYNTHESIS §5 "Guest token", R2-SYNTHESIS §1 item
 
 - **Concurrency:** 1 active reservation on Preview (setting, default 1).
 - **Rate:** a global limit of 6 mints per minute; a per-client limit of 3 per minute **only if** S1-11's header capture proves a trustworthy per-client address from the Serve hop. Until then all clients share the global bucket (D-01, R2 item 10). nginx overwrites `X-Forwarded-For`; the backend never trusts a client-supplied value.
+- **Charged only when verified:** a request is charged against the global and per-client limits only after its admission verifies (§4, step 2). A malformed, unsigned or forged request is refused first (`400` or `403`) and never consumes a shared bucket, so a flood of invalid requests cannot starve a valid caller.
 - **Maximum call duration:** 900 s in production, or the scenario cap carried by the admission (`max_call_s`, 60-600) for a campaign call. Enforced by the supervisor (`timer.max_call`, [call-state.md](call-state.md)), never by the client.
 
 ## 4. Mint sequence (atomic)
 
-1. Check method, query, content type, size, origin, JSON schema.
-2. Verify the admission when required (§5).
+1. Check method, query, content type, size, origin, client address, JSON schema.
+2. Verify the admission when required (§5): signature (constant-time comparison), claims and campaign, with no ledger access. A failure is `403 admission_invalid` and charges no rate limit. A verified request is then charged against the rate limits (§3), and refused with `429` when over them.
 3. In one ledger transaction (§6): refuse if an `ambiguous` reservation exists, if the stop line or a cap would be crossed, or if the concurrency cap is reached; otherwise insert a `reserved` reservation with the worst-case cost of this call and consume the admission `jti`. Commit durably (synced to disk) **before** any token exists.
 4. Process the chat history into the context block ([chat-context.md](chat-context.md) §4) and store it under a new opaque `ctx` reference bound to the reservation and room. Failure here drops the context (the call still proceeds without it) and is audited.
 5. Mint the guest token with the room configuration and dispatch metadata ([tokens.md](tokens.md)). Record `token_issued_at` in the reservation.

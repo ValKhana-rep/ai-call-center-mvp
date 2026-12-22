@@ -44,7 +44,11 @@ default, a wildcard address is refused), allows only its configured exact browse
 most :data:`BODY_MAX` bytes, and attempts are capped per call by
 :class:`~receptionist.handoff.HandoffRuntime`. The ``Origin`` check stops other web pages from
 using the endpoint through a visitor's browser; the single-use handoff token (not the origin) is
-what authorizes a request. There is no TLS: use loopback, or a private tailnet address.
+what authorizes a request. A token whose shape is not that of a server-issued grant (see
+:data:`TOKEN_SHAPE`) is refused in :meth:`HandoffEndpoint.process`, before the router, so it
+never consumes the router's request window. A well-shaped token still does (the router cannot
+tell a random string from a grant before asking the server). There is no TLS: use loopback, or a
+private tailnet address.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import re
 import socket
 import sys
 import threading
@@ -77,6 +82,10 @@ REFUSED_BODY: Final = b'{"result":"refused"}'
 JSON_TYPE: Final = "application/json"
 TOKEN_AND_TICKET: Final = {"handoff_token", "ticket_id"}
 ID_MAX: Final = 140  # a ticket ID, as the server's (handoff.ID_MAX)
+# The shape of a grant token the server issues (secrets.token_urlsafe(32), 43 characters). A token
+# of any other shape is refused here, before the router is asked, so it never consumes the router
+# window. This is a shape check only: it does not verify the token (the server does that).
+TOKEN_SHAPE: Final = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 
 ROUTE_WINDOW_SECONDS: Final = 60.0
@@ -164,9 +173,12 @@ class HandoffEndpoint:
             return self._refuse(origin)
         token = data["handoff_token"]
         ticket_id = data.get("ticket_id")
-        if not isinstance(token, str) or not (
-            ticket_id is None or (isinstance(ticket_id, str) and 1 <= len(ticket_id) <= ID_MAX)
-        ):
+        if not isinstance(token, str) or TOKEN_SHAPE.fullmatch(token) is None:
+            return self._refuse(origin)  # a malformed token never reaches the router window
+        ticket_ok = ticket_id is None or (
+            isinstance(ticket_id, str) and 1 <= len(ticket_id) <= ID_MAX
+        )
+        if not ticket_ok:
             return self._refuse(origin)
         try:
             grant = await self._handoff.present(token, ticket_id=ticket_id)
