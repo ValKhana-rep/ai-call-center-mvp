@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 import frappe
+from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import verification
 from ai_call_center.boundary import AI_RECEPTIONIST
@@ -84,6 +85,15 @@ class TestVerificationTestInbox(VerificationTestCase):
 			dual = self.residue.user("dual", [role, INBOX_ROLE], ai_with_desk_role=True)
 			self.assertRefused(self.inbox(dual), 403, "forbidden", "ai_principal_refused", action=INBOX)
 		self.assertEqual(len(self.messages_for(challenge)), 1)
+
+	def test_an_expired_challenge_returns_no_code(self) -> None:
+		_sid, session = self.session()
+		challenge = self.challenge(session, self.email)
+		frappe.db.set_value(CHALLENGE, challenge, "expires_at", add_to_date(now_datetime(), seconds=-1))
+		frappe.db.commit()
+		self.assertEqual(self.messages_for(challenge), [])
+		# The code was delivered and is still unread: only the expiry kept it out of the inbox.
+		self.assertTrue(verification._outbox_pop(challenge))
 
 	def test_an_ai_principal_cannot_be_given_the_role(self) -> None:
 		for who in (self.ai, self.runtime):
