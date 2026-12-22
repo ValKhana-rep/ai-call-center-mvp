@@ -3,7 +3,7 @@
 The worker keeps the call's guest and receptionist turns in memory (from the same history
 snapshots the recovery uses), the state-driven markers and the staff intervals, and stores them
 once through the server method before ``end_session`` (transcripts.md sections 3-5). The text is
-redacted here first: the codes the caller typed (the worker never sees a code that was only
+redacted here first: the codes the caller typed (the worker never holds a code that was only
 read out), then the worker rules in contract order. The server matches every issued code by hash.
 
 Names only in every log line: audit names, exception class names, enums and integers. Never a

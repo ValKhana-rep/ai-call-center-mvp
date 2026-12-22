@@ -236,7 +236,7 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   (`realtime_api.py:334-336`), so user and agent text exist in the session's
   in-memory chat history only; the worker logs no transcript, tool argument or result, and the
   call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
-  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The worker redacts it first (the codes the caller typed, in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. The server re-redacts every text and masks any issued code of the session by matching 6-digit windows against the stored code hashes (`call_redaction.redact_transcript`). A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
+  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The worker redacts it first (the codes the caller typed, in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. The server re-redacts every text and masks any issued code of the session by matching 6-unit digit or digit-word windows against the stored code hashes (`call_redaction.redact_transcript`). A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
   model never sees a verification code, token or credential: codes and confirmations travel only
   on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
   *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
@@ -450,7 +450,7 @@ the microphone. The agent appears as *Agent: … (listening)* once dispatched an
 - Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
 - Verification: "I'd like to book a Sunrise Sound Bath; my email is <the synthetic contact's email on
   the demo site>." The *Verification code* panel appears. A person holding `AI Test Inbox` reads the
-  code in the Desk page `ai-test-inbox` (BL-01); type it into the field and press *Submit code*
+  code in the Desk page `ai-test-inbox` (BL-01); the caller types it into the field and presses *Submit code*
   (`receptionist.verification.submit` → `verified`). Never say the code aloud.
 - Booking: "Which Sunrise Sound Bath times are free on <a weekday>?" then "Please book the 10 o'clock."
   The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
