@@ -198,6 +198,8 @@
     let busy = false;
     let joining = false; // a Join is under way (busy also covers the call actions)
     let joinSeq = 0; // raised by every Join: a join_view answer asked for before it is out of date
+    let readSeq = 0; // the number of the latest join_view read asked for
+    let appliedRead = 0; // the number of the latest read whose answer was used: an older one is never used after it
     let shown = false; // the visibility last given to the host section; null: give it again at the next render
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
@@ -454,7 +456,9 @@
       // Join is shown while the escalation is preparing (disabled) or waiting (enabled).
       refs.join.hidden = isLive || !(waiting || preparing);
       refs.join.disabled = busy || !waiting || Boolean(secureError) || !config;
-      refs.leave.hidden = !(grantId !== null && (!isLive || coreState === "connecting"));
+      // The way out until the admission: also when connected, because the worker may never complete it. From then
+      // on Hang up takes over, so exactly one of the two is offered while the grant is held.
+      refs.leave.hidden = grantId === null || inAdmission;
       refs.leave.disabled = false;
       refs.mute.hidden = !isLive;
       refs.mute.textContent = snap && snap.micOn ? TEXT.mute : TEXT.unmute;
@@ -496,14 +500,18 @@
     async function refreshView() {
       if (destroyed) return;
       const seq = joinSeq;
+      readSeq += 1;
+      const read = readSeq;
       let answer;
       try {
         answer = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
       } catch {
         answer = null; // not visible, not staff, or no live call: one identical answer, the panel hides
       }
-      // An answer asked for before a Join that has started since is older than what the panel shows: not used.
-      if (seq === joinSeq) {
+      // Not used: an answer asked for before a Join that has started since, or before the last answer used. A
+      // slow answer is still used while the newer reads have no answer (the 2 s poll must not starve it).
+      if (seq === joinSeq && read > appliedRead) {
+        appliedRead = read;
         view = isObject(answer) ? answer : null;
         if (view) {
           refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;

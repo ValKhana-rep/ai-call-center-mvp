@@ -1402,6 +1402,80 @@ test("an old join_view answer is not applied during a second Join, also when tha
   assert.equal(root.hidden, false);
 });
 
+test("connected but not admitted yet: Leave is visible and works, Hang up is hidden; after admission it is the other way round", async () => {
+  const connect = async () => {
+    const ctx = setup();
+    const root = await mountWithView(ctx);
+    await byTestId(root, "acc-call-join").click();
+    await settle();
+    return { ctx, root };
+  };
+  const shows = (root, leave, hangUp, when) => {
+    assert.equal(byTestId(root, "acc-call-leave").hidden, !leave, `${when}: Leave`);
+    assert.equal(byTestId(root, "acc-call-hangup").hidden, !hangUp, `${when}: Hang up`);
+  };
+
+  const { ctx, root } = await connect();
+  assert.equal(ctx.panel.inCall, true);
+  assert.equal(root.hidden, false);
+  shows(root, true, false, "no metadata");
+  setMeta(ctx, { epoch: 1, state: "staff_admitting" });
+  shows(root, true, false, "staff_admitting");
+  setMeta(ctx, { epoch: 2, state: "transferred" });
+  shows(root, false, true, "transferred");
+  setMeta(ctx, { epoch: 3, state: "staff_hold", hold: { kind: "staff" } });
+  shows(root, false, true, "staff_hold");
+
+  const other = await connect();
+  await byTestId(other.root, "acc-call-leave").click();
+  await settle();
+  assert.equal(other.ctx.panel.inCall, false, "Leave hangs up");
+  assert.equal(callsTo(other.ctx, M.RELEASE).length, 1, "the grant is released once");
+  assert.equal(other.ctx.panel.grantHeld, false);
+  assert.equal(byTestId(other.root, "acc-call-ended").text(), "You left the call.");
+});
+
+test("two reads inside one Join: an older waiting answer that lands after a newer no-call answer is not used", async () => {
+  const pinged = deferred();
+  const grant = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? pinged.promise : REFUSED_VIEW;
+      },
+      GRANT: () => grant.promise,
+    },
+  });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  const ping = ctx.panel.ping(); // read 2, asked during the Join
+  grant.resolve({ status: "refused", code: "not_found", data: null });
+  await click; // read 3 answered: no call
+  assert.equal(root.hidden, true);
+  pinged.resolve({ status: "ok", data: viewData("waiting") });
+  await ping;
+  await settle();
+  assert.equal(root.hidden, true, "the older answer does not bring the call back");
+  assert.equal(byTestId(root, "acc-call-join").hidden, true, "Join stays unavailable");
+  assert.equal(lastShown(ctx), false);
+});
+
+test("a slow read is still used when newer reads have been asked but not answered", async () => {
+  const slow = deferred();
+  const never = deferred();
+  let views = 0;
+  const ctx = setup({ routes: { JOIN_VIEW: () => (++views === 1 ? REFUSED_VIEW : views === 2 ? slow.promise : never.promise) } });
+  const root = await mountWithView(ctx);
+  ctx.panel.ping();
+  ctx.panel.ping();
+  slow.resolve({ status: "ok", data: viewData("waiting") });
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").hidden, false, "the slow answer is applied");
+});
+
 test("no wait timer is left running after a join, a leave or a destroy", async () => {
   const ctx = setup();
   const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
