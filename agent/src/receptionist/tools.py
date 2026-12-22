@@ -3,6 +3,7 @@ credentials, ``X-AI-Session`` and idempotency keys come from the runtime (docs/1
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Mapping
@@ -311,6 +312,10 @@ class EscalationGate(Protocol):
     def at_cap(self) -> bool: ...
 
     def escalation_allowed(self) -> bool: ...
+
+    def warm_lock(self) -> asyncio.Lock:
+        """The call's lock for the warm-transfer path (P-155): one warm transfer at a time."""
+        ...
 
     async def capped(self) -> None: ...
 

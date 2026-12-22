@@ -271,7 +271,7 @@ def make_callback_promise(
             return False
         try:
             await asyncio.wait_for(asyncio.shield(entry.reset_task), wait_ms / 1000)
-        except TimeoutError, Exception:
+        except Exception:  # a timeout is an Exception too: no promise
             return False
         return entry.callback_saved
 
@@ -285,6 +285,13 @@ class SupervisorEscalationGate:
         self._supervisor = supervisor
         self._ports = ports
         self._escalations = escalations
+        # P-155: one lock per call (this gate is built once per call, not per model session).
+        self._warm_lock = asyncio.Lock()
+
+    def warm_lock(self) -> asyncio.Lock:
+        """The call's lock for the warm-transfer path: its check, Frappe commit and gate update
+        run one at a time, so a second transfer in the same turn sees the first one's outcome."""
+        return self._warm_lock
 
     def at_cap(self) -> bool:
         ctx = self._supervisor.machine.ctx
@@ -861,6 +868,11 @@ def build_effects(
         del name
         entry = escalations.current()
         if entry is None or entry.joined or entry.marked:
+            return
+        if entry.reset_task is not None and entry.unanswered_task is None:
+            # Already reset (no_recipients, staff_left, hold_limit, returned_to_ai): no longer
+            # pending, so the guest_left mark would overwrite the reset's subject. The server
+            # marks only an escalation that was pending and not admitted (call-state.md).
             return
         pending = entry.unanswered_task
         if pending is not None and not pending.done():

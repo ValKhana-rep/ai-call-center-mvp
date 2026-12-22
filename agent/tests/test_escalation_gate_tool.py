@@ -3,6 +3,7 @@ makes no Frappe call and answers the fixed refusal; the recipient count never re
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from typing import Any, cast
@@ -19,6 +20,7 @@ class _Gate:
     def __init__(self, *, at_cap: bool, allowed: bool = True) -> None:
         self._at_cap = at_cap
         self._allowed = allowed
+        self._lock = asyncio.Lock()
         self.capped_calls = 0
         self.escalated_with: list[tuple[str | None, int | None, int | None]] = []
 
@@ -27,6 +29,9 @@ class _Gate:
 
     def escalation_allowed(self) -> bool:
         return self._allowed
+
+    def warm_lock(self) -> asyncio.Lock:
+        return self._lock
 
     async def capped(self) -> None:
         self.capped_calls += 1

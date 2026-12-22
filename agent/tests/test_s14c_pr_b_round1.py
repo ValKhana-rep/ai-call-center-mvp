@@ -11,10 +11,12 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+import receptionist
 from receptionist.agent import Receptionist
 from receptionist.call_state import CallStateSettings
 from receptionist.call_wiring import (
@@ -27,7 +29,7 @@ from receptionist.call_wiring import (
 )
 from receptionist.contract import CallOutcome
 from receptionist.supervisor import CallSupervisor
-from tests.test_call_live import StubSupervisor, Wired, build
+from tests.test_call_live import StubSupervisor, Wired, build, until
 from tests.test_say_lines import Harness
 from tests.test_supervisor import CALL_KEY, GUEST, FakePorts, _connected, _supervisor, settle
 
@@ -115,7 +117,9 @@ def handlers(
 # --- defect 1 (P-155): one warm transfer per call in flight -----------------------------------
 
 
-def _gate_and_supervisor() -> tuple[FakePorts, CallSupervisor, SupervisorEscalationGate, EscalationMap]:
+def _gate_and_supervisor() -> (
+    tuple[FakePorts, CallSupervisor, SupervisorEscalationGate, EscalationMap]
+):
     ports = FakePorts()
     sup = _supervisor(ports)
     escalations = EscalationMap()
@@ -123,7 +127,7 @@ def _gate_and_supervisor() -> tuple[FakePorts, CallSupervisor, SupervisorEscalat
     return ports, sup, gate, escalations
 
 
-async def test_two_warm_transfers_in_one_turn_send_one_frappe_request_and_no_second_commit() -> None:
+async def test_two_warm_transfers_in_one_turn_make_one_frappe_request() -> None:
     ports, sup, gate, escalations = _gate_and_supervisor()
     await _connected(sup, ports)
     release = asyncio.Event()
@@ -257,7 +261,8 @@ async def test_if_pending_still_finishes_an_unconfirmed_t31_mark_with_the_same_k
     await effects[IF_PENDING_HEAD](IF_PENDING_HEAD)
     marks = trusted.sent(MARK)
     assert len(marks) == 2
-    assert all(params == {"ticket_id": TICKET, "reason": "unanswered", "n": 1} for params, _ in marks)
+    expected = {"ticket_id": TICKET, "reason": "unanswered", "n": 1}
+    assert all(params == expected for params, _ in marks)
     assert all(key == f"unanswered-{CALL_KEY}-1" for _, key in marks)
 
 
@@ -359,7 +364,9 @@ async def test_a_floor_change_during_the_callback_wait_speaks_nothing(
     assert "say.skipped_floor" in harness.audits
 
 
-async def test_a_cut_during_the_callback_wait_speaks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_cut_during_the_callback_wait_speaks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     harness = Harness(monkeypatch)
     release = asyncio.Event()
 
@@ -435,9 +442,16 @@ async def test_a_frappe_recovery_inside_the_window_settles_then_mark_clear_trans
     order: list[str] = []
     router = Router(
         {
-            RESET: [unknown(RESET), unknown(RESET), committed(RESET, changed=True, handoff_status="requested")],
+            RESET: [
+                unknown(RESET),
+                unknown(RESET),
+                committed(RESET, changed=True, handoff_status="requested"),
+            ],
             MARK: [unknown(MARK), committed(MARK, updated=1)],
-            "calls.set_call_live": [unknown("calls.set_call_live"), committed("calls.set_call_live", changed=True, live=False)],
+            "calls.set_call_live": [
+                unknown("calls.set_call_live"),
+                committed("calls.set_call_live", changed=True, live=False),
+            ],
         },
         order=order,
     )
@@ -514,3 +528,251 @@ async def test_no_reset_handler_raises_when_the_reason_is_unknown() -> None:
     await effects[RESET_HEAD](f"{RESET_HEAD}:made_up")
     assert audits == ["reset.unknown_reason"]
     assert trusted.calls == []
+
+
+# --- the reset: the retry rules, the row reasons, and the serial queue --------------------------
+
+
+async def test_reset_retries_the_same_key_on_uncertain_5xx_429_and_in_progress() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    audits: list[str] = []
+    retryable = [
+        unknown(RESET),
+        CallOutcome(method=RESET, status="failed", code="internal_error", retryable=True),
+        CallOutcome(method=RESET, status="failed", code="rate_limited", retryable=True),
+        CallOutcome(method=RESET, status="rejected", code="operation_in_progress", retryable=True),
+    ]
+    saved = committed(RESET, changed=True, handoff_status="requested")
+    trusted = Router({RESET: [*retryable, saved]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=audits
+    )
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    entry = escalations.current()
+    assert entry is not None and entry.reset_task is not None
+    await asyncio.wait_for(entry.reset_task, 2)
+    sent = trusted.sent(RESET)
+    assert len(sent) == 5
+    assert {key for _, key in sent} == {f"reset-{CALL_KEY}-1"}
+    assert entry.callback_saved is True
+    assert audits == []
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("rejected", "policy_refused"),
+        ("rejected", "idempotency_conflict"),
+        ("rejected", "unauthenticated"),
+    ],
+)
+async def test_reset_stops_at_once_on_403_409_and_401(status: str, code: str) -> None:
+    escalations = EscalationMap()
+    entry = escalations.record(TICKET, 1)
+    audits: list[str] = []
+    trusted = Router({RESET: [CallOutcome(method=RESET, status=status, code=code)]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=audits
+    )
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    assert entry.reset_task is not None
+    await asyncio.wait_for(entry.reset_task, 2)
+    assert len(trusted.sent(RESET)) == 1
+    assert audits == ["reset.refused"]
+    assert entry.callback_saved is False
+
+
+async def test_reset_does_not_block_the_serial_queue_while_frappe_hangs() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    never = asyncio.Event()
+    trusted = Router({}, hold=never, hold_for=lambda method, params: method == RESET)
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=[]
+    )
+    # The serial step returns at once; the next effect of the same row runs after it.
+    await asyncio.wait_for(effects[RESET_HEAD](f"{RESET_HEAD}:unanswered"), 0.5)
+    ran: list[str] = []
+    await asyncio.wait_for(effects[MARK_HEAD](MARK_HEAD), 0.5)
+    ran.append("mark")
+    assert ran == ["mark"]
+    entry = escalations.current()
+    assert entry is not None and entry.reset_task is not None and not entry.reset_task.done()
+    entry.reset_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await entry.reset_task
+
+
+ROW_RESET_REASON = {
+    "T11": "no_recipients",
+    "T31": "unanswered",
+    "T47": "unanswered",
+    "T52": "returned_to_ai",
+    "T54": "staff_left",
+    "T74": "hold_limit",
+}
+
+
+def _rows() -> dict[str, dict[str, Any]]:
+    path = Path(receptionist.__file__).parent / "call_state.json"
+    table = json.loads(path.read_text(encoding="utf-8"))
+    return {row["id"]: row for row in table["transitions"]}
+
+
+@pytest.mark.parametrize(("row", "reason"), sorted(ROW_RESET_REASON.items()))
+async def test_each_row_sends_its_reset_reason_once_per_n(row: str, reason: str) -> None:
+    effects_of_row = [e for e in _rows()[row]["effects"] if e.startswith(RESET_HEAD)]
+    assert effects_of_row == [f"{RESET_HEAD}:{reason}"]  # the table names the reason
+    escalations = EscalationMap()
+    audits: list[str] = []
+    trusted = Router({RESET: [committed(RESET, changed=True, handoff_status="")]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=audits
+    )
+    escalations.record(TICKET, 1)
+    await effects[RESET_HEAD](effects_of_row[0])
+    await effects[RESET_HEAD](effects_of_row[0])  # the same n again: no second send
+    first = escalations.current()
+    assert first is not None and first.reset_task is not None
+    await asyncio.wait_for(first.reset_task, 2)
+    escalations.record(TICKET, 2)  # the next escalation of the call: its own send
+    await effects[RESET_HEAD](effects_of_row[0])
+    second = escalations.current()
+    assert second is not None and second.reset_task is not None
+    await asyncio.wait_for(second.reset_task, 2)
+    sent = trusted.sent(RESET)
+    assert [(params["n"], params["reason"]) for params, _ in sent] == [(1, reason), (2, reason)]
+    assert [key for _, key in sent] == [f"reset-{CALL_KEY}-1", f"reset-{CALL_KEY}-2"]
+    assert audits == ["reset.duplicate"]
+
+
+# --- the re-notify: its epoch first, its skip, and its timeout -----------------------------------
+
+
+class GatedMetadata(StubSupervisor):
+    """The metadata of the epoch is written only once ``gate`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def metadata_written(self, epoch: int, timeout_ms: int) -> bool:
+        self.waited.append((epoch, timeout_ms))
+        await self.gate.wait()
+        return True
+
+
+async def test_renotify_waits_for_its_epochs_metadata_then_sends_row_epoch() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    supervisor = GatedMetadata()
+    trusted = Router({RENOTIFY: [committed(RENOTIFY, changed=True, notified=1)]})
+    effects = handlers(trusted=trusted, supervisor=supervisor, escalations=escalations, audits=[])
+    await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await settle()
+    assert trusted.sent(RENOTIFY) == []  # the epoch's metadata is not written yet
+    supervisor.gate.set()
+    await until(lambda: len(trusted.sent(RENOTIFY)) == 1)
+    (params, key) = trusted.sent(RENOTIFY)[0]
+    assert params == {"ticket_id": TICKET, "n": 1, "epoch": 5}
+    assert key == f"renotify-{CALL_KEY}-1"
+
+
+async def test_renotify_is_still_sent_when_the_metadata_wait_times_out() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    supervisor = StubSupervisor(written=False)  # the wait returns False: timed out
+    trusted = Router({RENOTIFY: [committed(RENOTIFY, changed=True, notified=1)]})
+    effects = handlers(trusted=trusted, supervisor=supervisor, escalations=escalations, audits=[])
+    await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await until(lambda: len(trusted.sent(RENOTIFY)) == 1)
+    assert trusted.sent(RENOTIFY)[0][0]["epoch"] == 5
+
+
+async def test_renotify_not_live_is_audited_skipped_and_never_retried() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    audits: list[str] = []
+    trusted = Router({RENOTIFY: [committed(RENOTIFY, changed=False, reason="not_live")]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=audits
+    )
+    await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await settle()
+    await asyncio.sleep(0.02)
+    assert len(trusted.sent(RENOTIFY)) == 1
+    assert audits == ["renotify.skipped"]
+
+
+# --- the mark: T31 and T47 carry the reason and n; the finalizer waits; nothing raises ----------
+
+
+async def test_t31_and_t47_mark_is_unanswered_with_n_and_its_key() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    trusted = Router({MARK: [committed(MARK, updated=1)]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=[]
+    )
+    await effects[MARK_HEAD](MARK_HEAD)  # T31 and T47 both name this effect
+    await settle()
+    assert trusted.sent(MARK) == [
+        ({"ticket_id": TICKET, "reason": "unanswered", "n": 1}, f"unanswered-{CALL_KEY}-1")
+    ]
+
+
+async def test_the_finalizer_waits_for_an_inflight_reset_before_end_session() -> None:
+    ports = FakePorts()
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    release = asyncio.Event()
+    trusted = Router(
+        {RESET: [committed(RESET, changed=True, handoff_status="")]},
+        hold=release,
+        hold_for=lambda method, params: method == RESET,
+    )
+    sup = CallSupervisor(
+        ports,
+        call_key=CALL_KEY,
+        guest_identity=GUEST,
+        settings=CallStateSettings.from_mapping({"finalize_window_ms": 2000}),
+        before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
+    )
+    effects = handlers(trusted=trusted, supervisor=sup, escalations=escalations, audits=[])
+    await _connected(sup, ports)
+    await effects[RESET_HEAD](f"{RESET_HEAD}:staff_left")
+    await sup.guest_left("g1", "CLIENT_INITIATED")
+    await settle()
+    assert "frappe.end_session" not in ports.effects  # the reset is still in flight
+    release.set()
+    for _ in range(400):
+        if "frappe.end_session" in ports.effects:
+            break
+        await asyncio.sleep(0.002)
+    assert ports.effects[-1] == "frappe.end_session"
+
+
+async def test_no_serial_handler_raises_when_frappe_raises_or_refuses() -> None:
+    class Broken:
+        async def call(self, method: str, params: Any = None, **_: Any) -> CallOutcome:
+            raise RuntimeError("synthetic: Frappe unreachable")
+
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    audits: list[str] = []
+    # window_ms=0: one attempt each, then the write is given up (named by audit, never raised).
+    effects = handlers(
+        trusted=Broken(),
+        supervisor=StubSupervisor(),
+        escalations=escalations,
+        audits=audits,
+        window_ms=0,
+    )
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await effects[MARK_HEAD](MARK_HEAD)
+    await until(lambda: len(audits) == 3)
+    assert sorted(audits) == sorted(
+        ["reset.unconfirmed", "renotify.unconfirmed", "unanswered.unconfirmed"]
+    )

@@ -330,7 +330,10 @@ class CallSupervisor:
         confirmed is logged and audited by name only."""
         if self._before_finalize is not None:
             try:
-                await self._before_finalize(max(deadline - self._ports.now_ms(), 0))
+                # At most half of the window: the later writes keep the other half for their own
+                # retries (a settle that used the whole window left each of them one attempt).
+                budget = max(deadline - self._ports.now_ms(), 0) // 2
+                await self._before_finalize(budget)
             except Exception as exc:
                 logger.warning("finalization pre-write wait failed (%s)", type(exc).__name__)
         for effect in rest:

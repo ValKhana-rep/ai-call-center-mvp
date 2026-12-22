@@ -114,6 +114,9 @@ class LineSpeaker:
         self._tasks: set[asyncio.Task[None]] = set()
         self._handle: SpeechHandle | None = None
         self._cut = False
+        # Bumped by every line request and every cut: a line waiting on the callback record speaks
+        # only if nothing newer has been asked or cut in the meantime.
+        self._generation = 0
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(work)
@@ -123,6 +126,7 @@ class LineSpeaker:
     async def __call__(self, effect: str) -> None:
         head, _, arg = effect.partition(":")
         if head == "ai.say_cut":
+            self._generation += 1
             handle = self._handle
             if handle is not None and not handle.done():
                 handle.interrupt(force=True)
@@ -144,9 +148,10 @@ class LineSpeaker:
         return line == LINE_RECOVERY and self._reason_of() == "unanswered"
 
     async def _say(self, line: str) -> None:
+        self._generation += 1
         if self._promises_callback(line):
             # The choice waits for the callback record: it is made in the playout task, never here.
-            self._spawn(self._choose_then_play(line))
+            self._spawn(self._choose_then_play(line, self._generation))
             return
         text = self._text_for(line, promised=False)
         if text is None:
@@ -154,13 +159,21 @@ class LineSpeaker:
             return
         await self._play(line, text)
 
-    async def _choose_then_play(self, line: str) -> None:
+    async def _choose_then_play(self, line: str, generation: int) -> None:
         promised = False
         if self._promise is not None:
             try:
                 promised = await self._promise()
             except Exception as exc:
                 logger.warning("callback promise not decided (%s)", type(exc).__name__)
+        # The record was awaited: say nothing if the floor moved (or the call ended, whose floor is
+        # none) or another line was asked or cut meanwhile. Nothing is spoken over anyone.
+        if not self._floor_is_ai():
+            self._audit("say.skipped_floor")
+            return
+        if generation != self._generation:
+            self._audit("say.cut")
+            return
         text = self._text_for(line, promised=promised)
         if text is None:
             self._audit("say.unknown_line")

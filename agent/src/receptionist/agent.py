@@ -474,19 +474,34 @@ class Receptionist(Agent):
             category: What the request is about: faq, booking, billing_complaint, ambiguous
                 or sensitive. Use ambiguous when none fits.
         """
-        if request_type == "warm_transfer" and self._gate is not None and self._gate.at_cap():
-            # T12: past the call's live-escalation cap no Frappe call is made at all.
-            await self._gate.capped()
-            return tools.ESCALATION_CAP_RESULT
-        if (
-            request_type == "warm_transfer"
-            and self._gate is not None
-            and not self._gate.escalation_allowed()
-        ):
-            # P-155: the machine would not accept a second transfer while one is pending (or a
-            # person is on the call, or a recovery is under way). A later Frappe commit would
-            # supersede the joinable escalation, so nothing is sent (no ticket.escalate).
-            return tools.ESCALATION_UNAVAILABLE_RESULT
+        if request_type == "warm_transfer" and self._gate is not None:
+            # P-155: the check, the Frappe commit and the gate update of a warm transfer run one at
+            # a time for the call. A second transfer in the same turn waits, then sees the first
+            # one's outcome: a pending or joined escalation refuses it with no Frappe call.
+            async with self._gate.warm_lock():
+                if self._gate.at_cap():
+                    # T12: past the call's live-escalation cap no Frappe call is made at all.
+                    await self._gate.capped()
+                    return tools.ESCALATION_CAP_RESULT
+                if not self._gate.escalation_allowed():
+                    # The machine would not accept a second transfer (one is pending, a person is
+                    # on the call, or a recovery is under way); a later commit would supersede the
+                    # joinable escalation, so nothing is sent (no ticket.escalate).
+                    return tools.ESCALATION_UNAVAILABLE_RESULT
+                return await self._send_escalation(
+                    request_type, summary, existing_ticket_id, category
+                )
+        return await self._send_escalation(request_type, summary, existing_ticket_id, category)
+
+    async def _send_escalation(
+        self,
+        request_type: EscalationRequestType,
+        summary: str,
+        existing_ticket_id: str | None,
+        category: TicketCategory,
+    ) -> str:
+        """One ``ticket.escalate`` through the tool logic, then the gate's update for a committed
+        warm transfer. The caller holds the gate's warm lock for a warm transfer."""
         committed: list[tuple[str, int | None, int | None]] = []
         result = await tools.escalate(
             self._frappe,
