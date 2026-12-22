@@ -403,9 +403,9 @@ class CallSupervisor:
                 await session.aclose()
             except Exception as exc:
                 logger.warning("late recovery session close failed (%s)", type(exc).__name__)
-            # With a live AI session, its track is the one on the room: unpublishing here would
-            # silence the AI that holds the call. Only a call with no live session needs this.
-            if self._ai is None:
+            # A newer start, pending or adopted, owns the track on the room: unpublishing for a
+            # stale one would silence it. Only the newest start, or an ended call, needs this.
+            if self._ai is None and (seq == self._recovery_seq or self._machine.ended):
                 await self._ports.unpublish_ai_audio()
             return
         self._ai = session
