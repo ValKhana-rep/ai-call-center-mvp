@@ -57,6 +57,7 @@ SLOT_ID_RE = re.compile(r"slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})-([a-z0-9]+(?
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 CAPACITY_ERROR = "Time slot is not available"  # erpnext/crm/doctype/appointment/appointment.py:163
+NON_COUNTING = ("Closed", "Unverified")  # statuses that hold no capacity (_open_intervals; native count)
 
 
 class VersionConflict(Conflict):
@@ -247,7 +248,7 @@ def _open_intervals(
 		.select(appointment.name, appointment.scheduled_time, appointment.ai_service_code)
 		.where(appointment.scheduled_time > lo - datetime.timedelta(minutes=MAX_MINUTES))
 		.where(appointment.scheduled_time < hi)
-		.where(appointment.status.notin(["Closed", "Unverified"]))
+		.where(appointment.status.notin(list(NON_COUNTING)))
 	)
 	if exclude:
 		query = query.where(appointment.name != exclude)
@@ -295,6 +296,19 @@ def require_free(slot: ResolvedSlot, agents: int, *, exclude: str | None = None)
 	intervals = _open_intervals(slot.start, slot.end, exclude=exclude, for_update=True)
 	if peak(intervals, slot.start, slot.end) >= agents:
 		raise SlotUnavailable("slot_capacity_full")
+
+
+def require_free_interval(
+	start: datetime.datetime, end: datetime.datetime, agents: int, *, exclude: str | None
+) -> None:
+	"""Staff Desk save check: refuse ``[start, end)`` when it is full, with the native message so the existing
+	``conflicts()`` mapping still applies. The caller holds the capacity lock. An empty pool is unlimited, as
+	natively, so it is not refused."""
+	if agents <= 0:
+		return
+	intervals = _open_intervals(start, end, exclude=exclude, for_update=True)
+	if peak(intervals, start, end) >= agents:
+		frappe.throw(frappe._(CAPACITY_ERROR))
 
 
 def require_available(slot: ResolvedSlot, *, exclude: str | None = None) -> None:

@@ -28,6 +28,7 @@ confirmation). The guard adds only:
 
 from __future__ import annotations
 
+import datetime
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -35,7 +36,7 @@ from typing import Any
 import frappe
 import frappe.permissions
 from erpnext.crm.doctype.appointment.appointment import Appointment
-from frappe.utils import cint
+from frappe.utils import cint, get_datetime
 
 from ai_call_center import boundary
 from ai_call_center.ai_principal_guard import is_user_role_row
@@ -306,6 +307,35 @@ def appointment_validate(doc: Any, method: str | None = None) -> None:
 		_refuse(
 			doc.name, result_code="protected_field", reason=f"protected_field_{operation}:{','.join(changed)}"
 		)
+	_staff_capacity_check(doc)
+
+
+def _staff_capacity_check(doc: Any) -> None:
+	"""Every non-AI writer (Desk staff, Administrator, System Manager): the exact treatment-interval check that
+	``booking.require_free`` runs for AI bookings, so a Desk save cannot overlap a running treatment. Runs only
+	on an insert, a ``scheduled_time`` change, or a status change from a non-counting status to a counting one.
+	Other edits, and closing a row, are never refused, so an existing overlap stays editable and closable. The
+	capacity lock is already held here: ``check_if_latest`` takes it before ``validate`` on insert and update
+	(ERPNext ``appointment.py:49-53``; Frappe ``document.py:717``, ``:827`` before ``:725``, ``:833``).
+	A row whose resulting status is Closed holds no capacity, so it is never checked, even when ``scheduled_time``
+	changes in the same save."""
+	from ai_call_center import booking  # local: booking imports this module
+
+	if doc.get("status") == "Closed":
+		return
+	new = doc.is_new()
+	previous = None if new else doc.get_doc_before_save()
+	reopened = (
+		previous is not None
+		and previous.get("status") in booking.NON_COUNTING
+		and doc.get("status") not in booking.NON_COUNTING
+	)
+	if not (new or reopened or doc.has_value_changed("scheduled_time")):
+		return
+	start = get_datetime(doc.get("scheduled_time"))
+	end = start + datetime.timedelta(minutes=booking.service_of(doc.get("ai_service_code")).minutes)
+	agents = booking.lock_capacity(refuse_empty=False)  # idempotent under the held lock; the locked count
+	booking.require_free_interval(start, end, agents, exclude=None if new else doc.name)
 
 
 # Records the Appointment controller creates for a booking (R1, round 4 G1/G2): the Public calendar Event and
