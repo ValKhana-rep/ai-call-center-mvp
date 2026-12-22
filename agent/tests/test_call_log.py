@@ -6,22 +6,27 @@ enforces the server's gates for the two new methods (``tests/contract_fake.py``)
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 from typing import Any
 
+import httpx2
 import pytest
 
 from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
 from receptionist.contract import PUBLISHED_METHODS, CallOutcome
+from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.session_runtime import SessionEvidence
-from receptionist.tools import KeyLedger, create_ticket, search_kb
-from tests.contract_fake import FakeSite, FakeTicket
+from receptionist.tools import KeyLedger, create_ticket, escalate, search_kb
+from tests.conftest import BASE_URL
+from tests.contract_fake import FakeCallLog, FakeSite, FakeTicket
 from tests.session_support import END, Call, open_call
 
 START_LOG = "/api/method/ai_call_center.api.calls.start_call_log"
 END_LOG = "/api/method/ai_call_center.api.calls.end_call_log"
 REF = "room-synthetic-0001"
+START_LOG_METHOD = "calls.start_call_log"
 END_REASONS = (
     ("guest_hangup", "Completed"),
     ("staff_hangup", "Completed"),
@@ -147,7 +152,7 @@ async def test_end_without_reached_ended_state_is_failed(
         writer = writer_for(call, site, reason=None)
         writer.start()
         await settle_tasks()
-        await writer.end_at_shutdown()
+        await writer.end_at_shutdown(disconnected=False)
     (request,) = requests_to(site, END_LOG)
     assert request.params["status"] == "Failed"
 
@@ -203,7 +208,17 @@ async def test_ticket_out_of_scope_retries_same_key_without_ticket(
         ledger = KeyLedger()
         await create_ticket(call.client, ledger, "faq", "Synthetic issue", "Synthetic summary")
         # An escalated ticket of an earlier session is out of scope for this one.
-        site.tickets.append(FakeTicket(ticket_id="HD-OTHER", session="AIS-OTHER"))
+        site.tickets.append(
+            FakeTicket(
+                ticket_id="HD-OTHER",
+                category="faq",
+                issue="Synthetic issue",
+                summary="Synthetic summary",
+                priority="Medium",
+                customer=None,
+                session="AIS-OTHER",
+            )
+        )
         writer = writer_for(call, site, reason="guest_hangup")
         writer.start()
         await settle_tasks()
@@ -257,8 +272,8 @@ async def test_shutdown_without_finalization_ends_once(
         writer = writer_for(call, site, reason="max_duration")
         writer.start()
         await settle_tasks()
-        await writer.end_at_shutdown()
-        await writer.end_at_shutdown()  # the second call is a no-op
+        await writer.end_at_shutdown(disconnected=False)
+        await writer.end_at_shutdown(disconnected=False)  # the second call is a no-op
     assert len(requests_to(site, END_LOG)) == 1
     assert requests_to(site, END_LOG)[0].params["status"] == "Completed"
 
@@ -269,42 +284,45 @@ def test_log_call_is_retired_from_the_contract() -> None:
     assert "calls.end_call_log" in PUBLISHED_METHODS
 
 
-async def test_server_refuses_a_second_start_as_call_already_logged(
+async def test_server_refuses_a_start_after_a_log_call_row_as_call_already_logged(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
+    # `log_call` is retired from the client, so the earlier row is put on the fake directly.
     async with open_call(site, credential, trusted_credential) as call:
-        writer_for(call, site).start()
-        await settle_tasks()
-        outcome = await call.trusted.call(
-            "calls.start_call_log",
-            {"direction": "inbound", "started_at": site.now.isoformat()},
-            idempotency_key=f"start-{REF}-again",
+        now = site.now
+        session = call.runtime.session_id or ""
+        site.call_logs[session] = FakeCallLog(
+            call_log_id=f"AI-CALL-{session}",
+            session=session,
+            principal="ai-trusted-runtime",
+            direction="inbound",
+            started_at=now,
+            ended_at=now,
+            summary="",
+            ticket_id=None,
+            outcome="",
+            contact=None,
         )
-    assert outcome.code == "policy_refused"
+        outcome = await call.trusted.call(
+            START_LOG_METHOD,
+            {"direction": "inbound", "started_at": now.isoformat()},
+            idempotency_key=f"start-{REF}",
+        )
+    assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert ("calls.start_call_log", "call_already_logged") in site.denials
 
 
-async def test_server_refuses_an_end_after_end_as_call_already_ended(
+async def test_server_refuses_an_end_of_a_finished_row_as_call_already_ended(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
         writer = writer_for(call, site, reason="guest_hangup")
         writer.start()
         await settle_tasks()
+        site.call_logs[call.runtime.session_id or ""].status = "Completed"  # finished elsewhere
         await writer.end(disconnected=False)
-        outcome = await call.trusted.call(
-            "calls.end_call_log",
-            {
-                "started_at": site.now.isoformat(),
-                "ended_at": site.now.isoformat(),
-                "status": "Completed",
-                "outcome": "unknown",
-                "summary": "Synthetic.",
-            },
-            idempotency_key=f"end-{REF}-again",
-        )
-    assert outcome.code == "policy_refused"
     assert ("calls.end_call_log", "call_already_ended") in site.denials
+    assert writer.state == "refused"
 
 
 def test_summary_builder_needs_no_log_call_fields() -> None:

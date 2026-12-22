@@ -18,9 +18,9 @@ turns it into a human in the LiveKit room and into a completed handoff:
    joining without publishing audio, never completes a handoff.
 3. Only a ``committed`` answer (``handoff_status`` ``transferred``, same staff user) counts. Then
    :func:`finish_handover` silences and closes the AI session and runs the normal end-of-call path
-   (``log_call`` then ``end_session``, once). A refused ``complete`` leaves the AI handling the
-   call, removes the human from the room and tells the model only a fixed status; an answer that
-   stays uncertain after bounded retries (same key) is never claimed either way.
+   (``end_session``, once; the call log is ended before it). A refused ``complete`` leaves the AI
+   handling the call, removes the human from the room and tells the model only a fixed status; an
+   answer that stays uncertain after bounded retries (same key) is never claimed either way.
 
 Nothing secret reaches the model: the handoff token and the room token live only in
 :class:`~receptionist.secrets.Secret` wrappers inside this module and the endpoint; the model is
@@ -437,6 +437,8 @@ class HandoffRuntime:
         self._reusable_grants: set[str] = set()  # ... whose person was seen to join and leave
         self._generation = 0  # bumped whenever the admission changes
         self._unconfirmed_grants: set[str] = set()  # grants with a send whose result is unknown
+        # The staff user of the last committed `handoff.complete` (None until one committed).
+        self.completed_staff_user: str | None = None
         self._closed = False
         self._conn_lost = False  # the room connection dropped since the last hold began
         self._cycles: dict[str, int] = {}
@@ -901,6 +903,7 @@ class HandoffRuntime:
                     and data.get("staff_user") == admission.staff_user
                 ):
                     self._unconfirmed_grants.discard(admission.grant_id)
+                    self.completed_staff_user = admission.staff_user  # the call log's receiver
                     return "committed"
                 return "unconfirmed"  # a committed answer that is not this handoff: never claimed
             if outcome.status in UNCERTAIN_STATUSES or outcome.retryable:
@@ -1116,7 +1119,7 @@ async def finish_handover(
     fixed_line: bool = True,
 ) -> None:
     """After ``handoff.complete`` committed: silence the AI, close its session, run the normal
-    end-of-call path once (``log_call`` then ``end_session``; the outcome is ``escalated`` from
+    end-of-call path once (``end_session``; the outcome is ``escalated`` from
     the committed evidence) and leave the room so caller and human talk to each other.
 
     The AI stops listening first, so no new turn starts; it then says one fixed line (not

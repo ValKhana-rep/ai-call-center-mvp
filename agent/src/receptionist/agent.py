@@ -44,6 +44,7 @@ from receptionist.booking import BookingRuntime, Clock, RuntimeConfirmation, utc
 from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, date_instructions
 from receptionist.call_binding import CallBinder, admit_call
 from receptionist.call_events import RECORD_METHOD, CallEventRecorder
+from receptionist.call_log import CallLogWriter
 from receptionist.call_state import CallStateSettings, Event, Transition
 from receptionist.call_wiring import (
     CallShutdown,
@@ -881,6 +882,16 @@ async def receptionist_session(ctx: JobContext) -> None:
         session_started=lambda: runtime.state != "new",
         audit=_audit_line,
     )
+    # S1-4c PR C: the call log, started at connect and ended once before end_session. The receiver
+    # is the staff user of the last committed handoff; the end reason is the machine's.
+    call_log = CallLogWriter(
+        trusted,
+        runtime,
+        call_key=external_ref(binding.call_key),
+        audit=_audit_line,
+        end_reason=lambda: supervisor_ref.machine.ctx.end_reason,
+        staff_user=lambda: handoff.completed_staff_user if handoff is not None else None,
+    )
     handoff: HandoffRuntime | None = None
     endpoint: HandoffRegistration | None = None
     closing = CloseWatch()
@@ -1002,6 +1013,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             audit=_audit_line,
             silence=silence,
             transcript=transcript_writer,
+            call_log=call_log,
             trusted=trusted,
             escalations=escalations,
             tasks=tasks,
@@ -1046,6 +1058,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         endpoint=lambda: endpoint,
         silence=silence,
         transcript=transcript_writer,
+        call_log=call_log,
     )
     ctx.add_shutdown_callback(shutdown)
     if not await runtime.start():

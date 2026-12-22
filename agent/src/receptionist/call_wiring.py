@@ -542,6 +542,7 @@ def build_effects(
     audit: Callable[[str], None],
     silence: SilenceKeepalive,
     transcript: Any,
+    call_log: Any,
     trusted: Any,
     escalations: EscalationMap,
     tasks: set[asyncio.Task[Any]] | None = None,
@@ -594,6 +595,14 @@ def build_effects(
     async def store_transcript(name: str) -> None:
         del name
         await transcript.store()
+
+    async def call_log_start(name: str) -> None:
+        del name
+        call_log.start()  # returns at once: the write is a tracked task (call_log.py)
+
+    async def call_log_end(name: str) -> None:
+        del name
+        await call_log.end(disconnected=closing.disconnected)  # raises only to ask for a retry
 
     async def end_session(name: str) -> None:
         del name
@@ -697,6 +706,8 @@ def build_effects(
         "ai.interrupt_if_live": ai_interrupt_if_live,
         "ledger.settle": ledger_settle,
         "frappe.session_keepalive": session_keepalive,
+        "frappe.call_log_start": call_log_start,
+        "frappe.call_log_end": call_log_end,
         "frappe.store_transcript": store_transcript,
         "frappe.end_session": end_session,
         "frappe.end_session_if_started": end_session_if_started,
@@ -760,9 +771,11 @@ class CallShutdown:
         endpoint: Callable[[], Any],
         silence: SilenceKeepalive,
         transcript: Any,
+        call_log: Any,
     ) -> None:
         self._supervisor = supervisor
         self._transcript = transcript
+        self._call_log = call_log
         self._silence = silence
         self._usage_ledger = usage_ledger
         self._binder = binder
@@ -792,6 +805,10 @@ class CallShutdown:
         await self._step("supervisor", self._supervisor.aclose())
         # S1-8w: one attempt at the transcript, only while pending and inside the retry window.
         await self._step("transcript", self._transcript.store_at_shutdown())
+        await self._step(
+            "call_log",
+            self._call_log.end_at_shutdown(disconnected=self._closing_watch.disconnected),
+        )
         try:
             self._usage_ledger.emit()
         except Exception as exc:

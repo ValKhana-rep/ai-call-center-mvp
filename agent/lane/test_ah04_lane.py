@@ -35,6 +35,7 @@ from tests.fake_llm import FakeLLM, FakeLLMResponse
 from tests.test_booking_scenarios import harness_confirms, say
 
 from receptionist.agent import Receptionist
+from receptionist.call_log import CallLogWriter
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
@@ -74,6 +75,8 @@ REQUIRED_CHECKS = (
     "booking.committed",
     "book.retry_same_key",
     "call_log.count",
+    "call_log.status",
+    "crm_call_log.count",
     "event.duration",
     "find.slot_found",
     "find.timezone",
@@ -243,6 +246,7 @@ class _Call:
     client: FrappeClient
     trusted: FrappeClient
     runtime: SessionRuntime
+    writer: CallLogWriter
 
 
 @asynccontextmanager
@@ -261,9 +265,11 @@ async def _open_call(
         FrappeClient(frappe_url, trusted, session=context, transport=transport) as trusted_client,
     ):
         runtime = SessionRuntime(client, trusted_client, external_session_ref=ref, clock=_now)
+        writer = CallLogWriter(trusted_client, runtime, call_key=ref, clock=_now)
         try:
-            yield _Call(client, trusted_client, runtime)
+            yield _Call(client, trusted_client, runtime, writer)
         finally:
+            await writer.end(disconnected=True)  # calls.end_call_log, before end_session
             await runtime.close(disconnected=True)
 
 
@@ -398,6 +404,7 @@ async def _converse(
     ledger.check("session.started", started, "true", str(started).lower())
     if not started:
         return None
+    call.writer.start()  # calls.start_call_log at connect, as a tracked task
     agent = Receptionist(call.client, trusted=call.trusted, clock=_now)
     llm = FakeLLM()
     _add_tool_step(llm, T_VERIFY, "verify_customer", {"contact_ref": CONTACT_EMAIL}, "lane-vc-1")
@@ -533,10 +540,17 @@ async def _check_session(ledger: Ledger, admin: _Admin, ref: str) -> None:
     sessions = await admin.rows("AI Session", [["external_session_ref", "=", ref]], ["name"])
     ledger.check("session.count", len(sessions) == 1, "1", str(len(sessions)))
     if len(sessions) == 1:
-        call_logs = await admin.rows(
-            "TP Call Log", [["name", "=", f"AI-CALL-{sessions[0]['name']}"]], ["name"]
+        name = sessions[0]["name"]
+        tp = await admin.rows("TP Call Log", [["name", "=", f"AI-CALL-{name}"]], ["name", "status"])
+        ledger.check("call_log.count", len(tp) == 1, "1", str(len(tp)))
+        ledger.check(
+            "call_log.status",
+            len(tp) == 1 and tp[0]["status"] == "Completed",
+            "Completed",
+            str(tp[0]["status"]) if tp else "none",
         )
-        ledger.check("call_log.count", len(call_logs) == 1, "1", str(len(call_logs)))
+        crm = await admin.rows("CRM Call Log", [["name", "=", f"AI-CRM-CALL-{name}"]], ["name"])
+        ledger.check("crm_call_log.count", len(crm) == 1, "1", str(len(crm)))
 
 
 async def _run(ledger: Ledger, env: LaneEnv, creds: dict[str, ApiCredential]) -> None:
