@@ -2159,6 +2159,14 @@ test("file:// URLs are masked as local paths, Windows and POSIX alike", () => {
   assert.equal(r.redact("fetch https://example.test/x and wss://example.test/y"), "fetch https://example.test/x and wss://example.test/y", "network URLs stay");
 });
 
+// P-32: a double quote inside a double-quoted file URL does not end the span: only the last double quote on the line does.
+test("a double-quoted file URL that holds a double quote is masked whole", () => {
+  const r = makeRedactor([]);
+  const inner = r.redact('open "file:///home/op/a"b/private.json" failed');
+  assert.equal(inner, 'open "file://[PATH]', "not the line's last double quote: masked to the end of the line");
+  assert.equal(r.redact('open "file:///home/op/a"b/private.json"\nnext'), 'open "file://[PATH]\nnext', "the next line stays");
+});
+
 // Round 8, item 3: a file URL with an apostrophe and a space, built by Node's own pathToFileURL, in each quoting context.
 test("file URL with an apostrophe and a space is masked whole in double quotes, single quotes and unquoted", async () => {
   const { pathToFileURL } = await import("node:url");

@@ -680,6 +680,27 @@ async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body
     assert "[redacted:" in body
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("it is five six\u2026", "seven eight"),
+        ("it is five six", "\u2013 seven eight"),
+        ("it is five six \u2014", "seven eight"),
+        ('it is "five six"', "seven eight"),
+        ("it is five six", "'seven eight'"),
+        ("it is \u2018five six\u2019", "seven eight"),
+        ("it is five six", "\u201cseven eight\u201d"),
+    ],
+)
+async def test_spoken_digits_split_at_edge_punctuation_are_not_stored(
+    first: str, second: str
+) -> None:
+    buffer, clock = _transcript_of([user(first, BASE), user(second, BASE + timedelta(seconds=1))])
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert "five six" not in body and "seven eight" not in body
+    assert "[redacted:number]" in body
+
+
 async def test_a_guest_split_with_an_ai_turn_between_the_halves_is_not_stored() -> None:
     # The guest says the halves of a reference, and the receptionist speaks in between (P3).
     buffer, clock = _transcript_of(

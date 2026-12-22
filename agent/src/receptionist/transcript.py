@@ -90,7 +90,7 @@ _SEPARATOR: Final = r"[\s,.\-]*"
 # ("4111 1111 1,", "is it 1234?") are not part of the joined speech: they are left out of the join
 # and kept in the stored text.
 _TURN_JOIN: Final = "\n"
-_TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-"
+_TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-\u2026\u2013\u2014\"'\u2018\u2019\u201c\u201d"
 _DIGIT: Final = re.compile(r"[0-9]")
 # The characters a card or a digit run may have between its digits.
 _RUN_GAP: Final = re.compile(r"[\s().-]*")
