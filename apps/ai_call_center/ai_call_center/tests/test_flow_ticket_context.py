@@ -396,6 +396,13 @@ class TestTicketContextRead(_ContextCase):
 		data = self._read()
 		self.assertEqual(data["next_appointment"]["service_code"], None)
 
+	def test_next_appointment_names_the_staff_catalogue_treatment_and_not_other(self) -> None:
+		# The staff treatment is read where the AI code is blank; "other" is not a catalogue code, so it is null.
+		for staff, expected in (("salt-and-cedar-ritual", "salt-and-cedar-ritual"), ("other", None)):
+			with self.subTest(staff=staff):
+				self.site.appointments[0].update(ai_service_code=None, staff_service_code=staff)
+				self.assertEqual(self._read()["next_appointment"]["service_code"], expected)
+
 	def test_audit_names_the_anchor_and_the_exact_row_count(self) -> None:
 		# AUD-03: one read row for the anchor; withheld context counts zero rows.
 		self._read()
