@@ -40,6 +40,7 @@ The shared ValKhana rules read their project values from this table.
 | Fast check and required check | `root-checks` (fast), `ci` (required gate) |
 | Pre-PR command | `~/prepr/prepr-check.sh <repo-dir> [base-ref]` |
 | Where lint, tests and builds must not run | the owner's laptop, including node tests and one-line scripts |
+| Code approved to run on the owner's laptop | none |
 | Jobs in one PR run, runners available, PRs in CI at once | about 10 jobs per PR run, about 20 runners shared, 2 PRs in CI at once (3 when jobs start within about 5 minutes) |
 | Security files (clearance needed) | names with auth, permission, secret, credential or role, plus guards, tokens, redaction and session code |
 | Full Stop paths | `.github/`, `deploy/`, `AGENTS.md`, `SECURITY.md`, and files with auth, permission, secret, credential or role in the name; each needs `FULL STOP OK #<n> at <full sha>` quoting the owner's approval |
@@ -56,11 +57,13 @@ The shared ValKhana rules read their project values from this table.
   required `ci`, and no open owner decision. The implementing model never reviews its own
   change.
 - External models (e.g. Sol, Gemini Hydrogen) give feedback only, after the work is done.
-  They never replace the Opus review. The one exception is the Sol gate: a PR that touches a
-  security file or a sensitive area (see the project profile) does not merge until the
-  coordinator sends `SOL CLEAR #<n> at <full sha>` for the exact head, after the coordinator
-  has checked the external review's findings in the code. The external model never decides;
-  the coordinator's clearance does. A clearance never carries over to a new head.
+  They never replace the Opus review and never block a merge on their own. Two exceptions, both
+  decided by the coordinator and not by the external model:
+  - Sensitive areas (see the project profile): review starts after the coordinator's `SOL CLEAR`.
+    Only a serious finding that the coordinator has confirmed in the code holds the PR
+    (`SOL HOLD`), until it is fixed on the head being merged.
+  - Security files: no merge without `SOL CLEAR #<n> at <full sha>` for the exact head. It never
+    carries over to a new head.
 - No reviewer substitution: a missing review is never a PASS. Keep the PR not-ready and report.
 - Verdicts are PASS, FAIL, INCOMPLETE or STALE. A PASS never carries to a newer head;
   that is STALE and needs a fresh review.
@@ -106,9 +109,9 @@ The shared ValKhana rules read their project values from this table.
   GitHub CI runs it.
 - Memory limit on Main: at most 3 working agents at once, back to 2 after any out-of-memory
   kill; at most 2 pre-PR checks at once, with single-worker tests.
-- Nothing runs on the owner's laptop, one-line scripts included. If a project decision really
-  needs code to run there, ask the owner first with the exact command and the reason; the
-  owner approves or rejects each time.
+- By default nothing runs on the owner's laptop, one-line scripts included. If a project's design
+  needs code to run there, the coordinator asks the owner once for that project. The owner
+  approves or rejects it, and an approval is recorded in the project profile.
 - Frappe test shards and the image build run only on GitHub CI.
 - The PR body needs a `## Validation` heading. Put the pre-PR script summary there and,
   for changes that deploy to the Hub, Hub Preview evidence (command output or
