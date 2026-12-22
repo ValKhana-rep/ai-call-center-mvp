@@ -169,7 +169,6 @@ def reported_code(ai_code: str | None, staff_code: str | None) -> str | None:
 	return ai_code or (staff_code if staff_code in service_catalogue.BY_CODE else None)
 
 
-
 def require_ai_booking(doc: Document) -> None:
 	"""The AI never moves a booking staff made (no ``ai_service_code``), whatever treatment staff picked."""
 	if not doc.get("ai_service_code"):
