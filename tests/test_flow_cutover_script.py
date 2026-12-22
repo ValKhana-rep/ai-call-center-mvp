@@ -521,3 +521,12 @@ def test_the_rollback_text_stops_the_container_before_the_layer_is_removed() -> 
     assert text.index("rm -s -f $FLOW_SERVICE") < text.index("ai_call_center.flow_cutover.revert")
     # the warning about a plain up with the layer present
     assert "plain" in text and "up -d" in text
+
+
+def test_a_preview_cutover_adds_nothing_about_wren(stack: Stack) -> None:
+    # The Wren overlay is tracked, so it always exists. Only the Demo's own dc.sh may carry it.
+    result = stack.run("--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stack.calls()
+    assert all("wren" not in call.lower() for call in stack.calls())
+    assert "wren" not in result.stdout.lower()

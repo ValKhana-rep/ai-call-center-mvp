@@ -1794,3 +1794,71 @@ def test_create_site_leaves_the_compose_list_alone_when_missing(tmp_path: Path) 
     lines = result.stdout.splitlines()
     assert lines[-1] == "/base/compose.yaml", lines
     assert "compose.nginx-header" not in result.stdout
+
+
+# ---- Demo Wren edge overlay (deploy/README.md section 13)
+#
+# The overlay file is tracked, so its presence says nothing about the stack. It belongs in the
+# Demo's own compose wrapper (dc.sh), never added by a script because it exists. create-site.sh
+# builds its own compose list, so it takes an explicit opt-in: WREN_FRONTEND_OVERLAY=1.
+
+
+@pytest.mark.parametrize("name", ["refresh.sh", "flow-cutover.sh"])
+def test_wrapper_scripts_add_nothing_about_wren(name: str) -> None:
+    text = (REPO_ROOT / "deploy" / name).read_text(encoding="utf-8")
+    assert "wren" not in text.lower()
+
+
+def _wren_block(text: str) -> str:
+    start = text.index("# The Demo Wren edge overlay")
+    return text[start : text.index("\nfi\n", start) + len("\nfi\n")]
+
+
+def _run_create_site_wren(tmp_path: Path, opt_in: str | None) -> subprocess.CompletedProcess[str]:
+    """create-site.sh Wren block with a stand-in compose list; the overlay file exists."""
+    assert BASH is not None
+    repo = tmp_path / "repo"
+    overlay = repo / "deploy" / "compose" / "compose.wren-frontend.yaml"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_text("services: {}\n", encoding="utf-8")
+    body = (
+        "set -euo pipefail\n"
+        f'REPO_ROOT="{repo.as_posix()}"\n'
+        'FRAPPE_COMPOSE=(docker compose -p frappe -f "/base/compose.yaml")\n'
+        + _wren_block(CREATE_SITE_TEXT)
+        + 'printf "%s\\n" "${FRAPPE_COMPOSE[@]}"\n'
+    )
+    env = dict(os.environ)
+    env.pop("WREN_FRONTEND_OVERLAY", None)
+    if opt_in is not None:
+        env["WREN_FRONTEND_OVERLAY"] = opt_in
+    return subprocess.run(  # noqa: S603
+        [BASH, "-c", body], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+def test_create_site_wren_overlay_is_added_before_the_first_compose_call() -> None:
+    wren = CREATE_SITE_TEXT.index("# The Demo Wren edge overlay")
+    assert CREATE_SITE_TEXT.index(HDR_END) < wren < CREATE_SITE_TEXT.index("backend() {")
+
+
+@needs_bash
+@pytest.mark.parametrize("opt_in", [None, "", "0"])
+def test_create_site_without_opt_in_adds_nothing_about_wren(
+    tmp_path: Path, opt_in: str | None
+) -> None:
+    result = _run_create_site_wren(tmp_path, opt_in)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "/base/compose.yaml"
+    assert "wren" not in result.stdout.replace(tmp_path.as_posix(), "").lower()
+
+
+@needs_bash
+def test_create_site_adds_the_wren_overlay_on_opt_in(tmp_path: Path) -> None:
+    result = _run_create_site_wren(tmp_path, "1")
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-2] == "-f", lines
+    assert lines[-1].endswith("deploy/compose/compose.wren-frontend.yaml"), lines
+    # The compose args carry the full path by design; the log lines before them must not.
+    assert tmp_path.as_posix() not in "\n".join(lines[: lines.index("docker")])

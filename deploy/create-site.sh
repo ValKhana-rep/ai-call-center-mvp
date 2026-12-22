@@ -66,6 +66,13 @@ elif [ -e "$HDR_REQUIRED" ]; then
 fi
 # END hub-https header overlay
 FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
+# The Demo Wren edge overlay (deploy/README.md section 13): the frontend joins wren_edge so nginx reaches wren-demo.
+# This script builds its own compose list (not through dc.sh), so it takes an explicit opt-in. Demo only: never set
+# it for another stack. The file is tracked, so its presence decides nothing.
+if [ "${WREN_FRONTEND_OVERLAY:-0}" = "1" ]; then
+  FRAPPE_COMPOSE+=(-f "${REPO_ROOT}/deploy/compose/compose.wren-frontend.yaml")
+  printf 'Wren edge overlay requested (WREN_FRONTEND_OVERLAY=1): included in every compose call\n'
+fi
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
 
 echo "=== Preflight: compose project ${COMPOSE_PROJECT} (COMPOSE_PROJECT) ==="

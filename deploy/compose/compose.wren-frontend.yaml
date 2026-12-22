@@ -1,0 +1,15 @@
+# Frappe frontend overlay for the Demo Wren sidecar (deploy/README.md section 13). Layer it on the Demo stack only:
+# add it to the file list of the Demo dc.sh, never to another stack. It creates wren_edge and attaches ONLY the
+# frontend to it, so nginx can proxy the Wren path to http://wren-demo:8787 by service name. No other Frappe service
+# joins it.
+# The frontend must be recreated after this overlay is first applied (a running container gains no new network).
+services:
+  frontend:
+    networks:
+      - default
+      - wren_edge
+
+networks:
+  wren_edge:
+    name: ${WREN_DEMO_EDGE_NETWORK:?set WREN_DEMO_EDGE_NETWORK}
+    driver: bridge
