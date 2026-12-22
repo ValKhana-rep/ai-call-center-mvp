@@ -78,6 +78,7 @@ def test_protected_set_covers_ai_nod_and_desk_roles() -> None:
         "AI Operations Manager",
         "Agent",
         "Agent Manager",
+        "AI Test Inbox",
     ):
         assert role in guard.PROTECTED_ROLES
 

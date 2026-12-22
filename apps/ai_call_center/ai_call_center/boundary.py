@@ -68,6 +68,8 @@ APP_PREFIX = "ai_call_center."
 AI_RECEPTIONIST = "AI Receptionist"
 AI_AUTOMATION = "AI Automation"  # the n8n principal `ai-automation` (AUTO-02, docs/12 §1, §4.1)
 AI_TRUSTED_RUNTIME = "AI Trusted Runtime"
+# Human-only role of the simulated verification inbox; an AI principal can never hold it (ai_principal_guard).
+AI_TEST_INBOX = "AI Test Inbox"
 # Roles that make a user an AI principal: throttled, never treated as staff.
 AI_PRINCIPAL_ROLES = frozenset({AI_RECEPTIONIST, AI_AUTOMATION})
 # All three AI service roles (conversational receptionist, n8n automation principal, trusted runtime). A holder
@@ -330,6 +332,9 @@ class MethodSpec:
 	# Fields that must travel in the request BODY: present in the URL query string -> 400 ``invalid_request``
 	# (``secret_in_query_string``), before field validation; the value is never read, echoed or logged.
 	body_only: tuple[str, ...] = ()
+	# People only: refuses every AI principal (any of AI_ROLES, or the configured receptionist) even if it also
+	# holds a listed role (see :func:`authorize`).
+	human_only: bool = False
 
 
 @dataclass
@@ -375,6 +380,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.verification.verify_customer",  # SEC-02e
 		"ai_call_center.api.verification.read_verification_token",  # SEC-02e
 		"ai_call_center.api.verification.complete_verification",  # SEC-02e
+		"ai_call_center.api.verification.list_test_messages",  # BL-01 (test-inbox user, no AI principal)
 		"ai_call_center.api.customer.get_my_profile",  # SEC-02f
 		"ai_call_center.api.customer.update_profile_field",  # SEC-02f
 		"ai_call_center.api.management.request_action",  # NOD-02c
@@ -667,6 +673,8 @@ def authorize(user: str, spec: MethodSpec, *, fresh: bool = False) -> str:
 		if role in roles:
 			if spec.runtime_only and is_conversational(user, roles):
 				raise Forbidden("conversational_principal_refused")
+			if spec.human_only and (AI_ROLES & roles or is_conversational(user, roles)):
+				raise Forbidden("ai_principal_refused")
 			return role
 	raise Forbidden("role_missing")
 
@@ -1128,6 +1136,7 @@ def ai_method(
 	session: str | None = None,
 	runtime_only: bool = False,
 	body_only: Iterable[str] = (),
+	human_only: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 	"""Whitelist ``fn`` behind the AI boundary. Covered methods must use this, never bare whitelist."""
 
@@ -1142,6 +1151,7 @@ def ai_method(
 			session=session,
 			runtime_only=runtime_only,
 			body_only=tuple(body_only),
+			human_only=human_only,
 		)
 		if unknown := sorted(set(spec.body_only) - set(spec.fields)):
 			# a typo here would silently disable the query-string refusal: fail at import instead

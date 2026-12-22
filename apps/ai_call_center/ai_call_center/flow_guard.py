@@ -128,6 +128,7 @@ ACC_ROLES = frozenset(
 		"AI Receptionist",
 		"AI Trusted Runtime",
 		"AI Automation",
+		"AI Test Inbox",
 	}
 )
 # The methods a Flow ``call_api`` may reach (FLOW-PARITY T2): the ACC report runner, ``ticket_detail`` and ``request_action``.
