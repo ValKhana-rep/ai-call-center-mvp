@@ -95,7 +95,7 @@ Applied in this order by the worker and again by the server. Each match becomes 
 
 | Order | Kind | Rule | Status |
 |---|---|---|---|
-| 1 | `code` | the exact verification codes issued in this call (the worker holds them in memory; never sent to Frappe) | new, worker only, S1-8 |
+| 1 | `code` | verification codes of this call. The worker holds in memory only the codes the caller typed (never sent to Frappe). The server masks every code issued in the session by matching 6-unit digit or digit-word windows (digit, space, dash, dot, comma separators) against the stored salted, peppered `code_hash` | S1-8 (worker), S1-8/BL-01 (server) |
 | 2 | `email` | `call_redaction` `email` rule | existing |
 | 3 | `secret` | value after a credential keyword | existing |
 | 4 | `token` | 12+ mixed letters and digits | existing |
