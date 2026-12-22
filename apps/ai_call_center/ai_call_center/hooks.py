@@ -43,13 +43,15 @@ after_migrate = [
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
-	# I2b C11-C13 (docs/12 §2.7): flags the Flow Triggers, Public Flow Agents and Flow User holders. Flags, never changes.
-	"ai_call_center.flow_guard.assert_flow_controls",
 	# I6b (council D5, C13 pattern): FLAG (log + audit, never change) enabled core Automation flows and Auto Repeats that
 	# target ACC protected or audited doctypes or run as an AI user. The run-time refusal is the "*" doc_events hook below.
 	"ai_call_center.automation_guard.flag_automation_rows",
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
+	# I2b C11-C13 (docs/12 §2.7): flags the Flow Triggers, Public Flow Agents and Flow User holders. Flags, never changes.
+	# P-125: after ensure_pilot_config, so the audit reports the end state (the pilot step switches the built-in
+	# Assistant off). Before insights_security.assert_compliant, which can throw and would skip this audit.
+	"ai_call_center.flow_guard.assert_flow_controls",
 	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
 	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
 	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
