@@ -73,11 +73,8 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # S1-5: the bound session's verification as the server holds it (read only).
         MethodSpec("session.verification_state", "GET", keyed=False),
         # SEC-02e verification rows (docs/12 §1.5, §2.1). `verify_customer` is the only model
-        # tool; the other two are trusted-runtime only, headerless and never model tools.
+        # tool; `complete_verification` is trusted-runtime only, headerless and never a model tool.
         MethodSpec("verification.verify_customer", "POST", keyed=False),
-        MethodSpec(
-            "verification.read_verification_token", "POST", keyed=False, session_header=False
-        ),
         MethodSpec("verification.complete_verification", "POST", keyed=True, session_header=False),
         # SEC-02f customer profile rows (docs/12 §1.7, §2.1).
         MethodSpec("customer.get_my_profile", "GET", keyed=False),
@@ -108,7 +105,6 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
         "session.start_session",
         "session.end_session",
         "session.verification_state",
-        "verification.read_verification_token",
         "verification.complete_verification",
         "booking.confirm_booking_choice",
         "calls.log_call",

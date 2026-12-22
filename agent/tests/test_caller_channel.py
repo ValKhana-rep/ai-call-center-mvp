@@ -1,4 +1,4 @@
-"""R10: the caller's runtime-only RPC channel (code entry, simulated delivery, confirmation).
+"""R10: the caller's runtime-only RPC channel (code entry, confirmation).
 
 Hermetic: the channel is driven through the same handler the LiveKit SDK calls
 (``rtc.RpcInvocationData``), with the contract fake behind both principals; nothing connects to
@@ -32,7 +32,6 @@ from receptionist.caller_channel import (
     PAYLOAD_MAX,
     RPC_CHOICE,
     RPC_CODE,
-    RPC_DELIVER,
     RPC_METHODS,
     RPC_STATE,
     STATUS_INSTRUCTIONS,
@@ -58,7 +57,6 @@ from tests.session_support import (
     CALLER_EMAIL,
     COMPLETE,
     LOG,
-    READ,
     Call,
     open_call,
     seed_contacts,
@@ -117,11 +115,10 @@ async def propose(agent: Receptionist, slot: str = SLOT_1400) -> None:
     await agent._booking.tools.propose_booking("book", slot_id=slot)
 
 
-async def verify_over_rpc(agent: Receptionist, room: FakeParticipant) -> None:
+async def verify_over_rpc(site: FakeSite, agent: Receptionist, room: FakeParticipant) -> None:
     await start_challenge(agent)
-    delivered = await room.invoke(RPC_DELIVER)
-    assert delivered["result"] == "delivered"
-    assert (await room.invoke(RPC_CODE, {"code": delivered["code"]}))["result"] == "verified"
+    code = site.take_inbox_code()
+    assert (await room.invoke(RPC_CODE, {"code": code}))["result"] == "verified"
 
 
 def wrong(code: str) -> str:
@@ -160,7 +157,6 @@ async def test_requests_from_a_non_caller_or_before_linking_are_ignored(
         sent = len(site.requests)
         for method, payload in (
             (RPC_STATE, ""),
-            (RPC_DELIVER, ""),
             (RPC_CODE, {"code": "123456"}),
             (RPC_CHOICE, {"ref": "x", "approved": True}),
         ):
@@ -171,7 +167,7 @@ async def test_requests_from_a_non_caller_or_before_linking_are_ignored(
         # Before the session links a caller, nobody is the caller.
         unlinked = agent.caller_channel(lambda: None)
         assert unlinked is not None
-        assert json.loads(await unlinked.handle(RPC_DELIVER, CALLER, "")) == {"result": "forbidden"}
+        assert json.loads(await unlinked.handle(RPC_STATE, CALLER, "")) == {"result": "forbidden"}
         assert len(site.requests) == sent
         assert notes == []
         assert agent.verification_entry is not None
@@ -185,7 +181,6 @@ async def test_requests_from_a_non_caller_or_before_linking_are_ignored(
     [
         (RPC_STATE, "not json"),
         (RPC_STATE, '{"extra": 1}'),
-        (RPC_DELIVER, "[]"),
         (RPC_CODE, ""),
         (RPC_CODE, "{}"),
         (RPC_CODE, "null"),
@@ -247,10 +242,10 @@ async def test_an_exception_is_answered_as_failed_without_its_text(
     assert all(r.exc_info is None for r in caplog.records)
 
 
-# --- verification: delivery and code entry ------------------------------------------------------
+# --- verification: code entry only, nothing delivers the code to the caller ---------------------
 
 
-async def test_caller_receives_and_enters_the_code_over_rpc(
+async def test_caller_enters_the_inbox_code_and_no_method_returns_it(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with live_call(site, credential, trusted_credential) as (call, agent, room, notes):
@@ -259,26 +254,26 @@ async def test_caller_receives_and_enters_the_code_over_rpc(
             "verification": None,
             "confirmation": None,
         }
-        assert await room.invoke(RPC_DELIVER) == {"result": "none"}  # no challenge yet
         await start_challenge(agent)
         state = await room.invoke(RPC_STATE, "{}")
         assert set(state["verification"]) == {"expires_at"}  # no challenge ID
-        delivered = await room.invoke(RPC_DELIVER)
-        assert delivered["result"] == "delivered"
-        assert delivered["code"] == next(iter(site.challenges.values())).code
-        assert await room.invoke(RPC_DELIVER) == {"result": "none"}  # once only
-        assert await room.invoke(RPC_CODE, {"code": delivered["code"]}) == {"result": "verified"}
+        channel = agent.caller_channel(lambda: CALLER)
+        assert channel is not None
+        removed = await channel.handle("receptionist.verification.deliver", CALLER, "")
+        assert json.loads(removed) == {"result": "unsupported"}
+        code = site.take_inbox_code()
+        assert code == next(iter(site.challenges.values())).code
+        assert code not in removed + json.dumps(await room.invoke(RPC_STATE))
+        assert await room.invoke(RPC_CODE, {"code": code}) == {"result": "verified"}
         assert call.client.session.is_verified(site.now)
         assert notes == [STATUS_INSTRUCTIONS["verified"]]
         assert (await room.invoke(RPC_STATE))["verification"] is None
-        # Delivered again after success: nothing pending, nothing announced.
-        assert await room.invoke(RPC_CODE, {"code": delivered["code"]}) == {
-            "result": "no_challenge"
-        }
+        # Entered again after success: nothing pending, nothing announced.
+        assert await room.invoke(RPC_CODE, {"code": code}) == {"result": "no_challenge"}
         assert notes == [STATUS_INSTRUCTIONS["verified"]]
     assert site.verifications == 1
-    trusted_paths = [r for r in site.requests if r.path in (READ, COMPLETE)]
-    assert len(trusted_paths) == 3  # read, read again (refused: once only), complete
+    trusted_paths = [r for r in site.requests if r.path == COMPLETE]
+    assert len(trusted_paths) == 1  # the runtime never reads the code
     assert all(r.headers["authorization"].startswith(TRUSTED_AUTH) for r in trusted_paths)
 
 
@@ -289,7 +284,7 @@ async def test_wrong_code_expired_challenge_and_no_challenge(
         assert await room.invoke(RPC_CODE, {"code": "123456"}) == {"result": "no_challenge"}
         assert notes == []
         await start_challenge(agent)
-        code = (await room.invoke(RPC_DELIVER))["code"]
+        code = site.take_inbox_code()
         assert await room.invoke(RPC_CODE, {"code": wrong(code)}) == {"result": "rejected"}
         assert notes == [STATUS_INSTRUCTIONS["not_accepted"]]
         assert not call.client.session.is_verified(site.now)
@@ -314,7 +309,7 @@ async def test_confirmation_binds_the_pending_proposal_and_the_runtime_token(
         assert await room.invoke(RPC_CHOICE, {"ref": "r-none", "approved": True}) == {
             "result": "superseded"
         }
-        await verify_over_rpc(agent, room)
+        await verify_over_rpc(site, agent, room)
         notes.clear()
         await propose(agent)
         state = await room.invoke(RPC_STATE)
@@ -360,7 +355,7 @@ async def test_decline_and_expiry_drop_the_proposal_without_a_confirmation(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with live_call(site, credential, trusted_credential) as (_call, agent, room, notes):
-        await verify_over_rpc(agent, room)
+        await verify_over_rpc(site, agent, room)
         notes.clear()
         await propose(agent)
         ref = (await room.invoke(RPC_STATE))["confirmation"]["ref"]
@@ -436,7 +431,7 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
             channel.register(room)
             await session.start(agent)
             await session.run(user_input="Please verify me.")
-            code = (await room.invoke(RPC_DELIVER))["code"]
+            code = site.take_inbox_code()
             assert (await room.invoke(RPC_CODE, {"code": wrong(code)}))["result"] == "rejected"
             for handle in handles:
                 await handle
@@ -538,8 +533,7 @@ async def test_rpc_payloads_reach_no_exported_span_with_this_workers_setup(
         if reconnect:
             rpc_tracing.install(participant)  # the SDK's listener on a reconnect...
             room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
-        delivered = json.loads(await invoke(participant, RPC_DELIVER, "", identity=CALLER))
-        code = delivered["code"]
+        code = site.take_inbox_code()
         verdict = await invoke(participant, RPC_CODE, json.dumps({"code": code}), identity=CALLER)
         assert json.loads(verdict) == {"result": "verified"}
     text = exported_text(spans)
@@ -645,7 +639,7 @@ async def test_two_concurrent_deliveries_of_one_answer_are_announced_once(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with live_call(site, credential, trusted_credential) as (call, agent, room, notes):
-        await verify_over_rpc(agent, room)
+        await verify_over_rpc(site, agent, room)
         await propose(agent)
         state = await room.invoke(RPC_STATE)
         ref = state["confirmation"]["ref"]

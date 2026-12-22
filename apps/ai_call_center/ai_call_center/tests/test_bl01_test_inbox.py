@@ -17,7 +17,7 @@ from ai_call_center import verification
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.tests.support import Principal, Response, http, quiet_for, start_http
 from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE, captured_logs
-from ai_call_center.tests.test_sec02e_verification import CHALLENGE, READ, VerificationTestCase
+from ai_call_center.tests.test_sec02e_verification import CHALLENGE, VerificationTestCase
 
 INBOX = "ai_call_center.api.verification.list_test_messages"
 INBOX_ROLE = "AI Test Inbox"
@@ -60,11 +60,11 @@ class TestVerificationTestInbox(VerificationTestCase):
 				pluck="reason",
 			)
 			self.assertEqual(audit, ["inbox_code_read"])
-		# Once: neither the inbox again nor the trusted runtime gets the same code.
+		# Once: the inbox does not return the same code again, and nothing is left to read.
 		self.assertEqual(self.messages_for(by_email, by_phone), [])
-		self.assertRefused(self.read(by_email), 404, "not_found", "no_message", action=READ)
+		self.assertFalse(verification._outbox_pop(by_email))
 
-	def test_a_code_the_trusted_runtime_read_is_not_in_the_inbox(self) -> None:
+	def test_a_message_already_consumed_is_not_in_the_inbox(self) -> None:
 		_sid, session = self.session()
 		challenge = self.challenge(session, self.email)
 		self.code_for(challenge)

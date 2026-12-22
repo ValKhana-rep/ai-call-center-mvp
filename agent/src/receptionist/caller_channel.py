@@ -1,17 +1,14 @@
 """The caller's runtime-only input channel: room RPC methods that bypass the LLM (REC-02 R10).
 
 On a live LiveKit call the caller's browser (the simulated caller device) talks to the trusted
-runtime through four RPC methods registered on the agent's local participant
+runtime through three RPC methods registered on the agent's local participant
 (``rtc.LocalParticipant.register_rpc_method``). The request and the response travel only between
 the caller's browser and this process: nothing here is added to the chat context, passed as a
 tool argument or result, written to a log line or put into the call-log summary.
 
 - :data:`RPC_STATE` — what is awaiting the caller: a verification code entry (``expires_at``
-  only; no challenge ID) and/or a booking proposal to confirm (the runtime-local ``ref``, action,
-  display summary, ``expires_at``; never the server's confirmation token).
-- :data:`RPC_DELIVER` — the pilot's simulated trusted delivery (S2): the runtime reads the
-  server-generated code once (``read_verification_token``, trusted-runtime credential) and hands it
-  to the caller's device. Nothing is sent by SMS, email or WhatsApp.
+  only; no challenge ID and never a code) and/or a booking proposal to confirm (the runtime-local
+  ``ref``, action, display summary, ``expires_at``; never the server's confirmation token).
 - :data:`RPC_CODE` — the code the caller enters, passed straight to :class:`VerificationEntry`.
 - :data:`RPC_CHOICE` — the caller's answer to the pending proposal named by its ``ref``, passed
   straight to :class:`RuntimeConfirmation`, which sends the confirmation token it holds; a
@@ -40,10 +37,9 @@ from receptionist.verification import CODE_MAX, ID_MAX, VerificationEntry
 logger = logging.getLogger("agent.caller_channel")
 
 RPC_STATE: Final = "receptionist.state"
-RPC_DELIVER: Final = "receptionist.verification.deliver"
 RPC_CODE: Final = "receptionist.verification.submit"
 RPC_CHOICE: Final = "receptionist.confirmation.answer"
-RPC_METHODS: Final = (RPC_STATE, RPC_DELIVER, RPC_CODE, RPC_CHOICE)
+RPC_METHODS: Final = (RPC_STATE, RPC_CODE, RPC_CHOICE)
 PAYLOAD_MAX: Final = 512  # bytes; a code is at most 64 characters, a ref 140
 
 # Fixed, non-secret status the model may hear (never a code, ref, token or count).
@@ -207,8 +203,6 @@ class CallerChannel:
                 return _reply("forbidden")
             if method == RPC_STATE:
                 return self._state(payload)
-            if method == RPC_DELIVER:
-                return await self._deliver(payload)
             if method == RPC_CODE:
                 return await self._submit(payload)
             if method == RPC_CHOICE:
@@ -235,15 +229,6 @@ class CallerChannel:
                 "expires_at": choice.expires_at.isoformat(),
             },
         )
-
-    async def _deliver(self, payload: str) -> str:
-        if _payload(payload, {}) is None:
-            return _reply("invalid")
-        code = await self._entry.simulated_delivery()
-        if code is None:
-            return _reply("none")
-        # The only place the code leaves the runtime: to the caller's own device (S2).
-        return _reply("delivered", code=code.reveal())
 
     async def _submit(self, payload: str) -> str:
         data = _payload(payload, {"code": str})

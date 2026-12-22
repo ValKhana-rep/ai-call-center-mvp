@@ -11,7 +11,7 @@ leave ``AI Action Log`` audit rows, so this script is not strictly zero-write):
   ``System Settings``, and ``User`` native reads are refused (401/403).
 - FB-AUTH-01: Auth & role boundary -- unauthenticated requests to ``ping``, ``find_slots``, and
   ``/api/resource/Appointment`` get 401/403; wrong-role receptionist requests to
-  ``read_verification_token`` and ``frappe.client.get_count`` get 403/401; disabled
+  ``list_test_messages`` and ``frappe.client.get_count`` get 403/401; disabled
   ``testonly.journal_probe`` (GET) returns 404; MCP posture checked per explicit ``--mcp-mode``:
   ``disabled`` (``enable_mcp == 0`` and Desk ``staff`` gets 404 on ``/api/v2/mcp``, 403 fails) or
   ``nod-allowlist`` (``enable_mcp == 1`` and ``receptionist`` is refused 403 on ``/api/v2/mcp``).

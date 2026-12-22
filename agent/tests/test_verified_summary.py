@@ -30,7 +30,7 @@ async def test_a_validated_verification_reads_yes(
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        assert await entry_of(runtime).submit(await deliver(runtime)) == "verified"
+        assert await entry_of(runtime).submit(deliver(site)) == "verified"
         await call.runtime.close()
     assert "Caller verified: yes." in logged_summary(site)
 
@@ -42,7 +42,7 @@ async def test_a_refused_completion_reads_no(
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         wrong = f"{(int(code) + 1) % 1_000_000:06d}"
         assert await entry_of(runtime).submit(wrong) == "rejected"
         await call.runtime.close()
@@ -67,7 +67,7 @@ async def test_a_malformed_success_reply_reads_unknown_never_yes(
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         site.raw_response = httpx2.Response(
             200, json={"message": {"status": "committed", "data": {"verified": True}}}
         )
@@ -86,7 +86,7 @@ async def test_an_unanswered_completion_reads_unknown(
     async with open_call(site, credential, trusted_credential, ref="room-synthetic-0007") as call:
         runtime = VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
         await runtime.tools.verify_customer(CALLER_EMAIL)
-        code = await deliver(runtime)
+        code = deliver(site)
         # Both attempts fail before the server sees them (a rotated credential would make the
         # call log itself unauthenticated): the completion was sent and never answered.
         site.fail_before.extend([httpx2.ConnectError("down"), httpx2.ConnectError("down")])

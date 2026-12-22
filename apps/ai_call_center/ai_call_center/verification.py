@@ -10,10 +10,8 @@
   normalized reference). The code is never stored in the database, never returned to the conversational
   principal and never written to an audit row, Error Log, Version or log line.
 * Delivery is SIMULATED (no SMS/email/WhatsApp in the pilot): after the challenge commits, the code is
-  put into a Redis "outbox" entry (expires with the challenge) that only the trusted-runtime principal
-  that owns the session can read, once (:func:`read_delivered_code`), acting as the customer's device,
-  or that a human test-inbox user can read, once (:func:`take_inbox_messages`). Both pop the same entry in
-  one transaction, so a code goes to whichever reads first and never to both.
+  put into a Redis "outbox" entry (expires with the challenge) that only a human test-inbox user can
+  read, once (:func:`take_inbox_messages`). No method returns it to the runtime or to the caller.
 * ``complete_verification`` (trusted runtime only) compares the code in constant time, enforces the
   failure budget per challenge, per session and per target contact (across challenges and sessions), and
   on success binds the verified Contact (and its Customer) to the session and rotates the session
@@ -43,7 +41,6 @@ from frappe.utils import cint, get_datetime, now_datetime
 
 from ai_call_center import boundary, sessions
 from ai_call_center.boundary import (
-	NotFound,
 	PolicyRefused,
 	SessionExpired,
 	Unauthenticated,
@@ -299,7 +296,7 @@ def issue_challenge(session: Document, contact_reference: str) -> Document:
 	return doc
 
 
-# --- trusted runtime: gated code read --------------------------------------------------------------------
+# --- session ownership ----------------------------------------------------------------------------------
 
 
 def _owned_session(session_name: str | None, principal: str) -> Any:
@@ -312,26 +309,6 @@ def _owned_session(session_name: str | None, principal: str) -> Any:
 		as_dict=True,
 	)
 	return row if row and row.owner == principal else None
-
-
-def read_delivered_code(challenge_id: str) -> str:
-	"""The simulated device's inbox for the trusted runtime that owns the challenge's session: the code,
-	once. Unknown, foreign, expired, consumed, undeliverable or already-read challenges, and challenges
-	of an ended or expired session, all answer 404 ``not_found`` (``no_message``)."""
-	principal = frappe.session.user
-	row = frappe.db.get_value(
-		CHALLENGE_DOCTYPE, challenge_id, ["name", "session", "outcome", "expires_at"], as_dict=True
-	)
-	now = now_datetime()
-	session = _owned_session(row.session if row else None, principal)
-	if not row or session is None or row.outcome != "pending" or now >= get_datetime(row.expires_at):
-		raise NotFound("no_message")
-	if sessions._expiry_reason(session, sessions._settings(), sessions.utcnow()):
-		raise NotFound("no_message")
-	code = _outbox_pop(str(row.name))
-	if not code:
-		raise NotFound("no_message")
-	return code
 
 
 # --- simulated test inbox -----------------------------------------------------------------------------------
@@ -356,7 +333,7 @@ def _contact_hint(contact: str, reference_hash: str) -> str:
 
 def take_inbox_messages() -> list[dict[str, Any]]:
 	"""The simulated customer inbox for a human tester: every pending, unread message, newest first. Reading
-	consumes the outbox entry (the same one :func:`read_delivered_code` pops), so each code is returned once.
+	consumes the outbox entry, so each code is returned once.
 	Challenges that are undeliverable, expired, not pending, already read, or of an ended or expired session
 	are left out. The caller authorizes (``api.verification.list_test_messages``)."""
 	rows = frappe.get_all(

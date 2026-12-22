@@ -18,7 +18,6 @@ from livekit.agents import AgentSession
 from receptionist.agent import Receptionist
 from receptionist.config import ApiCredential
 from receptionist.contract import CLIENT_CODES, ERROR_CODES, dump_tool_result
-from receptionist.secrets import Secret
 from receptionist.verification import CHALLENGE_STARTED_MESSAGE, VIEW_MESSAGES
 from tests.booking_support import BOOK, CONFIRM, PROPOSE, seed_booking
 from tests.conftest import MARKERS
@@ -30,7 +29,6 @@ from tests.session_support import (
     END,
     KB,
     LOG,
-    READ,
     START,
     VERIFY,
     Call,
@@ -105,14 +103,13 @@ async def call_with(
         assert secret not in history
 
 
-async def harness_enters(agent: Receptionist, *, code: str | None = None) -> str:
-    """The caller's device receives the code (simulated trusted channel) and the caller types it
-    on the keypad; the harness drives the non-LLM entry. Returns the entry result."""
+async def harness_enters(site: FakeSite, agent: Receptionist, *, code: str | None = None) -> str:
+    """The code is read in the simulated test inbox (BL-01) and typed on the keypad; the harness
+    drives the non-LLM entry. Returns the entry result."""
     entry = agent.verification_entry
     assert entry is not None and entry.pending() is not None
-    delivered = await entry.simulated_delivery()
-    assert isinstance(delivered, Secret)
-    return await entry.submit(code if code is not None else delivered.reveal())
+    delivered = site.take_inbox_code()
+    return await entry.submit(code if code is not None else delivered)
 
 
 # --- (e1) anonymous call: session starts, KB answer, session ends with an evidence outcome -------
@@ -188,7 +185,7 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
         anonymous = token_of(call)
         result = await say(session, "I want to book. It's " + CALLER_EMAIL)
         expect_tool_turn(result, "verify_customer", {"contact_ref": CALLER_EMAIL}, STARTED)
-        assert await harness_enters(agent) == "verified"
+        assert await harness_enters(site, agent) == "verified"
         rotated = token_of(call)
         assert rotated != anonymous
         result = await say(session, "I entered the code.")
@@ -201,7 +198,6 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
     assert [r.path for r in site.requests] == [
         START,
         VERIFY,
-        READ,
         COMPLETE,
         PROPOSE,
         CONFIRM,
@@ -246,9 +242,8 @@ async def test_three_wrong_codes_lock_verification_and_the_model_offers_a_ticket
         expect_tool_turn(result, "verify_customer", verify_args, STARTED)
         entry = agent.verification_entry
         assert entry is not None
-        delivered = await entry.simulated_delivery()
-        assert delivered is not None
-        bad = f"{(int(delivered.reveal()) + 7) % 1_000_000:06d}"
+        delivered = site.take_inbox_code()
+        bad = f"{(int(delivered) + 7) % 1_000_000:06d}"
         assert [await entry.submit(bad) for _ in range(3)] == ["rejected"] * 3
         result = await say(session, "I typed the code three times.")
         expect_tool_turn(result, "check_verification", {}, view("not_accepted"))

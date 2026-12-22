@@ -41,11 +41,6 @@ PUBLISHED_METHODS = {
 	"ai_call_center.api.session.start_session": {"keyed": True, "kind": "session.start", "events": ()},
 	"ai_call_center.api.session.end_session": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.verification.verify_customer": {"keyed": False, "kind": None, "events": ()},
-	"ai_call_center.api.verification.read_verification_token": {
-		"keyed": False,
-		"kind": None,
-		"events": (),
-	},
 	"ai_call_center.api.verification.list_test_messages": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.verification.complete_verification": {
 		"keyed": True,

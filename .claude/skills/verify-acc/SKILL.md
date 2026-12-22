@@ -21,7 +21,7 @@ PASS (see Launch). See `features/README.md`.
 - Service containers (MariaDB, Redis) precede the job steps. After checkout, the job classifies scope.
   Eligible PR and merge-group diffs containing only regular Markdown or `.claude/skills/` files record a
   docs-only PASS with empty checks and bypass setup, pytest and cleanup. Dispatch, empty diffs,
-  special-file changes and classification errors take the full path. All 15 checks apply to the full
+  special-file changes and classification errors take the full path. All 17 checks apply to the full
   scenario.
 - Setup steps, in workflow order:
   1. Hosted-runner tripwire (must stay first), checkout with `persist-credentials: false`, then the scope
@@ -38,7 +38,9 @@ PASS (see Launch). See `features/README.md`.
   7. Lane configuration (below), then gunicorn, then `uv` 0.13.10 and the lane run.
 - Lane configuration: the encryption key is persisted first. System Settings `time_zone` is set to
   `America/Jamaica`. API keys are issued with `generate_keys` for the receptionist user, the trusted
-  runtime user and Administrator. Each secret is masked with `::add-mask::` before any other use.
+  runtime user and Administrator. The step also inserts `lane.inbox@example.test`, a person holding only the
+  role `AI Test Inbox`, on this disposable site (never in seed files, Preview or Demo) and issues its
+  keys. Each secret is masked with `::add-mask::` before any other use.
   The keys go to `RUNNER_TEMP/acc-lane-creds.json` (chmod 600).
 - Environment handed to the test: `ACC_LANE_FRAPPE_URL` (the test site on port 8000),
   `ACC_LANE_CREDS_FILE` and `ACC_LANE_VERDICT_PATH` (`RUNNER_TEMP/lane-verdict.json`).
@@ -68,7 +70,7 @@ Check these in order when the lane is not ready or fails before the test starts.
    `America/Jamaica`. The `find.timezone` check repeats it on the slot data.
 5. Keys: the credentials file must be mode 600. The test refuses any other mode on POSIX. Keys are
    masked in the CI log. Never print them, never paste them into an issue. Check only that the file
-   exists and its mode is 600, and that each of the three roles has an `api_key` and `api_secret`.
+   exists and its mode is 600, and that each of the four entries (including `test_inbox`) has an `api_key` and `api_secret`.
 6. Seed: `seed.contact` must find exactly one contact with the seeded email. Any contact count other than
    one yields `seed_missing:contact (N)`. The install seed is what provides it.
 
@@ -83,8 +85,11 @@ What `agent/lane/test_ah04_lane.py` does, in order:
   `Idempotency-Key`. Every send is recorded as (path, key).
 - Scenario steps:
   1. `runtime.start()`.
-  2. Caller turn: the verification request with the seeded email. `verify_customer` runs, the trusted
-     runtime enters `verified`.
+  2. Caller turn: the verification request with the seeded email. `verify_customer` runs and starts the
+     challenge. Administrator and the receptionist are then refused by
+     `verification.list_test_messages`. The inbox person reads the code of this call's challenge and the
+     lane types it on the code entry; the trusted runtime enters `verified`. The code is never written to
+     the verdict or the output.
   3. `find_slots` for the service `sunrise-sound-bath` on a weekday two calendar days ahead in the
      business time zone (`America/Jamaica`). A weekend date moves to Monday.
   4. `propose_booking` with action `book` for the first slot. It must return `committed`.
@@ -94,7 +99,8 @@ What `agent/lane/test_ah04_lane.py` does, in order:
 - Checks (the verdict's `id` values): `seed.contact`, `seed.time_zone`, `session.started`,
   `verify.entered`, `find.slot_found`, `find.timezone`, `propose.committed`, `booking.committed`,
   `book.retry_same_key`, `appointment.count`, `appointment.status`, `appointment.operation`,
-  `event.duration`, `session.count`, `call_log.count`. All 15 must be present and ok for PASS on the full scenario. A docs-only no-op records no checks.
+  `event.duration`, `session.count`, `call_log.count`, `inbox.admin_refused`, `inbox.ai_refused`. All 17
+  must be present and ok for PASS on the full scenario. A docs-only no-op records no checks.
   The meaning of each is in `features/spa-booking.md`.
 - The first failed check ID is kept as `first_failure`. Use `incomplete` only when checks are missing
   and no failure was recorded. `LaneEnvError` (for example a missing environment variable, or a
