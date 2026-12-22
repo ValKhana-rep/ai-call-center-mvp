@@ -214,12 +214,7 @@ class CallbackDetailsFixtures:
 		)
 		# the search index rows of the tickets (update_global_search + sync_global_search in the search test)
 		frappe.db.sql("DELETE FROM `__global_search` WHERE doctype = %s AND name IN %s", (TICKET, tickets))
-		# the merge reply e-mails the source's customers: the queue row and its recipients
-		queues = tuple(frappe.get_all("Email Queue", filters={"creation": [">=", since]}, pluck="name")) or (
-			"",
-		)
-		frappe.db.sql("DELETE FROM `tabEmail Queue Recipient` WHERE parent IN %s", (queues,))
-		frappe.db.sql("DELETE FROM `tabEmail Queue` WHERE name IN %s", (queues,))
+		# the merge reply writes no outbound row: the tests assert zero new Email Queue rows, nothing removes them
 		# assignment notices (Notification Log) for the tickets and their ToDos created by this test
 		frappe.db.sql(
 			"DELETE FROM `tabNotification Log` WHERE creation >= %s AND document_type IN (%s, 'ToDo')",

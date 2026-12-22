@@ -99,12 +99,12 @@ def read_paths(principal: Any, ticket: str) -> dict[str, Any]:
 class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def setUp(self) -> None:
 		super().setUp()
+		self.started_at = now_datetime()  # before any cleanup is registered: the cleanups read it
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
 		self.addCleanup(self.clean_side_effects)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
-		self.started_at = now_datetime()
 
 	# --- fixtures ------------------------------------------------------------------------------------
 

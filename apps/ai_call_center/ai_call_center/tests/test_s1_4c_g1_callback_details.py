@@ -12,8 +12,9 @@ HTTP response asserts status and code only.
 
 import hashlib
 import json
+import traceback
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.utils import add_days, now_datetime
@@ -51,12 +52,12 @@ def post(path, headers, body):
 class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def setUp(self) -> None:
 		super().setUp()
+		self.started_at = now_datetime()  # before any cleanup is registered: the cleanups read it
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
 		self.addCleanup(self.clean_side_effects)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
-		self.started_at = now_datetime()
 
 	def refusals_for(self, correlation: str) -> list[str]:
 		"""Reasons of the AI Action Log rows one request wrote (a refusal writes one denial row)."""
@@ -391,9 +392,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 
 		def refuse_one(now, name=None, lock=False):
 			if name == locked and lock:
-				raise RuntimeError(
-					"row is locked"
-				)  # stands for a NOWAIT lock error; only the class name is logged
+				raise frappe.QueryTimeoutError("row is locked")  # a lock that could not be taken at once
 			return real(now, name=name, lock=lock)
 
 		with patch.object(callback_details, "_expired_names", side_effect=refuse_one):
@@ -403,6 +402,76 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertGreaterEqual(cleared, 1)  # the locked one is not counted
 		self.assertGreaterEqual(callback_details.purge(), 1)  # the next run clears it
 		self.assertTrue(self.empty(locked))
+
+	def _fail_lock_checks(self, failing, error=None):
+		"""Patches the locking re-check: a name in ``failing`` (every name when None) raises ``error``."""
+		real = callback_details._expired_names
+
+		def fail(now, name=None, lock=False):
+			if lock and (failing is None or name in failing):
+				raise error or RuntimeError("boom")
+			return real(now, name=name, lock=lock)
+
+		return patch.object(callback_details, "_expired_names", side_effect=fail)
+
+	def test_one_failure_of_three_is_logged_at_error_and_two_are_erased(self) -> None:
+		session = self.new_session()
+		tickets = [self.escalate(session) for _ in range(3)]
+		for name in tickets:
+			self._saved(name, days_ago=31)
+		logger = MagicMock()
+		with patch.object(callback_details, "_purge_logger", return_value=logger):
+			with self._fail_lock_checks({tickets[1]}, ValueError("not a lock")):
+				cleared = callback_details.purge()  # no raise: the others were erased
+		frappe.db.commit()
+		self.assertGreaterEqual(cleared, 2)
+		self.assertTrue(self.empty(tickets[0]))
+		self.assertFalse(self.empty(tickets[1]))
+		self.assertTrue(self.empty(tickets[2]))
+		logger.error.assert_called_once()
+		payload = logger.error.call_args.args[0]
+		self.assertEqual(payload["event"], "callback_details_purge_failed")
+		self.assertEqual(payload["error"], "ValueError")
+		self.assertEqual(payload["failed"], 1)
+		self.assertGreaterEqual(payload["cleared"], 2)
+		text = repr(payload)
+		for name in tickets:
+			self.assertNotIn(name, text)
+		canary_free(text, "the ERROR log line")
+
+	def test_all_failures_raise_and_erase_nothing_and_store_no_value_or_ticket(self) -> None:
+		session = self.new_session()
+		tickets = [self.escalate(session) for _ in range(2)]
+		for name in tickets:
+			self._saved(name, days_ago=31)
+		with self._fail_lock_checks(None, ValueError("ticket text must not leak")):
+			with self.assertRaises(callback_details.PurgeFailed) as raised:
+				callback_details.purge()
+		frappe.db.commit()
+		for name in tickets:
+			self.assertFalse(self.empty(name))  # nothing was erased
+		# what Frappe stores for a failed job is the formatted traceback of the exception
+		stored = "".join(traceback.format_exception(raised.exception))
+		self.assertIsNone(raised.exception.__cause__)
+		self.assertTrue(raised.exception.__suppress_context__)
+		self.assertNotIn("ticket text must not leak", stored)
+		for name in tickets:
+			self.assertNotIn(name, stored)
+		canary_free(stored, "the stored traceback")
+		canary_free(str(raised.exception), "the exception message")
+
+	def test_only_locked_tickets_do_not_raise(self) -> None:
+		session = self.new_session()
+		tickets = [self.escalate(session) for _ in range(2)]
+		for name in tickets:
+			self._saved(name, days_ago=31)
+		logger = MagicMock()
+		with patch.object(callback_details, "_purge_logger", return_value=logger):
+			with self._fail_lock_checks(None, frappe.QueryTimeoutError("locked")):
+				self.assertEqual(callback_details.purge(), 0)  # no raise
+		logger.error.assert_not_called()
+		for name in tickets:
+			self.assertFalse(self.empty(name))
 
 	def test_a_deadlock_on_the_second_ticket_keeps_the_first_and_stops_the_run(self) -> None:
 		"""MariaDB 1213 or 1020 surfaces as QueryDeadlockError and rolls back the whole transaction. The first ticket
@@ -547,6 +616,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
+		self.assertEqual(
+			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
+		)  # no outbound
 		row = self.row(ticket)
 		self.assertEqual((row[NAME], row[NUMBER]), (CANARY_NAME, CANARY_NUMBER_STORED))
 		self.assertIsNotNone(row[SAVED_AT])
@@ -747,6 +819,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		frappe.db.commit()
+		self.assertEqual(
+			frappe.db.count("Email Queue", {"creation": [">=", self.started_at]}), 0
+		)  # no outbound
 		row = self.row(target)
 		self.assertTrue(self.empty(target))
 		self.assertEqual(
