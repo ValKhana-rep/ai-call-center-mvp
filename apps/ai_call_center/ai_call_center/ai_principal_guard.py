@@ -2,8 +2,8 @@
 
 An AI principal is a user holding one of the boundary's AI service roles (``boundary.AI_ROLES``: ``AI Receptionist``,
 ``AI Automation``, ``AI Trusted Runtime``). Frappe offers no native deny for a desk role, so the guard refuses the save
-instead: a User ``validate`` hook raises when a save would give an AI principal a staff or manager role, or would give a
-staff or manager holder an AI role.
+instead: a User ``validate`` hook raises when a save would give an AI principal a staff, manager or test-inbox role, or
+would give a holder of one of those an AI role.
 
 Rules:
 
@@ -28,12 +28,14 @@ from typing import Any
 
 STAFF_ROLE = "Agent"
 MANAGER_ROLE = "Agent Manager"
+# The simulated verification inbox (``boundary.AI_TEST_INBOX``): reads one-time codes, so no AI principal may hold it.
+TEST_INBOX_ROLE = "AI Test Inbox"
 
 # The boundary's AI service roles (``boundary.AI_ROLES``), spelled out so this module imports no Frappe. A Frappe test
 # asserts it equals ``ai_principal_roles()``.
 AI_PRINCIPAL_ROLES = frozenset({"AI Receptionist", "AI Automation", "AI Trusted Runtime"})
 # The desk roles the guard refuses to give an AI principal.
-DESK_ROLES = frozenset({STAFF_ROLE, MANAGER_ROLE})
+DESK_ROLES = frozenset({STAFF_ROLE, MANAGER_ROLE, TEST_INBOX_ROLE})
 
 
 def ai_principal_roles() -> frozenset[str]:
@@ -178,10 +180,13 @@ def _refuse(message: str) -> None:
 
 
 def _refuse_conflict(conflict: frozenset[str]) -> None:
+	"""Refuse when the conflict set holds a desk role (``DESK_ROLES``: staff, manager or the ``AI Test Inbox`` role)."""
 	import frappe
 
 	if conflict:
 		frappe.throw(
-			"An AI principal cannot also hold a staff role ({}).".format(", ".join(sorted(conflict))),
+			"An AI principal cannot also hold a staff role or the AI Test Inbox role ({}).".format(
+				", ".join(sorted(conflict))
+			),
 			frappe.PermissionError,
 		)

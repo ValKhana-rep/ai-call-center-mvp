@@ -46,6 +46,7 @@ PUBLISHED_METHODS = {
 		"kind": None,
 		"events": (),
 	},
+	"ai_call_center.api.verification.list_test_messages": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.verification.complete_verification": {
 		"keyed": True,
 		"kind": "verification.complete",

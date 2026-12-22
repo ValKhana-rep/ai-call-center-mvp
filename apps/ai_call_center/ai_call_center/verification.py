@@ -11,7 +11,9 @@
   principal and never written to an audit row, Error Log, Version or log line.
 * Delivery is SIMULATED (no SMS/email/WhatsApp in the pilot): after the challenge commits, the code is
   put into a Redis "outbox" entry (expires with the challenge) that only the trusted-runtime principal
-  that owns the session can read, once (:func:`read_delivered_code`), acting as the customer's device.
+  that owns the session can read, once (:func:`read_delivered_code`), acting as the customer's device,
+  or that a human test-inbox user can read, once (:func:`take_inbox_messages`). Both pop the same entry in
+  one transaction, so a code goes to whichever reads first and never to both.
 * ``complete_verification`` (trusted runtime only) compares the code in constant time, enforces the
   failure budget per challenge, per session and per target contact (across challenges and sessions), and
   on success binds the verified Contact (and its Customer) to the session and rotates the session
@@ -53,6 +55,7 @@ COMPLETE_KIND = "verification.complete"
 OUTBOX_PREFIX = "ai_call_center:verification_outbox:"
 CODE_DIGITS = 6
 UNDELIVERABLE = ""  # outbox value for a reference that matched no Contact (nothing to deliver)
+INBOX_LIMIT = 50  # newest pending challenges one inbox read looks at
 
 # docs/12 §1 defaults; the seeded AI Settings values win (SEC-02a seed 07_ai_settings.json).
 DEFAULT_CHALLENGE_TTL_MINUTES = 5
@@ -163,18 +166,22 @@ def contact_owns_reference(contact: str, reference_hash: str) -> bool:
 	Contact, the reference moved to another Contact) ends its power to bind a session."""
 	if not contact or not reference_hash or not frappe.db.exists("Contact", contact):
 		return False
-	values = frappe.db.sql_list(
+	owned = False
+	for value in _contact_references(contact):
+		if value and hmac.compare_digest(contact_ref_hash(value), reference_hash):
+			owned = owned or find_contact(value) == contact
+	return owned
+
+
+def _contact_references(contact: str) -> list[str]:
+	"""The Contact's current e-mail and phone values."""
+	return frappe.db.sql_list(
 		"""SELECT email_id FROM `tabContact Email` WHERE parenttype = 'Contact' AND parent = %s""",
 		(contact,),
 	) + frappe.db.sql_list(
 		"""SELECT phone FROM `tabContact Phone` WHERE parenttype = 'Contact' AND parent = %s""",
 		(contact,),
 	)
-	owned = False
-	for value in values:
-		if value and hmac.compare_digest(contact_ref_hash(value), reference_hash):
-			owned = owned or find_contact(value) == contact
-	return owned
 
 
 def customer_of(contact: str) -> str | None:
@@ -325,6 +332,57 @@ def read_delivered_code(challenge_id: str) -> str:
 	if not code:
 		raise NotFound("no_message")
 	return code
+
+
+# --- simulated test inbox -----------------------------------------------------------------------------------
+
+
+def mask_reference(value: str) -> str:
+	"""A hint that does not disclose the address: first letter and domain of an e-mail, last 2 digits of a phone."""
+	kind, normalized = normalize_contact_ref(value)
+	if kind == "email":
+		local, _, domain = normalized.rpartition("@")
+		return f"{local[:1]}***@{domain}"
+	return f"***{normalized[-2:]}" if kind == "phone" else "***"
+
+
+def _contact_hint(contact: str, reference_hash: str) -> str:
+	"""The masked form of the reference the challenge was issued for (``***`` if the Contact no longer has it)."""
+	for value in _contact_references(contact):
+		if value and hmac.compare_digest(contact_ref_hash(value), reference_hash):
+			return mask_reference(value)
+	return "***"
+
+
+def take_inbox_messages() -> list[dict[str, Any]]:
+	"""The simulated customer inbox for a human tester: every pending, unread message, newest first. Reading
+	consumes the outbox entry (the same one :func:`read_delivered_code` pops), so each code is returned once.
+	Challenges that are undeliverable, expired, not pending, already read, or of an ended or expired session
+	are left out. The caller authorizes (``api.verification.list_test_messages``)."""
+	rows = frappe.get_all(
+		CHALLENGE_DOCTYPE,
+		filters={"outcome": "pending", "contact": ["is", "set"], "expires_at": [">", now_datetime()]},
+		fields=["name", "session", "contact", "contact_ref_hash", "expires_at"],
+		order_by="creation desc",
+		limit=INBOX_LIMIT,
+	)
+	settings, utc = sessions._settings(), sessions.utcnow()
+	messages = []
+	for row in rows:
+		session = frappe.db.get_value(
+			sessions.SESSION_DOCTYPE,
+			row.session,
+			["name", "state", "started_at", "last_activity_at", "expires_at"],
+			as_dict=True,
+		)
+		if not session or sessions._expiry_reason(session, settings, utc):
+			continue
+		hint = _contact_hint(row.contact, row.contact_ref_hash)  # before the pop: nothing fails after it
+		code = _outbox_pop(str(row.name))
+		if code:
+			message = {"challenge_id": str(row.name), "contact_hint": hint, "code": code}
+			messages.append({**message, "expires_at": row.expires_at})
+	return messages
 
 
 # --- complete_verification ---------------------------------------------------------------------------------

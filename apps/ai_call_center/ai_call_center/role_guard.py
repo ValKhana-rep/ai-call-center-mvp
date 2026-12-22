@@ -14,7 +14,7 @@ collation. The hook runs only for validated renames (``validate=True``, the defa
 The protected set is spelled out, so this module imports no Frappe at module level and a root test can load it without
 a bench. ``test_role_guard.py`` asserts it covers the AI service roles, the Nod roles and the desk roles. ``Agent`` and
 ``Agent Manager`` are included because they are the desk roles an AI principal must never hold (merging INTO one is the
-bypass).
+bypass). ``AI Test Inbox`` is included for the same reason (it reads verification codes).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ AI_SERVICE_ROLES = frozenset({"AI Receptionist", "AI Automation", "AI Trusted Ru
 # The Nod roles (``nod_access.SUPERVISOR_ROLE``, ``nod_access.MANAGER_ROLE``).
 NOD_ROLES = frozenset({"AI Team Supervisor", "AI Operations Manager"})
 # The desk roles an AI principal must never hold.
-DESK_ROLES = frozenset({"Agent", "Agent Manager"})
+DESK_ROLES = frozenset({"Agent", "Agent Manager", "AI Test Inbox"})
 PROTECTED_ROLES = AI_SERVICE_ROLES | NOD_ROLES | DESK_ROLES
 
 

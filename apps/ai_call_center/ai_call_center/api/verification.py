@@ -5,6 +5,8 @@
   whether or not the contact exists. Never returns a code.
 * ``read_verification_token`` - ``AI Trusted Runtime`` only, for a challenge of a session it started:
   the simulated delivery (S2), the code once. Never callable by the conversational AI principal (S1).
+* ``list_test_messages`` - a human ``AI Test Inbox`` user only, never an AI principal: the pending simulated
+  messages, each code once. It and ``read_verification_token`` pop the same entry, so only one of them gets a code.
 * ``complete_verification`` - ``AI Trusted Runtime`` only, keyed (kind ``verification.complete``, no §4
   event); binds the verified Contact/Customer and returns the ROTATED session credential once as
   ``session_token`` (the journal stores only ``session_id``, ``verified``, ``expires_at``). A same-key
@@ -23,6 +25,8 @@ from ai_call_center import journal, sessions, verification
 from ai_call_center.api.kb import rfc3339
 from ai_call_center.boundary import (
 	AI_RECEPTIONIST,
+	AI_TEST_INBOX,
+	Forbidden,
 	InternalError,
 	Outcome,
 	ai_method,
@@ -87,6 +91,35 @@ def read_verification_token(challenge_id: str) -> dict[str, Any]:
 		correlation_id=req.correlation_id,
 	)
 	return {"challenge_id": challenge_id, "verification_token": code}
+
+
+@ai_method(
+	roles=(AI_TEST_INBOX,),
+	methods=("POST",),  # reading consumes the simulated messages
+	human_only=True,
+)
+def list_test_messages() -> dict[str, Any]:
+	"""The simulated inbox (BL-01): pending messages with a masked contact hint; each code is shown once."""
+	req = current_request()
+	if req is None:
+		raise InternalError("request_not_bound")  # unreachable: ai_method sets it
+	# The check of ``management.require_interactive_session``: a login-as session (Administrator impersonating a
+	# user) is refused before anything is read, so no code is consumed in that session.
+	if (frappe.session.get("data") or {}).get("impersonated_by"):
+		raise Forbidden("impersonated_session")
+	messages = verification.take_inbox_messages()
+	for message in messages:
+		log_action(
+			action=req.method,
+			role=req.role,
+			result_code="ok",
+			outcome="success",
+			reason="inbox_code_read",
+			target_doctype=verification.CHALLENGE_DOCTYPE,
+			target_name=message["challenge_id"],
+			correlation_id=req.correlation_id,
+		)
+	return {"messages": [{**m, "expires_at": rfc3339(m["expires_at"])} for m in messages]}
 
 
 @ai_method(
