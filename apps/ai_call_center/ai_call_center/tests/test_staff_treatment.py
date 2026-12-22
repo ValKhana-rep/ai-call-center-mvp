@@ -2,7 +2,7 @@
 
 One ``test_ruling_*`` case per owner ruling, plus the capacity, value and form contracts. The verified-session and
 staff fixtures come from ``BookingToolsTestCase``; rows made here carry the ``BOOK03 `` customer name, so its
-cleanup removes them. Ruling v (what the reads tell a customer) is covered with the read change.
+cleanup removes them.
 """
 
 from __future__ import annotations
@@ -203,6 +203,20 @@ class TestStaffTreatment(BookingToolsTestCase):
 		offers = self.offers(session, start.date())
 		self.assertNotIn(sid(start, SHORT), offers)
 		self.assertIn(sid(start + minutes(30), SHORT), offers)
+
+	def test_ruling_v_only_a_verified_customer_is_told_the_staff_treatment(self) -> None:
+		set_pool(POOL[:2])
+		session = self.verified_session()
+		named = self.staff_row(next(self.slots), LONG, "named")
+		other = self.staff_row(next(self.slots), "other", "other")
+		blank = self.staff_row(next(self.slots), None, "blank")
+		response = self.call("get_my_appointments", session)
+		self.assertEqual(response.status, 200, response.body)
+		told = {a["appointment_id"]: a["service_code"] for a in response.message["data"]["appointments"]}
+		self.assertEqual((told[named], told[other], told[blank]), (LONG, None, None))
+		_session_id, anonymous = self.session()
+		refused = self.call("get_my_appointments", anonymous)
+		self.assertRefused(refused, 403, "policy_refused", "verification_required")
 
 	# --- capacity, values and the Desk form -------------------------------------------------------------
 
