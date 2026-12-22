@@ -77,7 +77,8 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, a straight
   apostrophe `'` (a curly one is folded to it), `.` and `-`; at least one letter; no digits, no `@`, no `://`, no
   `www.`, no dot followed by `com`, `net`, `org`, `io`, `co`, `uk`, `info` or `biz`. `J.Smith` and `St.John` are
-  accepted. Refused as `invalid_request` (400, reason `name_invalid`).
+  accepted. Refused as `invalid_request` (400, reason `name_invalid`). Shapes such as `ayla.app` are accepted on purpose:
+  only the known endings above are refused, not every web address.
 - `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
   normalised form. Refused as `invalid_request` (400, reason `number_invalid`).
 - Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
@@ -96,6 +97,8 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   Nod role (`AI Team Supervisor`, `AI Operations Manager`) reads them; no DocPerm, role or nod_access grant changed).
   Read-only, no copy, not in list view, global search or print. A direct field update (no `save`, so no Version row,
   no assignment, no e-mail, no realtime ping). No Contact, Customer or Lead is read or created.
+- Merge: Helpdesk's `merge_ticket` (`hd_ticket/api.py`, agent only) copies the source's comments, communications and
+  files to the target and none of the callback fields; the source keeps its values and is closed as before.
 - Staff cannot change the values. Agent, Agent Manager and System Manager have level 8 write, but `ticket_guard`
   refuses every change to these fields outside this method, for every user, by `save` and by `frappe.client.set_value`.
   The fields therefore never look confirmed by a staff edit.
@@ -115,14 +118,20 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   carry `true`/`false` only; no event row is written. A refused or invalid request writes no Error Log row with a value.
 - Limitations (not closed by G1, owner to decide): (1) an administrator's own e-mail template, print format, webhook or
   report that names these fields would send or show them; G1 adds no such template, and no ACC path sends them. (2) An
-  open ticket form does not refresh when the details arrive; it shows blank values until it is reloaded. A save of a
-  stale form cannot change the values (read-only, and refused by `ticket_guard`).
-- Retention: a daily job empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever
-  is first (a resolved ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is
-  `resolution_date`, or `modified` when that is empty). It writes one count-only `AI Action Log` row (`action`
-  `ticket.callback_details_purge`, details `tickets_cleared`) per run that clears a ticket. One savepoint per ticket: a ticket
-  that cannot be locked without waiting (`FOR UPDATE NOWAIT`) is rolled back alone, is not counted, and is cleared by
-  the next run. The job does not commit (the scheduler does). Its log line names the exception class only.
+  open ticket form does not refresh when the details arrive. Any full save from a form opened before the details arrived
+  is refused with 403 (`ticket_guard`: the stale copy of the read-only fields differs from the stored values) until the
+  form is reloaded; the save is not lost silently. This applies to every save of that ticket, not only to a callback
+  change. Not tested by a bench test in G1.
+- Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket) empties
+  the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved ticket is
+  one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or `modified` when
+  that is empty). Per ticket: the expiry is re-checked by a locking read with `FOR UPDATE NOWAIT`, so a ticket reopened
+  after the listing is kept; a ticket that cannot be locked at once is skipped, logged by exception class only, and
+  caught by the next run; the job commits once per ticket cleared. A deadlock or "record has changed" (MariaDB 1213 or
+  1020, Frappe `QueryDeadlockError`) rolls back the whole transaction and stops the run without failing the job: the
+  tickets already cleared stay cleared, and the rest are caught by the next run. The run then writes one count-only
+  `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared`) for the tickets it cleared.
+  The log lines are written at WARNING level and carry the exception class only.
 
 | Check | Where | Test |
 |---|---|---|

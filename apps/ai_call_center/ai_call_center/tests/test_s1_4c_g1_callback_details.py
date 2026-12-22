@@ -18,7 +18,7 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import add_days, now_datetime
 
-from ai_call_center import boundary, callback_details
+from ai_call_center import boundary, callback_details, journal
 from ai_call_center.api import ticket as ticket_api  # registers the ticket tools
 from ai_call_center.boundary import AI_RECEPTIONIST, InvalidRequest
 from ai_call_center.tests.callback_details_support import (
@@ -33,10 +33,12 @@ from ai_call_center.tests.callback_details_support import (
 	SET_DETAILS,
 	TICKET,
 	CallbackDetailsFixtures,
+	canary_free,
 	resolved_status,
 )
 from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.support import http, unique
+from ai_call_center.tests.test_book03_3_races import wait_for_lock_waiter
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 TRUSTED_ROLE = "AI Trusted Runtime"
@@ -51,6 +53,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		super().setUp()
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
+		self.addCleanup(self.drop_event_deliveries)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
 		self.started_at = now_datetime()
@@ -113,7 +116,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		parse = callback_details.name_field().parse
 		self.assertEqual(parse("  Ayla   O'Neil-Diaz. "), "Ayla O'Neil-Diaz.")
 		self.assertEqual(parse("Zoë Ångström"), "Zoë Ångström")  # letters and combining marks
-		bad_names = ("", "   ", "A" * 81, "Ayla2", "ayla@example", "see https://x", "www.x", "ayla.smith")
+		bad_names = ("", "   ", "A" * 81, "Ayla2", "ayla@example", "see https://x", "www.x", "ayla.com")
 		for bad in bad_names:
 			with self.subTest(name=bad), self.assertRaises(InvalidRequest) as e:
 				parse(bad)
@@ -180,6 +183,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			("Ayla.net", None),
 			("Ayla.org", None),
 			("Ayla.io", None),
+			("Ayla.app", "Ayla.app"),  # accepted on purpose: only the known endings above are refused
 		)
 		for raw, expected in cases:
 			with self.subTest(raw=raw):
@@ -229,21 +233,25 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			fields=["name", "request_fingerprint", "result_redacted"],
 		)
 		self.assertEqual(len(op), 1)
-		plain = hashlib.sha256(
-			json.dumps(
-				{
-					"kind": callback_details.KIND,
-					"target": [TICKET, ticket],
-					"request": {"ticket_id": ticket, "name": CANARY_NAME, "number": CANARY_NUMBER_STORED},
-				},
-				sort_keys=True,
-				separators=(",", ":"),
-				ensure_ascii=False,
-			).encode()
-		).hexdigest()
-		self.assertNotIn(plain, op[0].request_fingerprint)  # not a plain hash of the values
-		for value in (CANARY_NAME, CANARY_NUMBER_STORED):  # nor of either value alone, unpeppered
-			self.assertNotIn(hashlib.sha256(value.encode()).hexdigest(), op[0].request_fingerprint)
+		target = (TICKET, ticket)
+		# positive control: the stored fingerprint is the one the peppered digests give
+		peppered = {
+			"ticket_id": ticket,
+			"name": callback_details.digest(NAME, CANARY_NAME),
+			"number": callback_details.digest(NUMBER, CANARY_NUMBER_STORED),
+		}
+		self.assertEqual(
+			op[0].request_fingerprint, journal.request_fingerprint(callback_details.KIND, target, peppered)
+		)
+		# the fingerprint an UNPEPPERED digest of the same values would give must differ from the stored one
+		unpeppered = {
+			"ticket_id": ticket,
+			"name": hashlib.sha256(CANARY_NAME.encode()).hexdigest(),
+			"number": hashlib.sha256(CANARY_NUMBER_STORED.encode()).hexdigest(),
+		}
+		self.assertNotEqual(
+			op[0].request_fingerprint, journal.request_fingerprint(callback_details.KIND, target, unpeppered)
+		)
 		self.assertEqual(json.loads(op[0].result_redacted), {"ticket_id": ticket, "saved": True})
 
 	def test_same_key_and_same_values_replay_one_save(self) -> None:
@@ -357,7 +365,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self._saved(fresh, days_ago=29)
 		versions = frappe.db.count("Version", {"ref_doctype": TICKET, "docname": ["in", [old, fresh]]})
 		self.assertGreaterEqual(callback_details.purge(), 1)
-		frappe.db.commit()  # the scheduler commits after the job; the tests do the same before reading back
+		frappe.db.commit()  # purge commits per ticket; the commit here only makes the test read its own writes
 		self.assertTrue(self.empty(old))
 		self.assertFalse(self.empty(fresh))
 		self.assertEqual(
@@ -379,24 +387,69 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		locked, free = self.escalate(session), self.escalate(session)
 		self._saved(locked, days_ago=31)
 		self._saved(free, days_ago=31)
-		real = callback_details._lock_ticket
+		real = callback_details._expired_names
 
-		def refuse_one(name: str) -> None:
-			if name == locked:
+		def refuse_one(now, name=None, lock=False):
+			if name == locked and lock:
 				raise RuntimeError(
 					"row is locked"
 				)  # stands for a NOWAIT lock error; only the class name is logged
-			real(name)
+			return real(now, name=name, lock=lock)
 
-		with patch.object(callback_details, "_lock_ticket", side_effect=refuse_one):
+		with patch.object(callback_details, "_expired_names", side_effect=refuse_one):
 			cleared = callback_details.purge()
-		frappe.db.commit()
 		self.assertTrue(self.empty(free))
 		self.assertFalse(self.empty(locked))
 		self.assertGreaterEqual(cleared, 1)  # the locked one is not counted
 		self.assertGreaterEqual(callback_details.purge(), 1)  # the next run clears it
-		frappe.db.commit()
 		self.assertTrue(self.empty(locked))
+
+	def test_a_deadlock_on_the_second_ticket_keeps_the_first_and_stops_the_run(self) -> None:
+		"""MariaDB 1213 or 1020 surfaces as QueryDeadlockError and rolls back the whole transaction. The first ticket
+		was committed by its own transaction and stays cleared; the run stops without raising; the rest are caught by
+		the next run."""
+		session = self.new_session()
+		first, second, third = (self.escalate(session) for _ in range(3))
+		for name in (first, second, third):
+			self._saved(name, days_ago=31)
+		real = callback_details._expired_names
+		locks: list[str] = []
+
+		def deadlock_on_second(now, name=None, lock=False):
+			if lock and name is not None:
+				locks.append(name)
+				if len(locks) == 2:
+					raise frappe.QueryDeadlockError("(1213, 'Deadlock found when trying to get lock')")
+			return real(now, name=name, lock=lock)
+
+		with patch.object(callback_details, "_expired_names", side_effect=deadlock_on_second):
+			cleared_by_run = callback_details.purge()
+		self.assertEqual(len(locks), 2)  # the run stopped at the second lock: no third attempt
+		self.assertTrue(self.empty(first))
+		self.assertFalse(self.empty(second))
+		self.assertFalse(self.empty(third))
+		self.assertEqual(cleared_by_run, 1)
+		self.assertGreaterEqual(callback_details.purge(), 2)  # the next run clears the rest
+		self.assertTrue(self.empty(second))
+		self.assertTrue(self.empty(third))
+
+	def test_a_ticket_reopened_after_the_listing_is_kept(self) -> None:
+		session = self.new_session()
+		ticket = self.escalate(session)
+		self._saved(ticket, days_ago=2, resolved_days_ago=8)  # expired by the resolution rule only
+		now = now_datetime()
+		listing = callback_details._expired_names(now)
+		self.assertIn(ticket, listing)
+		frappe.db.set_value(TICKET, ticket, "status", "Open", update_modified=False)  # reopened in between
+		frappe.db.commit()
+		real = callback_details._expired_names
+
+		def stale_listing(when, name=None, lock=False):
+			return listing if name is None else real(when, name=name, lock=lock)
+
+		with patch.object(callback_details, "_expired_names", side_effect=stale_listing):
+			callback_details.purge()
+		self.assertFalse(self.empty(ticket))  # the locking re-check found it no longer expired: kept
 
 	def test_resolved_without_resolution_date_uses_modified(self) -> None:
 		session = self.new_session()
@@ -493,11 +546,9 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "subject"), "Renamed by staff")
 
 	def test_two_saves_racing_for_one_ticket_save_exactly_once(self) -> None:
-		"""The first save is held at its claim (journal checkpoint 'claimed', after the session row lock) while a
-		second save of the same session starts and waits on that lock. Once released, exactly one save commits."""
+		"""The first save is held at its claim (journal checkpoint 'claimed', after the AI Session row lock). The second
+		save of the same session starts and waits on that lock until the first commits; then it is refused."""
 		import threading
-
-		from ai_call_center import journal
 
 		session = self.new_session()
 		ticket = self.escalate(session)
@@ -516,23 +567,22 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		def run_first() -> None:
 			results["first"] = self.set_details(session, ticket, key=unique("g1-a"), on_worker=first_worker)
 
+		def run_second() -> None:
+			results["second"] = self.set_details(session, ticket, key=unique("g1-b"))
+
 		with patch.object(journal, "_checkpoint", side_effect=checkpoint):
 			runner = threading.Thread(target=run_first)
 			runner.start()
 			self.assertTrue(held.wait(timeout=120))
-			second = threading.Thread(
-				target=lambda: results.__setitem__(
-					"second", self.set_details(session, ticket, key=unique("g1-b"))
-				)
-			)
+			second = threading.Thread(target=run_second)
 			second.start()
+			wait_for_lock_waiter("%tabAI Session%FOR UPDATE%")  # the second save now really blocks
 			gate.set()
 			runner.join(timeout=240)
 			second.join(timeout=240)
-		statuses = sorted([results["first"].status, results["second"].status])
-		self.assertEqual(
-			statuses.count(200), 1, statuses
-		)  # the loser is refused (or, under snapshot isolation, 500)
+		self.assertEqual(results["first"].status, 200, results["first"].body)
+		self.assertEqual(results["second"].status, 403, results["second"].body)
+		self.assertEqual(results["second"].message.get("code"), "policy_refused")
 		frappe.db.rollback()
 		committed = frappe.db.count(
 			"AI Operation", {"kind": callback_details.KIND, "target_name": ticket, "status": "committed"}
@@ -602,7 +652,8 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	def test_helpdesk_delete_keeps_no_value_in_deleted_document(self) -> None:
 		"""Helpdesk's own delete_ticket (pinned v16.3.0: Administrator only, force=True, ignore_permissions) is the
 		route that works. Frappe writes the Deleted Document copy from the same object after on_trash."""
-		from helpdesk.helpdesk.doctype.hd_ticket.api import delete_ticket
+		# helpdesk/api/ticket.py:83 at the pinned v16.3.0 commit
+		from helpdesk.api.ticket import delete_ticket
 
 		since = self.started_at
 		ticket = self.saved_by_runtime(label="delete")
@@ -670,6 +721,34 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			doc.insert(ignore_permissions=True)
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists(TICKET, {"subject": doc.subject}))
+
+	def test_merging_a_ticket_with_details_carries_no_value_to_the_target(self) -> None:
+		"""Helpdesk merge_ticket (hd_ticket/api.py:263, agent_only) copies comments, communications and attachments of
+		the source to the target; it copies none of the callback fields."""
+		from helpdesk.helpdesk.doctype.hd_ticket.api import merge_ticket
+
+		source = self.saved_by_runtime(label="mergesrc")
+		session = self.new_session()
+		target = self.escalate(session)
+		agent = self.staff_with_agent("System Manager")
+		frappe.set_user(agent.user)
+		try:
+			merge_ticket(source, target)
+		finally:
+			frappe.set_user("Administrator")
+		frappe.db.commit()
+		row = self.row(target)
+		self.assertTrue(self.empty(target))
+		self.assertEqual(
+			row.ai_callback, 1
+		)  # the target keeps its own callback; only the values are not copied
+		for doctype in ("Comment", "Communication"):
+			rows = frappe.get_all(
+				doctype,
+				filters={"reference_doctype": TICKET, "reference_name": target},
+				fields=["*"],
+			)
+			canary_free(json.dumps([{k: str(v) for k, v in r.items()} for r in rows], default=str), doctype)
 
 	# --- canary and error log ---------------------------------------------------------------------------
 

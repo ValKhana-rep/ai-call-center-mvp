@@ -159,3 +159,21 @@ class CallbackDetailsFixtures:
 			canary_free(
 				json.dumps([{k: str(v) for k, v in row.items()} for row in rows], default=str), doctype
 			)
+
+	def drop_event_deliveries(self) -> None:
+		"""Removes the AI Event Delivery rows (and their audit rows) that staff actions on these tickets emit, as
+		test_s3_11_staff_loop.py does. Registered as a cleanup, so it runs before the ticket residue is removed."""
+		tickets = tuple(str(name) for name in self.tickets.tickets) or ("",)
+		events = tuple(
+			frappe.get_all(
+				"AI Event Delivery",
+				filters={"entity_type": TICKET, "entity_id": ["in", tickets]},
+				pluck="name",
+			)
+		) or ("",)
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE target_doctype = %s AND target_name IN %s",
+			("AI Event Delivery", events),
+		)
+		frappe.db.sql("DELETE FROM `tabAI Event Delivery` WHERE name IN %s", (events,))
+		frappe.db.commit()

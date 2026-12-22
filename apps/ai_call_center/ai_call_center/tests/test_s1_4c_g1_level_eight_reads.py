@@ -101,6 +101,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		super().setUp()
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # runs before the Residue cleanup (LIFO)
+		self.addCleanup(self.drop_event_deliveries)  # registered last, so it runs first
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.runtime = self.residue.user("rt", [TRUSTED_ROLE])
 		self.started_at = now_datetime()
@@ -221,13 +222,21 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 					self.assertIn(CANARY_NAME, text, (role, label))
 					self.assertIn(CANARY_NUMBER_STORED, text, (role, label))
 
-	def test_system_manager_without_an_agent_record_is_refused_the_ticket(self) -> None:
-		"""Helpdesk v16.3.0 ``is_agent`` is false for a System Manager with no HD Agent record, so it is refused the
-		ticket altogether and sees neither the ticket nor the values."""
+	def test_system_manager_without_an_agent_record_sees_no_row_and_no_value(self) -> None:
+		"""Helpdesk v16.3.0 is_agent() is false for a System Manager with no HD Agent record. The desk form load and the
+		document route are refused (403); the list, value, report and export routes answer 200 with no matching row.
+		Neither the ticket's name nor any value is in any of the texts."""
 		ticket = self.saved_by_runtime(label="smnoagent")
 		principal = self.residue.user(unique("smplain"), ["System Manager"])
-		for label, response in read_paths(principal, ticket).items():
-			self.assertNotEqual(response.status, 200, label)
+		paths = read_paths(principal, ticket)
+		self.assertEqual(paths["form_load"].status, 403, paths["form_load"].body)
+		self.assertEqual(paths["document"].status, 403, paths["document"].body)
+		for label in ("resource_list", "get_value", "get_list", "report", "export_csv"):
+			self.assertEqual(paths[label].status, 200, (label, paths[label].body))
+		self.assertEqual(paths["resource_list"].body.get("data"), [])
+		self.assertFalse(paths["get_list"].message)
+		self.assertFalse(paths["get_value"].message)
+		for label, response in paths.items():
 			text = body_text(response)
 			canary_free(text, f"System Manager without HD Agent {label}")
 			self.assertNotIn(ticket, text, label)
@@ -258,12 +267,13 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 	# --- search and Insights ------------------------------------------------------------------------------
 
 	def test_global_search_index_holds_no_value(self) -> None:
-		from frappe.utils.global_search import update_global_search
+		from frappe.utils.global_search import sync_global_search, update_global_search
 
 		ticket = self.saved_by_runtime(label="search")
 		doc = frappe.get_doc(TICKET, ticket)
 		# positive control: the indexer writes this ticket's searchable fields, so an empty result below would mean nothing
-		update_global_search(doc)
+		update_global_search(doc)  # queues on Redis only
+		sync_global_search()  # moves the queue into __global_search
 		frappe.db.commit()
 		indexed = frappe.db.sql(
 			"SELECT content FROM `__global_search` WHERE doctype = %s AND name = %s",

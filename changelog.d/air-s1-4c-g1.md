@@ -14,7 +14,11 @@
   Deleted Document; a split copy is refused while the AI fields are set.
 - The raw values exist only in those fields. The operation payload carries peppered HMAC digests, and results and audit
   diffs carry booleans.
-- A daily job empties the values 30 days after saving, or 7 days after the ticket is resolved, whichever is first. One
-  savepoint per ticket; a locked ticket is caught by the next run. It writes one count-only audit row per run that
-  clears a ticket.
+- Name shapes such as `ayla.app` are accepted on purpose: only the known endings (`.com`, `.net`, `.org`, `.io`, `.co`,
+  `.uk`, `.info`, `.biz`), `www.`, `://` and `@` are refused.
+- A daily job empties the values 30 days after saving, or 7 days after the ticket is resolved, whichever is first. Per
+  ticket it re-checks the expiry under a `NOWAIT` row lock and commits once per ticket cleared; a locked ticket is caught
+  by the next run; a deadlock stops the run without failing it. It writes one count-only audit row per run that clears a
+  ticket.
+- Merging a ticket with details into another carries no value to the target.
 - Contract: `docs/receptionist/contracts/desk-methods.md` section 4a and the `docs/12` method tables.

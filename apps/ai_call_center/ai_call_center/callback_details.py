@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import re
 import unicodedata
 from typing import Any
@@ -44,7 +45,6 @@ LEVEL = 8
 KIND = "ticket.set_callback_details"
 PURGE_ACTION = "ticket.callback_details_purge"
 PURGE_REASON = "retention"
-SAVEPOINT = "acc_callback_purge"
 RETENTION_SAVED_DAYS = 30
 RETENTION_RESOLVED_DAYS = 7
 RESOLVED_CATEGORY = "Resolved"  # HD Ticket Status.category of Resolved and Closed (Helpdesk)
@@ -127,56 +127,72 @@ def digest(field: str, value: str) -> str:
 # --- retention -----------------------------------------------------------------------------------------
 
 
-def _expired_names(now: Any) -> list[str]:
-	saved_cutoff = add_days(now, -RETENTION_SAVED_DAYS)
-	resolved_cutoff = add_days(now, -RETENTION_RESOLVED_DAYS)
+_EXPIRED = f"""t.`{SAVED_AT_FIELD}` IS NOT NULL AND (
+	t.`{SAVED_AT_FIELD}` <= %(saved_cutoff)s
+	OR (
+		t.status IN (SELECT s.name FROM `tabHD Ticket Status` s WHERE s.category = %(resolved)s)
+		AND COALESCE(t.resolution_date, t.modified) <= %(resolved_cutoff)s
+	)
+)"""
+
+
+def _expired_names(now: Any, name: str | None = None, lock: bool = False) -> list[str]:
+	"""Tickets past their limit at ``now``. With ``name`` and ``lock``: the same condition as a LOCKING read with
+	``NOWAIT`` on that one row, so the check and the lock see the same, current row (a ticket reopened after the
+	listing is not returned, and a locked one raises instead of waiting)."""
+	params: dict[str, Any] = {
+		"saved_cutoff": add_days(now, -RETENTION_SAVED_DAYS),
+		"resolved_cutoff": add_days(now, -RETENTION_RESOLVED_DAYS),
+		"resolved": RESOLVED_CATEGORY,
+	}
+	only = ""
+	if name is not None:
+		params["name"] = name
+		only = " AND t.name = %(name)s"
+	suffix = " FOR UPDATE NOWAIT" if lock else ""
 	rows = frappe.db.sql(
-		f"""SELECT t.name FROM `tab{TICKET}` t
-		WHERE t.`{SAVED_AT_FIELD}` IS NOT NULL AND (
-			t.`{SAVED_AT_FIELD}` <= %(saved_cutoff)s
-			OR (
-				t.status IN (SELECT s.name FROM `tabHD Ticket Status` s WHERE s.category = %(resolved)s)
-				AND COALESCE(t.resolution_date, t.modified) <= %(resolved_cutoff)s
-			)
-		)
-		ORDER BY t.name""",
-		{"saved_cutoff": saved_cutoff, "resolved_cutoff": resolved_cutoff, "resolved": RESOLVED_CATEGORY},
+		f"SELECT t.name FROM `tab{TICKET}` t WHERE {_EXPIRED}{only} ORDER BY t.name{suffix}",
+		params,
 	)
 	return [str(row[0]) for row in rows]
 
 
-def _lock_ticket(name: str) -> None:
-	"""The ticket row lock, without waiting: a ticket another request holds is skipped by this run."""
-	frappe.db.sql("SELECT name FROM `tabHD Ticket` WHERE name = %s FOR UPDATE NOWAIT", (name,))
+def _purge_logger() -> Any:
+	"""``frappe.logger`` defaults to ERROR, which would drop the WARNING lines of this job (as boundary does)."""
+	logger = frappe.logger("ai_call_center.callback_details", allow_site=True)
+	if not logger.isEnabledFor(logging.WARNING):
+		logger.setLevel(logging.WARNING)
+	return logger
 
 
 def purge() -> int:
 	"""Daily job (hooks.py ``scheduler_events``): empty the three fields of every ticket past its limit.
 
-	One savepoint per ticket: a ticket that cannot be locked or updated is rolled back alone, the others are still
-	cleared, and it is not counted (the next run catches it, as the selection is by condition). A plain field
-	update (``update_modified=False``): no ``doc.save``, so no Version row and no notification. The job does not
-	commit: the scheduler does. The log names the exception class only, never a value or a ticket.
-	Returns the number of tickets cleared; the audit row holds that count and nothing else."""
+	Follows ``management.sweep_proposals``: a fresh transaction per ticket, the expiry re-checked under the ticket's
+	row lock (``NOWAIT``), one commit per ticket cleared. A plain field update (``update_modified=False``): no
+	``doc.save``, so no Version row and no notification. A ticket that cannot be locked at once, or fails for another
+	reason, is rolled back alone, logged by exception class only, and caught by the next run. A deadlock or a
+	"record has changed" error (MariaDB 1213 or 1020, both ``QueryDeadlockError``) rolls the whole transaction back,
+	so the run stops there: the tickets already cleared stay cleared, and the job does not fail. The run writes one
+	count-only audit row for the tickets it cleared. Returns that count."""
 	now = now_datetime()
 	cleared = 0
 	for name in _expired_names(now):
-		frappe.db.savepoint(SAVEPOINT)
+		frappe.db.rollback()  # fresh snapshot per ticket
 		try:
-			_lock_ticket(name)
-			frappe.db.set_value(
-				TICKET,
-				name,
-				{field: None for field in FIELDS},
-				update_modified=False,
-			)
+			if not _expired_names(now, name=name, lock=True):
+				frappe.db.rollback()  # reopened, or changed, since the listing: kept
+				continue
+			frappe.db.set_value(TICKET, name, {field: None for field in FIELDS}, update_modified=False)
+			frappe.db.commit()
+		except frappe.QueryDeadlockError as exc:
+			frappe.db.rollback()  # MariaDB has rolled back the whole transaction: no savepoint survives it
+			_purge_logger().warning({"event": "callback_details_purge_stopped", "error": type(exc).__name__})
+			break
 		except Exception as exc:
-			frappe.db.rollback(save_point=SAVEPOINT)
-			frappe.logger("ai_call_center.callback_details", allow_site=True).warning(
-				{"event": "callback_details_purge_skipped", "error": type(exc).__name__}
-			)
+			frappe.db.rollback()
+			_purge_logger().warning({"event": "callback_details_purge_skipped", "error": type(exc).__name__})
 			continue
-		frappe.db.release_savepoint(SAVEPOINT)
 		cleared += 1
 	if cleared:
 		boundary.log_action(
@@ -186,4 +202,5 @@ def purge() -> int:
 			reason=PURGE_REASON,
 			details={"tickets_cleared": cleared},
 		)
+		frappe.db.commit()
 	return cleared
