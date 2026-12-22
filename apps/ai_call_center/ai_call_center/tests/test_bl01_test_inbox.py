@@ -13,8 +13,8 @@ from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import verification
 from ai_call_center.boundary import AI_RECEPTIONIST
-from ai_call_center.tests.support import Principal, Response, captured_logs, http
-from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE
+from ai_call_center.tests.support import Principal, Response, http
+from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE, captured_logs
 from ai_call_center.tests.test_sec02e_verification import CHALLENGE, READ, VerificationTestCase
 
 INBOX = "ai_call_center.api.verification.list_test_messages"
