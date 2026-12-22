@@ -242,6 +242,7 @@ async def test_if_pending_still_finishes_an_unconfirmed_t31_mark_with_the_same_k
 ):
     escalations = EscalationMap()
     escalations.record(TICKET, 1)
+    await settle_escalations(escalations, 0)  # the finalize window has closed: one attempt each
     audits: list[str] = []
     # The mark is first answered `pending` (not confirmed), then committed on the finalizer's try.
     trusted = Router(
@@ -269,7 +270,9 @@ async def test_if_pending_still_finishes_an_unconfirmed_t31_mark_with_the_same_k
     assert all(key == f"unanswered-{CALL_KEY}-1" for _, key in marks)
 
 
-async def test_if_pending_awaits_an_inflight_t31_mark_and_sends_no_second_payload() -> None:
+async def test_if_pending_does_not_wait_for_an_inflight_t31_mark_or_send_a_second_payload() -> (
+    None
+):
     escalations = EscalationMap()
     escalations.record(TICKET, 1)
     hold = asyncio.Event()
@@ -284,11 +287,11 @@ async def test_if_pending_awaits_an_inflight_t31_mark_and_sends_no_second_payloa
     await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
     await effects[MARK_HEAD](MARK_HEAD)
     await settle()
-    finalizer = asyncio.ensure_future(effects[IF_PENDING_HEAD](IF_PENDING_HEAD))
-    await settle()
-    assert not finalizer.done()  # it waits for the in-flight mark
+    # The later final writes must not wait behind the mark: if_pending returns at once.
+    await asyncio.wait_for(effects[IF_PENDING_HEAD](IF_PENDING_HEAD), 0.5)
+    assert len(trusted.sent(MARK)) == 1  # no second payload while the first is in flight
     hold.set()
-    await asyncio.wait_for(finalizer, 1)
+    await settle()
     assert [params["reason"] for params, _ in trusted.sent(MARK)] == ["unanswered"]
 
 
@@ -406,12 +409,13 @@ async def test_a_callback_line_still_speaks_when_the_floor_held_and_nothing_chan
 # --- defect 5: the finalizer's settle budget leaves time for the later writes -----------------
 
 
-async def test_the_finalizer_settles_escalations_within_half_the_window() -> None:
+async def test_the_finalizer_settles_escalations_with_the_whole_window_before_end_session() -> None:
     ports = FakePorts()
     budgets: list[int] = []
 
     async def before(timeout_ms: int) -> None:
         budgets.append(timeout_ms)
+        ports.effects.append("settle")
 
     sup = CallSupervisor(
         ports,
@@ -423,8 +427,11 @@ async def test_the_finalizer_settles_escalations_within_half_the_window() -> Non
     await _connected(sup, ports)
     await sup.guest_left("g1", "CLIENT_INITIATED")
     await settle()
-    assert len(budgets) == 1
-    assert 0 < budgets[0] <= 500
+    # The whole remaining window (fake clock: connected at 1 s, window 1 s from the end).
+    assert budgets == [1000]
+    # After the other final writes, immediately before the end session.
+    assert ports.effects.index("frappe.store_transcript") < ports.effects.index("settle")
+    assert ports.effects.index("settle") < ports.effects.index("frappe.end_session")
 
 
 async def test_settle_escalations_returns_at_its_budget_with_a_hung_reset() -> None:
@@ -764,7 +771,7 @@ async def test_no_serial_handler_raises_when_frappe_raises_or_refuses() -> None:
     escalations = EscalationMap()
     escalations.record(TICKET, 1)
     audits: list[str] = []
-    # window_ms=0: one attempt each, then the write is given up (named by audit, never raised).
+    # The finalize window has closed (reset and mark: one attempt); window_ms=0 for renotify.
     effects = handlers(
         trusted=Broken(),
         supervisor=StubSupervisor(),
@@ -772,6 +779,7 @@ async def test_no_serial_handler_raises_when_frappe_raises_or_refuses() -> None:
         audits=audits,
         window_ms=0,
     )
+    await settle_escalations(escalations, 0)
     await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
     await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
     await effects[MARK_HEAD](MARK_HEAD)

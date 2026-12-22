@@ -366,21 +366,36 @@ async def test_window_staff_with_a_grant_is_refused_by_the_worker_after_t31(
 async def test_window_the_caller_recovery_proceeds_undisturbed(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
-    """T31 with no committed reset: the call goes on as the row says (the hold is released, the
-    AI session is not closed, the call does not end, admissions stay closed). The rows after
-    ai_recovery (a floor or recovery event) are the contract's, not driven here."""
+    """T31 with no committed reset (Frappe still down): the hold is released, the recovery
+    signal is raised (recovery.ready, S1-4c fix round 2) and the call reaches ai_active through
+    T62 with one recovery line. The AI session is not closed, the call does not end, and the
+    admissions for the closed escalation stay closed: a staff member with the old grant is
+    still refused after the recovery."""
     add_staff(site, STAFF_USER)
     holder: list[CallSupervisor] = []
     async with open_call(site, credential, trusted_credential, ref=REF_A) as call:
         window = await _window(site, call, holder)
+        site.method_errors[RESET_FULL] = "unavailable"  # Frappe is still down
         await _to_recovery(window.sup, window.ports)
         await settle()
         assert window.sup.machine.state == "ai_recovery"
-        assert window.sup.machine.ended is False
-        assert window.sup.admitting() is False
         assert "ai.release_hold" in window.ports.effects
-        assert "ai.session_close" not in window.ports.effects
         assert "frappe.reset_after_recovery:unanswered" in window.ports.effects
+        for _ in range(50):
+            if window.sup.machine.state == "ai_active":
+                break
+            await settle()
+        assert window.sup.machine.state == "ai_active"
+        assert window.sup.machine.ended is False
+        assert window.sup.machine.ctx.floor == "ai"
+        assert window.ports.effects.count("ai.say:recovery") == 1
+        assert window.ports.audits.count("ai.recovered") == 1
+        assert "ai.session_close" not in window.ports.effects
+        assert window.sup.admitting() is False
+        status, body = await _post(window.endpoint, window.token, window.ticket)
+    assert (status, body) == (403, REFUSED_BODY)
+    assert window.minter.minted == []
+    assert window.harness.transferred is False
 
 
 async def test_window_reset_keeps_one_key_and_commits_when_frappe_returns(
