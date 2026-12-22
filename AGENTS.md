@@ -31,13 +31,36 @@ LiveKit Cloud Build free tier.
   `main` with no path filter. It runs the `root-checks`, `frappe-tests`, `image` and `agent` jobs,
   and the `ci` gate requires all of them.
 
+## Project profile
+
+The shared ValKhana rules read their project values from this table.
+
+| Value | Setting |
+|---|---|
+| Fast check and required check | `root-checks` (fast), `ci` (required gate) |
+| Pre-PR command | `~/prepr/prepr-check.sh <repo-dir> [base-ref]` |
+| Where lint, tests and builds must not run | the owner's laptop, including node tests and one-line scripts |
+| Jobs in one PR run, runners available, PRs in CI at once | about 10 jobs per PR run, about 20 runners shared, 2 PRs in CI at once (3 when jobs start within about 5 minutes) |
+| Security files (clearance needed) | names with auth, permission, secret, credential or role, plus guards, tokens, redaction and session code |
+| Full Stop paths | `.github/`, `deploy/`, `AGENTS.md`, `SECURITY.md`, and files with auth, permission, secret, credential or role in the name; each needs `FULL STOP OK #<n> at <full sha>` quoting the owner's approval |
+| Sensitive areas (external review before merge) | customer data, booking writes, staff handoff, what the AI may do, public endpoints |
+| Environments | Preview, then Demo, on the product host; some files there are made by hand and listed in the deploy runbook |
+| Deployment mode | window: owner approved deploying the finished fixes together in one window, 2026-12-22 |
+| Who may dismiss code-scanning alerts | the owner only; agents never dismiss alerts |
+| Spend rules | no paid service, credit or auto-recharge without explicit owner approval |
+| Parked by the owner | live test calls and their keys, spending limits at the AI providers, data-protection registration, legal advice, telephony provider |
+
 ## Pull requests
 
 - Merge needs ONE independent Opus exact-head review (PASS on the exact head SHA), green
   required `ci`, and no open owner decision. The implementing model never reviews its own
   change.
 - External models (e.g. Sol, Gemini Hydrogen) give feedback only, after the work is done.
-  They never block a merge.
+  They never replace the Opus review. The one exception is the Sol gate: a PR that touches a
+  security file or a sensitive area (see the project profile) does not merge until the
+  coordinator sends `SOL CLEAR #<n> at <full sha>` for the exact head, after the coordinator
+  has checked the external review's findings in the code. The external model never decides;
+  the coordinator's clearance does. A clearance never carries over to a new head.
 - No reviewer substitution: a missing review is never a PASS. Keep the PR not-ready and report.
 - Verdicts are PASS, FAIL, INCOMPLETE or STALE. A PASS never carries to a newer head;
   that is STALE and needs a fresh review.
@@ -81,7 +104,11 @@ LiveKit Cloud Build free tier.
 - Result is PASS or FAIL. PARTIAL means everything passed except the Chrome-only node
   fake-room suite (`tests/test_harness_node_suite.py`), which is not run on Main;
   GitHub CI runs it.
-- Memory limit on Main: at most 2 working agents at once, and single-worker tests.
+- Memory limit on Main: at most 3 working agents at once, back to 2 after any out-of-memory
+  kill; at most 2 pre-PR checks at once, with single-worker tests.
+- Nothing runs on the owner's laptop, one-line scripts included. If a project decision really
+  needs code to run there, ask the owner first with the exact command and the reason; the
+  owner approves or rejects each time.
 - Frappe test shards and the image build run only on GitHub CI.
 - The PR body needs a `## Validation` heading. Put the pre-PR script summary there and,
   for changes that deploy to the Hub, Hub Preview evidence (command output or
