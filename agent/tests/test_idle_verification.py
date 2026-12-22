@@ -14,7 +14,7 @@ from receptionist.tools import KeyLedger, get_my_profile, update_profile_field
 from receptionist.verification import VerificationRuntime
 from tests.contract_fake import FakeSite
 from tests.profile_support import GET_PROFILE, seed_profile
-from tests.session_support import CALLER_EMAIL
+from tests.session_support import CALLER_EMAIL, finish
 from tests.test_round5_stale_replies import verifying
 from tests.test_verification import deliver, entry_of, view
 
@@ -108,7 +108,7 @@ async def test_the_summary_still_says_yes_after_the_verification_ended_idle(
     async with verifying(site, credential, trusted_credential) as (call, runtime):
         await verify_caller(site, runtime)
         site.now += IDLE
-        await call.runtime.close()
+        await finish(call)
     assert "Caller verified: yes." in summary_of(site)
 
 
@@ -124,5 +124,5 @@ async def test_a_second_verification_in_one_call_reads_yes(
         assert loads(await get_my_profile(call.client, clock=clock))["status"] == "rejected"
         await verify_caller(site, runtime)
         assert loads(await get_my_profile(call.client, clock=clock))["status"] == "ok"
-        await call.runtime.close()
+        await finish(call)
     assert "Caller verified: yes." in summary_of(site)

@@ -18,7 +18,7 @@ from tests.contract_fake import GRANT_TTL, FakeSite
 from tests.handoff_support import (
     COMPLETE,
     HOLD,
-    LOG,
+    END_LOG,
     OTHER_STAFF,
     STAFF_USER,
     Harness,
@@ -26,6 +26,7 @@ from tests.handoff_support import (
     live_mic,
     request_grant,
 )
+from tests.session_support import finish
 from tests.test_handoff import count, done, ready
 from tests.test_review_round2 import GatedTrusted, paused_completion
 
@@ -33,14 +34,14 @@ LOST = "synthetic: response lost"
 
 
 def logged_summary(site: FakeSite) -> str:
-    (params,) = [r.params for r in site.requests if r.path == LOG]
+    (params,) = [r.params for r in site.requests if r.path == END_LOG]
     return str(params["summary"])
 
 
 async def shutdown_sequence(h: Harness, *, disconnected: bool = False) -> None:
     """The order of ``agent.py``'s shutdown callback."""
     h.handoff.finalize_evidence()
-    await h.call.runtime.close(disconnected=disconnected)
+    await finish(h.call, disconnected=disconnected)
     await h.handoff.aclose()
 
 

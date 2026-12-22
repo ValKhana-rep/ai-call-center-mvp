@@ -17,7 +17,7 @@ from receptionist.config import ApiCredential
 from receptionist.handoff import MAX_COMPLETION_CYCLES, STATUS_INSTRUCTIONS
 from receptionist.session_runtime import HANDOFF_DIVERGENCE_TEXT, HANDOFF_UNCONFIRMED_TEXT
 from tests.contract_fake import FakeSite
-from tests.handoff_support import LOG, STAFF_USER, Harness, handoff_call, live_mic
+from tests.handoff_support import END_LOG, STAFF_USER, Harness, handoff_call, live_mic
 from tests.test_handoff import done, ready
 from tests.test_review_round7 import connection, logged_summary, shutdown_sequence
 
@@ -245,4 +245,4 @@ async def test_7_the_cycle_cap_is_respected(
         assert h.notes == [STATUS_INSTRUCTIONS["unconfirmed"]]
         await shutdown_sequence(h)
         assert HANDOFF_UNCONFIRMED_TEXT in logged_summary(site)
-        assert [r.path for r in site.requests].count(LOG) == 1
+        assert [r.path for r in site.requests].count(END_LOG) == 1

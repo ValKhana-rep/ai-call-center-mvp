@@ -38,10 +38,12 @@ from tests.session_support import (
     CALLER_PHONE,
     COMPLETE,
     CONTACT,
-    LOG,
+    END_LOG,
     UNKNOWN_EMAIL,
     VERIFY,
     Call,
+    connect_log,
+    finish,
     open_call,
     seed_contacts,
     token_of,
@@ -329,7 +331,14 @@ RUNTIME_ONLY = {
     "start_session": {"channel": "browser", "external_session_ref": "x"},
     "end_session": {"outcome": "resolved_by_ai"},
     "confirm_booking_choice": {"confirmation_token": "x", "approved": True},
-    "log_call": {"direction": "inbound", "summary": "x", "outcome": "unknown"},
+    "start_call_log": {"direction": "inbound", "started_at": "x"},
+    "end_call_log": {
+        "started_at": "x",
+        "ended_at": "x",
+        "status": "Completed",
+        "outcome": "unknown",
+        "summary": "x",
+    },
     # HANDOFF-01: staff and trusted-runtime methods; the model has no such tools.
     "request_grant": {"ticket_id": "HD-00001"},
     "list_pending": {},
@@ -478,6 +487,7 @@ async def test_no_credential_code_or_challenge_leaks_on_any_path(
     caplog.set_level(logging.DEBUG)
     seen: list[str] = []
     async with verifying_call(site, credential, trusted_credential) as (call, runtime):
+        await connect_log(call)
         entry = entry_of(runtime)
         seen.append(await runtime.tools.verify_customer(CALLER_EMAIL))
         code = Secret(deliver(site))
@@ -536,10 +546,10 @@ async def test_no_credential_code_or_challenge_leaks_on_any_path(
                 runtime.tools.check_verification(),
             ]
         )
-        await call.runtime.close()
+        await finish(call)
     # R9: the call log (request body and what the server stored) carries no secret either.
     (log,) = site.call_logs.values()
-    logged = [json.dumps(r.params) for r in site.requests if r.path == LOG]
+    logged = [json.dumps(r.params) for r in site.requests if r.path == END_LOG]
     assert len(logged) == 1
     for text in (*logged, log.summary):
         for value in (CALLER_EMAIL, CALLER_PHONE, CONTACT, log.session):

@@ -56,8 +56,11 @@ from tests.rpc_support import (
 from tests.session_support import (
     CALLER_EMAIL,
     COMPLETE,
-    LOG,
+    END_LOG,
+    START_LOG,
     Call,
+    connect_log,
+    finish,
     open_call,
     seed_contacts,
 )
@@ -419,6 +422,7 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
         tool_step(STATUS_INSTRUCTIONS["confirmed"], "book", {"slot_id": SLOT_1400}, "c5"),
     ]
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)
         async with AgentSession[None](llm=FakeLLM(fake_responses=script)) as session:
 
@@ -446,7 +450,7 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
                 await handle
             history = session.history
             dumped = json.dumps(history.to_dict(), default=str)
-        await call.runtime.close()
+        await finish(call)
     # The model saw fixed status and the real tool results; the booking was committed once.
     calls = [item for item in history.items if isinstance(item, llm.FunctionCall)]
     outputs = [item.output for item in history.items if isinstance(item, llm.FunctionCallOutput)]
@@ -463,8 +467,9 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
     # Nothing secret anywhere the model (chat context, tool args and results), the logs or the
     # call log can see: not the code (right or wrong), the challenge, the confirmation token,
     # the caller's proposal ref or any credential.
+    assert [r.path for r in site.requests].count(START_LOG) == 1  # started at connect
     (log,) = site.call_logs.values()
-    logged = [json.dumps(r.params) for r in site.requests if r.path == LOG]
+    logged = [json.dumps(r.params) for r in site.requests if r.path == END_LOG]
     texts = [
         dumped,
         *(c.arguments for c in calls),

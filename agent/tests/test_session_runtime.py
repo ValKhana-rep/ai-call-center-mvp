@@ -16,7 +16,18 @@ from receptionist.session_runtime import SessionEvidence, SessionRuntime
 from receptionist.tools import KeyLedger, create_ticket, search_kb
 from tests.conftest import BASE_URL, SESSION_SECRET_MARKER
 from tests.contract_fake import AI_RECEPTIONIST, FakeSite
-from tests.session_support import END, KB, START, finish, open_call, seed_contacts, token_of
+from tests.session_support import (
+    END,
+    END_LOG,
+    KB,
+    START,
+    START_LOG,
+    connect_log,
+    finish,
+    open_call,
+    seed_contacts,
+    token_of,
+)
 
 
 def keys_of(site: FakeSite, path: str) -> list[str]:
@@ -90,12 +101,13 @@ async def test_runtime_never_starts_a_second_session(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         assert await call.runtime.start() is False
         await finish(call)
         assert await call.runtime.start() is False
         with pytest.raises(SessionEndedError):
             call.client.session.set(Secret("synthetic-new-credential"))
-    assert [r.path for r in site.requests] == [START, END]
+    assert [r.path for r in site.requests] == [START, START_LOG, END_LOG, END]
 
 
 async def test_failed_start_disables_session_bound_calls_without_sending(
@@ -133,6 +145,7 @@ async def test_close_ends_the_session_with_the_evidence_outcome(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
+        await connect_log(call)
         await search_kb(call.client, "opening hours")
         assert await finish(call) == "resolved_by_ai"
         assert await call.runtime.close() == "resolved_by_ai"  # idempotent, nothing re-sent
@@ -140,7 +153,7 @@ async def test_close_ends_the_session_with_the_evidence_outcome(
         after = json.loads(await search_kb(call.client, "parking"))
         assert after["code"] == "session_ended"
     end = site.requests[-1]
-    assert [r.path for r in site.requests] == [START, KB, END]
+    assert [r.path for r in site.requests] == [START, START_LOG, KB, END_LOG, END]
     assert end.params == {"outcome": "resolved_by_ai"}
     assert "x-ai-session" in end.headers
     state = site.session_by_name("AIS-0001")
