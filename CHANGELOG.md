@@ -1,7 +1,8 @@
 ## Unreleased: ACC lane evidence (lane PR 2)
 
 - `.github/workflows/acc-lane.yml`: a SHA-bound EVIDENCE comment per pull request (marker `<!-- acc-lane-evidence v1 -->`, edited in place). It shows the head SHA, verdict, mode, checks, the verdict file hash and a History table of the last 50 runs, which is the per-PR reliability record. A commit status `acc-lane/evidence` is posted on the head SHA.
-- Docs-only no-op: when every changed file is `*.md`, under `docs/` or under `.claude/skills/`, the lane records a no-op PASS (`noop: docs-only`) and skips the heavy steps. That is a recorded PASS, not a skip. Any other file, an empty diff or an error runs the full lane.
+- Docs-only no-op: when every changed file is `*.md` (any path) or under `.claude/skills/`, the lane records a no-op PASS (`noop: docs-only`) and skips the heavy steps. That is a recorded PASS, not a skip. Any other file, an empty diff or an error runs the full lane. `docs/**` is not docs-only: `docs/receptionist/contracts/` holds JSON schemas, vectors and `.mjs` checkers.
+- Verdict outputs: newlines are stripped before sanitising, so `docs-only`, an empty `first_failure` and the last check no longer end in `_`. An empty `first_failure` shows as "First failure: none", and a FAIL without one reads `FAIL (acc-lane result: ...)`.
 - Permissions: `statuses: write` and `pull-requests: write` are set on the new `lane-evidence` job only. The top-level permissions stay `contents: read`.
 - No new actions, no artifacts, still advisory: acc-lane is not a required check. `ci.yml`, `REQUIRED_JOB_COUNT` and the rulesets are unchanged.
 
