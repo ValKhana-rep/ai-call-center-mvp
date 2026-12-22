@@ -61,17 +61,35 @@ function readBody(req, limit) {
   });
 }
 
-// Browser fetch metadata. A request that declares Sec-Fetch-Site other than same-origin is refused.
-// An Origin header is refused unless it is in WREN_ALLOWED_ORIGINS or the browser says same-origin
-// (browsers send Origin on every POST, including the site's own). A request with neither header
+// True when the Origin is an http or https URL whose host and port (url.host keeps a non-default port)
+// equal the request's Host header. Host is compared case-insensitively. A missing Host never matches.
+function originIsOwnHost(origin, hostHeader) {
+  if (typeof hostHeader !== 'string' || hostHeader === '') return false;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  return url.host.toLowerCase() === hostHeader.toLowerCase();
+}
+
+// Browser fetch metadata. A request that declares Sec-Fetch-Site other than same-origin is refused, and so
+// is Origin 'null'. Browsers send Sec-Fetch-Site only to trustworthy origins (HTTPS or localhost), so a Hub
+// page on plain HTTP sends an Origin and no Sec-Fetch-Site. Its own POST is accepted when the Origin's host
+// and port equal the Host header (the ingress passes the client's Host through). Any other Origin is refused
+// unless it is in WREN_ALLOWED_ORIGINS or Sec-Fetch-Site says same-origin. A request with neither header
 // (curl, server-side callers, older clients) is allowed here; the rate limits still apply to it.
 function originRefused(headers, allowedOrigins) {
   const site = headers['sec-fetch-site'];
   if (site !== undefined && site !== 'same-origin') return true;
   const origin = headers.origin;
   if (origin === undefined) return false;
+  if (typeof origin !== 'string' || origin === 'null') return true;
   if (site === 'same-origin') return false;
-  return typeof origin !== 'string' || !allowedOrigins.includes(origin);
+  if (allowedOrigins.includes(origin)) return false;
+  return !originIsOwnHost(origin, headers.host);
 }
 
 export function createHandler({ config, ledger, limiter, client, log, now, TimeoutError }) {

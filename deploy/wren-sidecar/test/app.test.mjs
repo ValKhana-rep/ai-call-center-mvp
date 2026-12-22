@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { describe, it } from 'node:test';
 import { SAFE_ANSWER } from '../src/wren.mjs';
 import {
@@ -514,6 +515,179 @@ describe('wren route, slot accounting and origin check', () => {
       const res = await postWren(app.url, { question: 'No headers' });
       assert.equal(res.status, 200);
       assert.equal(app.stub.requests.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// Raw POST so the test sets the Host header itself (fetch chooses its own). The ingress passes the
+// client's Host through, so this is what the sidecar sees for a browser on the Hub.
+function postRaw(url, headers, body = { question: 'Own site question' }) {
+  const target = new URL(`${url}/azure-haven/api/wren`);
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: target.hostname,
+        port: target.port,
+        method: 'POST',
+        path: target.pathname,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () =>
+          resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+// The site's own host and port as the browser sends them in Host and Origin. Synthetic name, never resolved.
+const SITE_HOST = 'wren.example.test:8787';
+const SITE_ORIGIN = 'http://wren.example.test:8787';
+
+describe('wren route, same-host Origin on plain HTTP (Hub)', () => {
+  it('plain-HTTP same host:port Origin passes with no Sec-Fetch-Site and an empty allow-list', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      assert.equal(app.config.allowedOrigins.length, 0);
+      const res = await postRaw(app.url, { Host: SITE_HOST, Origin: SITE_ORIGIN });
+      assert.equal(res.status, 200, res.text);
+      assert.equal(app.stub.requests.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('host comparison is case-insensitive', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postRaw(app.url, {
+        Host: 'WREN.Example.Test:8787',
+        Origin: 'http://wren.example.test:8787',
+      });
+      assert.equal(res.status, 200, res.text);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a same-host Origin on HTTPS without Sec-Fetch-Site passes (default port is not in url.host)', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postRaw(app.url, { Host: 'site.example.test', Origin: 'https://site.example.test' });
+      assert.equal(res.status, 200, res.text);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('same host on another port is refused and takes no rate slot', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postRaw(app.url, { Host: SITE_HOST, Origin: 'http://wren.example.test:9999' });
+        assert.equal(res.status, 403, `other port ${i}`);
+        assert.deepEqual(JSON.parse(res.text), { error: 'origin_refused' });
+      }
+      for (let i = 0; i < 40; i += 1) {
+        const res = await postRaw(app.url, { Host: SITE_HOST, Origin: 'http://wren.example.test' });
+        assert.equal(res.status, 403, `default port ${i}`);
+      }
+      assert.equal(app.ledger.snapshot().requests, 0);
+      assert.equal(app.stub.requests.length, 0);
+      for (let i = 0; i < 30; i += 1) {
+        const res = await postRaw(app.url, { Host: SITE_HOST, Origin: SITE_ORIGIN }, { question: `Own ${i}` });
+        assert.equal(res.status, 200, `own ${i}`);
+      }
+      const res = await postRaw(app.url, { Host: SITE_HOST, Origin: SITE_ORIGIN }, { question: 'Own 30' });
+      assert.equal(res.status, 429);
+      assert.deepEqual(JSON.parse(res.text), { error: 'rate_limited' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a foreign Origin is refused even when Host is the site', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (const origin of ['https://evil.example', 'http://evil.example:8787', 'http://wren.example.test.evil.example:8787']) {
+        const res = await postRaw(app.url, { Host: SITE_HOST, Origin: origin });
+        assert.equal(res.status, 403, origin);
+        assert.deepEqual(JSON.parse(res.text), { error: 'origin_refused' });
+      }
+      assert.equal(app.ledger.snapshot().requests, 0);
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('Origin "null" is refused, also with Sec-Fetch-Site same-origin', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const plain = await postRaw(app.url, { Host: SITE_HOST, Origin: 'null' });
+      assert.equal(plain.status, 403);
+      const sameOrigin = await postRaw(app.url, {
+        Host: SITE_HOST,
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+      });
+      assert.equal(sameOrigin.status, 403);
+      assert.equal(app.ledger.snapshot().requests, 0);
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a declared cross-site Sec-Fetch-Site is refused even with the same host Origin', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postRaw(app.url, {
+        Host: SITE_HOST,
+        Origin: SITE_ORIGIN,
+        'Sec-Fetch-Site': 'cross-site',
+      });
+      assert.equal(res.status, 403);
+      assert.deepEqual(JSON.parse(res.text), { error: 'origin_refused' });
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTTPS header case: Sec-Fetch-Site same-origin passes with an https Origin and no allow-list entry', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postRaw(app.url, {
+        Host: 'site.example.test',
+        Origin: 'https://site.example.test',
+        'Sec-Fetch-Site': 'same-origin',
+      });
+      assert.equal(res.status, 200, res.text);
+      assert.equal(app.stub.requests.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a request with no Host header is refused when it carries an Origin', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await postRaw(app.url, { Host: '', Origin: SITE_ORIGIN });
+      assert.equal(res.status, 403);
+      assert.equal(app.stub.requests.length, 0);
     } finally {
       await app.close();
     }
