@@ -3,8 +3,8 @@
 // allowed caller voice, fish-audio/s3-pro:free, through OpenRouter POST /api/v1/audio/speech.
 // Output: 16 kHz mono 16-bit WAVs written ONLY to an absolute --out-dir outside the repository (the Hub evidence
 // directory), with their own manifest.json (model, voice (a hash, never the raw id), rendered_on, source_format and
-// source_sample_rate). No manifest or WAV is committed to this folder. Rendered clips are never committed (Fish Audio
-// terms; R2 row 17). The harness reads AH clips from the folder named by --wav-dir (see harness README).
+// source_sample_rate). The committed wavs/manifest.json is never touched. Rendered clips are never committed (Fish Audio
+// terms; R2 row 17). For how the harness finds the clips, see the harness README, "Scenarios and WAV folder".
 // The format is pcm (default) or mp3, never wav. The PCM sample rate comes from the response content type or from
 // --pcm-rate (they must agree); the clip is wrapped as WAV and resampled to 16 kHz mono 16-bit.
 // Every request sends provider.allow_fallbacks:false. A cost above zero on a :free slug, or a rise in the key's usage

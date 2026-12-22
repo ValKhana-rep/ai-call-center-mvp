@@ -27,7 +27,7 @@ it runs no worker, tests or builds.
 3. `ACC_VOICE_PRERUN_SNAPSHOT` is the Hub's pre-run `hub-snapshot`, taken within 30 minutes of the call.
 4. `ACC_SITE_CLOCK_URL` is the site (for the clock offset). The run refuses without it, before any call is reserved.
 5. `ACC_WORKER_LOG` is a new, empty, readable file, created before the harness starts.
-6. `npm test` and `node ordering-dry-run.mjs scenarios\call2.yaml` pass on the pinned harness commit.
+6. `npm test` and `node ordering-dry-run.mjs test\fixtures\ah-quiet.yaml` pass on the pinned harness commit.
 
 ## What it does (and what it does not)
 
@@ -59,17 +59,18 @@ Not done, on purpose:
 
 ## Scenarios and WAV folder (AH protocol contract)
 
-The only scenarios are `scenarios/ah01.yaml` … `ah08.yaml` (`ui: wren`, campaign `acc-ah-protocol`). The committed
-`wavs/` folder ships no WAV and no `manifest.json`. Every `speak` and `speak_over` clip is read from a WAV folder
-that holds its own `manifest.json`, written by `wavs/gen_wavs.mjs --render --out-dir <absolute evidence folder>`.
+The only scenarios are `scenarios/ah01.yaml` … `ah08.yaml` (`ui: wren`, campaign `acc-ah-protocol`). Every `speak`
+and `speak_over` clip must be listed in the `manifest.json` of the WAV folder in use and be present in that folder.
+The committed `wavs/manifest.json` has no entries and the repository ships no WAV. The AH clips are rendered by
+`wavs/gen_wavs.mjs --render --out-dir <absolute evidence folder>`, which writes its own `manifest.json` there.
 
 - **Offline checks** name that folder explicitly: `node run-call.mjs --check-only --scenario scenarios/ah01.yaml --wav-dir <abs folder>`
   and `node run-call.mjs --fake-room --scenario scenarios/ah01.yaml --wav-dir <abs folder> --run-root <abs>`.
-- **Without `--wav-dir`** the committed folder is used. It has no manifest, so every `speak` step is refused as not
-  in the manifest. A scenario with clips therefore does not validate there.
-- **Live runs:** `modeRefusal` (`lib/ah-guards.mjs`) still refuses `--wav-dir` outside `--fake-room` and `--check-only`.
-  Until that guard is changed by an owner decision, a live AH run has no clip source and fails closed before any reservation.
-- Live clips are checked against the manifest sha256 (`assertLiveWavs`). A folder without a manifest has no entries.
+- **Without `--wav-dir`** the committed folder `agent/tests/voice/wavs` is used.
+- **Live runs** read clips from that committed folder only: `modeRefusal` (`lib/ah-guards.mjs`) refuses `--wav-dir`
+  outside `--fake-room` and `--check-only`. The AH clips and their manifest entries are never committed, so they must
+  be present in that folder of the run checkout; otherwise the run is refused before any reservation.
+- Live clips are checked against the manifest sha256 (`assertLiveWavs`).
 
 ## Live inputs (all required; none has a default)
 
@@ -137,7 +138,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 ```bash
 npm ci                                                     # pinned playwright-core and yaml only
 npm test                                                   # 288 hermetic tests
-node ordering-dry-run.mjs scenarios/call2.yaml            # synthetic capture, no browser, no network (X-10)
+node ordering-dry-run.mjs test/fixtures/ah-quiet.yaml     # synthetic capture, no browser, no network (X-10); the scenario argument is required
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded

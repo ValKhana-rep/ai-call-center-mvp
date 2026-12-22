@@ -578,8 +578,8 @@ test("anchor texts carry no digit runs, so a verification code is never rendered
   assert.deepEqual(ANCHORS.map((a) => a.id), ["ah_anchor_opening", "ah_anchor_verification_entry", "ah_anchor_ah08_interrupt"]);
 });
 
-test("the wavs folder ships no speech clip and no manifest (the SAPI set is retired, S2-10b)", () => {
-  assert.equal(existsSync(join(WAVS, "manifest.json")), false, "no committed manifest");
+test("the committed manifest has no entries and no speech clip is shipped (the SAPI set is retired, S2-10b)", () => {
+  assert.deepEqual(readManifest(join(WAVS, "manifest.json")).wavs, [], "no committed entry");
   assert.deepEqual(readdirSync(WAVS).filter((f) => f.endsWith(".wav")), [], "no committed WAV");
 });
 

@@ -5,7 +5,7 @@
 // built from a known offset. It imports no Playwright, never calls fetch, reads no env file and no keys, opens no
 // ledger and mints no token. It cannot dial. The capture has the same shape a live run seals (lib/timing.mjs).
 //
-//   node ordering-dry-run.mjs [scenarios/call2.yaml]
+//   node ordering-dry-run.mjs <scenario.yaml>   (required; path relative to this folder, e.g. test/fixtures/ah-quiet.yaml)
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,7 +85,11 @@ export function syntheticSample(phase, harnessMidMs, { driftMs = 0 } = {}) {
 }
 
 function main() {
-  const scenarioPath = resolve(HERE, process.argv[2] ?? "scenarios/call2.yaml");
+  if (!process.argv[2]) {
+    console.error("ordering-dry-run: a scenario argument is required: node ordering-dry-run.mjs <scenario.yaml>");
+    return 2;
+  }
+  const scenarioPath = resolve(HERE, process.argv[2]);
   const scenario = loadScenario(scenarioPath, WAV_DIR);
   const events = synthesizeEvents(scenario);
   const endEvent = events[events.length - 1];

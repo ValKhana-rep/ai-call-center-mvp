@@ -25,11 +25,7 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 // The bound weekday_date must also sit inside the booking window at the time of the live run: a hash that
 // still matches does not keep an old date alive (see assertBookingWindow). `now` is injectable for the tests.
 export function assertLiveWavs(doc, wavDir, now = new Date()) {
-  // A folder without manifest.json has no entries, so every speak step is refused below (fail closed).
-  const manifestPath = join(wavDir, "manifest.json");
-  const manifest = existsSync(manifestPath)
-    ? JSON.parse(readFileSync(manifestPath, "utf8").replace(/^﻿/, ""))
-    : { wavs: [] };
+  const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
   for (const s of doc.steps) {
     // speak_over (ui: wren) plays a WAV too: the same live gate applies (S2-8 section 4.2).
     if (s.do !== "speak" && s.do !== "speak_over") continue;

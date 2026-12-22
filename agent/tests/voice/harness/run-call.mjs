@@ -14,7 +14,7 @@
 // Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT), --keys-file (or ACC_VOICE_ENV_FILE),
 // ACC_VOICE_CALL_COUNTER, ACC_VOICE_BASELINE, ACC_VOICE_PRERUN_SNAPSHOT, ACC_WORKER_LOG.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -283,9 +283,7 @@ async function main(args) {
   log.event("run_start", {});
   const wavs = new Map();
   // The manifest entries of the active WAV folder: the mid-clause pause fields are read from here (ui: wren).
-  // No manifest in the folder (the committed folder ships none) means no entries: every speak step is then refused.
-  const manifestPathUse = join(wavDirUse, "manifest.json");
-  const manifestWavs = wren && existsSync(manifestPathUse) ? JSON.parse(readFileSync(manifestPathUse, "utf8").replace(/^\uFEFF/, "")).wavs : [];
+  const manifestWavs = wren ? JSON.parse(readFileSync(join(wavDirUse, "manifest.json"), "utf8").replace(/^\uFEFF/, "")).wavs : [];
   const wavFor = (name) => {
     if (!wavs.has(name)) {
       const d = describeWav(join(wavDirUse, name));
