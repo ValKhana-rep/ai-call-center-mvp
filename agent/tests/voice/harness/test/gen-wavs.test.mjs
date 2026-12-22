@@ -137,13 +137,12 @@ test("TTS allow-list: only fish-audio/s3-pro:free is accepted", () => {
   }
 });
 
-test("STT allow-list: only openai/whisper-large-v3-turbo; a TTS model is refused as STT and the reverse", () => {
-  assert.equal(STT_MODEL, "openai/whisper-large-v3-turbo");
-  assert.equal(assertAllowedModel("stt", "openai/whisper-large-v3-turbo"), "openai/whisper-large-v3-turbo");
-  assert.throws(() => assertAllowedModel("stt", "openai/whisper-large-v3"), /allow-list/);
-  assert.throws(() => assertAllowedModel("stt", "fish-audio/transcribe-2-pro:free"), /allow-list/);
+test("STT allow-list: only fish-audio/transcribe-2-pro:free; a TTS model is refused as STT and the reverse", () => {
+  assert.equal(STT_MODEL, "fish-audio/transcribe-2-pro:free");
+  assert.equal(assertAllowedModel("stt", "fish-audio/transcribe-2-pro:free"), "fish-audio/transcribe-2-pro:free");
+  assert.throws(() => assertAllowedModel("stt", "fish-audio/transcribe-1"), /allow-list/);
   assert.throws(() => assertAllowedModel("stt", "fish-audio/s3-pro:free"), /allow-list/);
-  assert.throws(() => assertAllowedModel("tts", "openai/whisper-large-v3-turbo"), /allow-list/);
+  assert.throws(() => assertAllowedModel("tts", "fish-audio/transcribe-2-pro:free"), /allow-list/);
   assert.throws(() => assertAllowedModel("video", "fish-audio/s3-pro:free"), /unknown caller model kind/);
 });
 

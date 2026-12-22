@@ -3,7 +3,7 @@
 // entry recorded by the run: { pass: true, evidence: "<relative path>", ... } and a missing entry is a FAIL.
 // Budget (B-06, P-09) and ledger (P-11) reconciliation follows the #120 spend cap (lib/campaigns.mjs): the next admission
 // must fit the stop-and-report and hard caps, the planned minutes must fit the 300-minute cap, and the ledger must be
-// healthy. The plan estimate (with the paid caller STT cost) is REPORTED, never blocking. A WARN row (W-01) never blocks. Nothing here reads or prints a
+// healthy. The plan estimate is REPORTED, never blocking. A WARN row (W-01) never blocks. Nothing here reads or prints a
 // secret value: key checks report NAMES only.
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,12 +21,7 @@ export const REPORT_SCHEMA = "acc-ah-preflight/1";
 
 // Fixed model IDs of the 2026-12-18 owner choice (TESTING-PLAN-v2 section 2 and the closing note).
 export const TTS_MODEL_ID = "fish-audio/s3-pro:free";
-export const STT_MODEL_ID = "openai/whisper-large-v3-turbo"; // paid; TTS and brain stay :free
-export const STT_UNMETERED_NOTE = "STT cost is estimated here only; the ledger and admission caps do not meter it";
-// STT_MODEL_ID as listed live by the public OpenRouter model API, fetched 2026-12-22. Endpoint prices per audio second:
-// DeepInfra US$0.00000333, Groq and PrimeIntellect US$0.0000111111. The request does not pin an endpoint, so the plan
-// uses the highest (US$0.000667 per minute).
-export const STT_LIVE = Object.freeze({ model: STT_MODEL_ID, usdPerSecond: 0.0000111111111111, fetched: "2026-12-22" });
+export const STT_MODEL_ID = "fish-audio/transcribe-2-pro:free";
 export const BRAIN_MODEL_ID = "nvidia/nemotron-3.5-super-vl:free";
 export const EXPECTED_MODELS = Object.freeze({ tts: TTS_MODEL_ID, stt: STT_MODEL_ID, brain: BRAIN_MODEL_ID });
 
@@ -188,8 +183,7 @@ export function nextAdmission(ledgerPath) {
 
 // B-06: budget.json = { models: [ID], calls: [{ callId, round, worst_case_seconds }] }. Blocking: the next admission must be
 // admit, the planned minutes must fit the 300-minute cap, the call count must fit the protocol calls, and every model must
-// be on the allow-list. The plan estimate (per call: minutes x US$0.023 + US$0.02 + minutes x the STT price) is REPORTED
-// and never blocks.
+// be on the allow-list. The plan estimate (seconds / 60 x US$0.023 + US$0.02 per call) is REPORTED and never blocks.
 export function checkBudgetPlan(budget, { ledgerPath = null, campaign = AH_CAMPAIGN, allowList = [] } = {}) {
   const row = { id: "B-06", title: "Budget plan: next admission fits the caps, planned minutes within 300, models on allow-list" };
   if (!plain(budget) || !Array.isArray(budget.calls) || !Array.isArray(budget.models)) {
@@ -202,28 +196,23 @@ export function checkBudgetPlan(budget, { ledgerPath = null, campaign = AH_CAMPA
   if (unknown.length > 0) return result(row.id, row.title, false, `models not on allow-list: ${unknown.length}`);
   let minutes = 0;
   let estimate = 0;
-  let sttMinutes = 0;
-  const sttPerMinute = STT_LIVE.usdPerSecond * 60;
   try {
     for (const c of budget.calls) {
       minutes += ahWorstCase({ worstCaseSeconds: c.worst_case_seconds }).minutes;
-      const callMinutes = c.worst_case_seconds / 60;
-      sttMinutes += callMinutes;
-      estimate += callMinutes * (campaign.usdPerActiveMinute + sttPerMinute) + sharedReserveUsd();
+      estimate += (c.worst_case_seconds / 60) * campaign.usdPerActiveMinute + sharedReserveUsd();
     }
   } catch (err) {
     return result(row.id, row.title, false, `call entry refused: ${err.message}`);
   }
   minutes = roundMinutes(minutes);
   estimate = roundUsd(estimate);
-  const stt = `; includes caller STT US$${roundUsd(sttMinutes * sttPerMinute)} (${roundMinutes(sttMinutes)} min x US$${roundUsd(sttPerMinute)}/min, ${STT_LIVE.model})`;
   if (minutes > campaign.geminiMinutesCap) return result(row.id, row.title, false, `planned minutes ${minutes} exceed ${campaign.geminiMinutesCap}`);
   const adm = nextAdmission(ledgerPath);
   if (!adm.ok) return result(row.id, row.title, false, adm.error ?? `next admission refused: ${adm.verdict}`);
   const note = estimate > campaign.stopAndReportUsd
     ? `; plan estimate US$${estimate} is above the US$${campaign.stopAndReportUsd} stop-and-report line (reported, not blocking)`
     : `; plan estimate US$${estimate} (reported)`;
-  return result(row.id, row.title, true, `next admission ${adm.verdict} (projected US$${adm.projected}); ${minutes} planned min; ${budget.calls.length} calls${note}${stt}`);
+  return result(row.id, row.title, true, `next admission ${adm.verdict} (projected US$${adm.projected}); ${minutes} planned min; ${budget.calls.length} calls${note}`);
 }
 
 // One mock reserve and finalize on a fresh temporary ledger. It proves the write path and the canary rule; the live ledger is never touched.
@@ -272,14 +261,11 @@ export function checkLedger(ledgerPath) {
   return result(row.id, row.title, true, `${state.calls === 0 ? "new" : "healthy"} ledger (calls ${state.calls}); mock reserve and finalize clean`);
 }
 
-// W-01 (non-blocking): the pinned caller STT model must be the recorded live paid one (STT_LIVE), or the run must record a
-// live provider for it. A run that records stt_provider_live: false always WARNs.
-export function checkSttWarning(evidence = {}, cm = callerModels) {
+// W-01 (non-blocking): the caller STT model must have a recorded live provider. Without that record the row WARNs.
+export function checkSttWarning(evidence = {}) {
   const title = "Caller STT model has a recorded live provider (warning only, never blocks)";
-  const seen = plain(evidence[STT_WARNING_ID]) ? evidence[STT_WARNING_ID].stt_provider_live : undefined;
-  if (seen === true) return result(STT_WARNING_ID, title, true, "caller STT live provider recorded by the run");
-  if (seen !== false && cm.STT_ALLOW?.[0] === STT_LIVE.model) {
-    return result(STT_WARNING_ID, title, true, `${STT_LIVE.model} listed live (paid), fetched ${STT_LIVE.fetched}`);
+  if (plain(evidence[STT_WARNING_ID]) && evidence[STT_WARNING_ID].stt_provider_live === true) {
+    return result(STT_WARNING_ID, title, true, "caller STT live provider recorded");
   }
   return warning(STT_WARNING_ID, title, "caller STT model has no recorded live provider (non-blocking warning)");
 }
@@ -306,9 +292,9 @@ export function checkModelAllowList(cm = callerModels) {
   if (!Array.isArray(cm.STT_ALLOW) || cm.STT_ALLOW.length !== 1 || cm.STT_ALLOW[0] !== EXPECTED_MODELS.stt) problems.push("STT allow-list differs");
   if (!Array.isArray(cm.BRAIN_ALLOW)) problems.push("caller-models exports no brain allow-list");
   else if (cm.BRAIN_ALLOW.length !== 1 || cm.BRAIN_ALLOW[0] !== EXPECTED_MODELS.brain) problems.push("brain allow-list differs");
-  const free = [EXPECTED_MODELS.tts, EXPECTED_MODELS.brain]; // the STT pin is paid by owner decision
-  if (!free.every((m) => m.endsWith(":free"))) problems.push("a TTS or brain model is not a :free ID");
-  return result("B-03", "Model allow-list: exact TTS, STT and brain IDs; TTS and brain :free, STT paid", problems.length === 0,
+  const all = [EXPECTED_MODELS.tts, EXPECTED_MODELS.stt, EXPECTED_MODELS.brain];
+  if (!all.every((m) => m.endsWith(":free"))) problems.push("a model is not a :free ID");
+  return result("B-03", "Model allow-list: exact TTS, STT and brain IDs, all :free", problems.length === 0,
     problems.length === 0 ? "exact IDs match" : problems.join("; "));
 }
 
@@ -384,7 +370,7 @@ export function runPreflight({
   rows.push(checkNoPaidFallback(cm));
   rows.push(checkKeyNames(env));
   rows.push(budgetRow);
-  rows.push(checkSttWarning(evidence, cm));
+  rows.push(checkSttWarning(evidence));
   return buildReport(rows, probe);
 }
 
@@ -412,11 +398,7 @@ export function buildReport(rows, probe = null) {
 }
 
 export function formatReport(report) {
-  const lines = report.rows.flatMap((r) => {
-    const line = `${r.id.padEnd(5)} ${r.status.padEnd(4)} ${r.detail}`;
-    // Shown under the budget plan row whatever its status, so a reader never takes the caps to cover STT spend.
-    return r.id === "B-06" ? [line, `      ${STT_UNMETERED_NOTE}`] : [line];
-  });
+  const lines = report.rows.map((r) => `${r.id.padEnd(5)} ${r.status.padEnd(4)} ${r.detail}`);
   lines.push(report.dispatch_allowed
     ? "DISPATCH ALLOWED: every blocking row passes"
     : `DISPATCH BLOCKED: failing rows: ${report.blocking_ids.join(", ") || "none"}${report.coverage_complete ? "" : "; coverage incomplete"}`);

@@ -14,7 +14,7 @@ import {
   P_ROWS, BRAIN_MODEL_ID, REQUIRED_ENV_NAMES, ENV_FILE_NAMES, WORKER_LOG_NAMES, P10_MEDIA_MIN,
   runPreflight, buildReport, formatReport, checkCaps, checkDispatches, checkModelAllowList,
   checkNoPaidFallback, checkKeyNames, checkP10, checkEvidenceRow, evaluateP10Scores, validateEvidencePath,
-  checkBudgetPlan, checkLedger, checkSttWarning, STT_MODEL_ID, STT_UNMETERED_NOTE,
+  checkBudgetPlan, checkLedger, checkSttWarning,
 } from "../lib/preflight.mjs";
 import {
   encodePcm16Wav, parsePcm16Wav, audioStats, classifyAudio, buildProbeSignal, runMediaProbe,
@@ -259,34 +259,6 @@ test("B-06: planned minutes above 300 fail; the plan estimate is reported and ne
   assert.equal(checkBudgetPlan(undefined, { ledgerPath: ledger, allowList: allow }).status, "FAIL");
 });
 
-test("B-06: the plan estimate adds the paid caller STT cost per call (minutes x price) and reports it", () => {
-  const d = dir();
-  const allow = [callerModels.TTS_MODEL, callerModels.STT_MODEL, callerModels.BRAIN_MODEL];
-  const row = checkBudgetPlan(budgetOf(2), { ledgerPath: healthyLedger(d), allowList: allow }); // 2 x 6 min
-  assert.equal(row.status, "PASS", row.detail);
-  assert.match(row.detail, /plan estimate US\$0\.324 /); // 0.276 Gemini + 0.04 shared + 0.008 STT
-  assert.match(row.detail, /caller STT US\$0\.008 \(12 min x US\$0\.000667\/min, openai\/whisper-large-v3-turbo\)/);
-});
-
-test("the rendered report says STT spend is not metered, under B-06, whether the budget row passes or fails", () => {
-  assert.equal(STT_UNMETERED_NOTE, "STT cost is estimated here only; the ledger and admission caps do not meter it");
-  const d = dir();
-  for (const budget of [budgetOf(2), null]) {
-    const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), env: okEnv(d, healthyLedger(d)), budget });
-    const lines = formatReport(report).split("\n");
-    const at = lines.findIndex((l) => l.startsWith("B-06"));
-    assert.ok(at >= 0, formatReport(report));
-    assert.equal(lines[at + 1].trim(), STT_UNMETERED_NOTE);
-  }
-});
-
-test("B-03: the paid STT pin must be exact; TTS and brain stay :free", () => {
-  assert.equal(STT_MODEL_ID, "openai/whisper-large-v3-turbo");
-  assert.equal(checkModelAllowList(callerModels).status, "PASS");
-  assert.equal(checkModelAllowList({ ...callerModels, STT_ALLOW: ["openai/whisper-large-v3"] }).status, "FAIL");
-  assert.equal(checkModelAllowList({ ...callerModels, STT_ALLOW: [STT_MODEL_ID, "openai/whisper-1"] }).status, "FAIL");
-});
-
 test("an injected caller-models stub without a brain list blocks dispatch (B-03)", () => {
   const d = dir();
   const ledger = healthyLedger(d);
@@ -324,15 +296,11 @@ test("P-11: refuses IN_PROGRESS, unresolved FAILED-STOP, halt markers, and a loc
 });
 
 test("W-01 is a warning: it never blocks dispatch", () => {
-  const other = { ...callerModels, STT_ALLOW: ["fish-audio/transcribe-2-pro:free"] };
-  assert.equal(checkSttWarning({}).status, "PASS"); // the pinned model is the recorded live paid one
-  assert.equal(checkSttWarning({}, other).status, "WARN");
-  assert.equal(checkSttWarning({ "W-01": { stt_provider_live: true } }, other).status, "PASS");
-  assert.equal(checkSttWarning({ "W-01": { stt_provider_live: false } }).status, "WARN"); // the run saw it down
+  assert.equal(checkSttWarning({ "W-01": { stt_provider_live: true } }).status, "PASS");
+  assert.equal(checkSttWarning({}).status, "WARN");
   const d = dir();
   const ledger = healthyLedger(d);
-  const evidence = { ...fullEvidence(d), "W-01": { stt_provider_live: false } };
-  const report = runPreflight({ evidenceDir: d, evidence, env: okEnv(d, ledger), budget: budgetOf(2) });
+  const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), env: okEnv(d, ledger), budget: budgetOf(2) });
   assert.deepEqual(report.warning_ids, ["W-01"]);
   assert.equal(report.dispatch_allowed, true, formatReport(report));
 });
