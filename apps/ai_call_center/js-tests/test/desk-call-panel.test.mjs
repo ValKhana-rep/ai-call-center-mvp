@@ -17,6 +17,29 @@ const CALL_JS = join(PUBLIC_JS, "call", "acc-call-core.js");
 const PANEL_JS = join(PUBLIC_JS, "desk_call_panel.js");
 const HD_TICKET_JS = join(PUBLIC_JS, "hd_ticket_join.js");
 const PANEL_CSS = join(PUBLIC_JS, "..", "css", "desk_call_panel.css");
+const HANDOFF_PY = join(HERE, "..", "..", "ai_call_center", "handoff.py");
+const WORKER_ENDPOINT_PY = join(HERE, "..", "..", "..", "..", "agent", "src", "receptionist", "handoff_endpoint.py");
+
+// The envelope code of a not-live escalation (request_grant answers 409 with it). Read from its source of
+// truth, the server class CallNotLive, so this test cannot drift from the server. Fails clearly if it moves.
+function serverNotLiveCode() {
+  const source = readFileSync(HANDOFF_PY, "utf8");
+  const start = source.indexOf("class CallNotLive(");
+  if (start < 0) throw new Error("class CallNotLive not found in handoff.py: update this test with the server");
+  const next = source.indexOf("\nclass ", start + 1);
+  const body = source.slice(start, next < 0 ? undefined : next);
+  const match = /\bcode\s*=\s*"([^"]+)"/.exec(body);
+  if (!match) throw new Error("class CallNotLive has no code attribute in handoff.py: update this test");
+  return match[1];
+}
+const NOT_LIVE_CODE = serverNotLiveCode();
+
+// One of the worker's own limits (seconds), read from the worker source.
+function workerSecondsMs(name) {
+  const match = new RegExp(`^${name}: Final = ([0-9.]+)`, "m").exec(readFileSync(WORKER_ENDPOINT_PY, "utf8"));
+  if (!match) throw new Error(`${name} not found in handoff_endpoint.py: update this test`);
+  return Number(match[1]) * 1000;
+}
 
 const CSRF = "synthetic-csrf-token";
 const LIVEKIT = "wss://livekit.invalid";
@@ -50,6 +73,16 @@ function makeClock() {
     },
     clearInterval: (id) => {
       clock.timers.delete(id);
+    },
+    // Join's wait limits. A separate map, so the poll counts above do not change.
+    timeouts: new Map(),
+    setTimeout: (fn, ms) => {
+      const id = clock.nextId++;
+      clock.timeouts.set(id, { fn, at: clock.t + ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      clock.timeouts.delete(id);
     },
   };
   return clock;
@@ -307,6 +340,7 @@ function setup(overrides = {}) {
       return { ok: reply.result === "ok", status: reply.result === "ok" ? 200 : 409, json: async () => reply };
     }
     if (String(url).endsWith(CALL_ACTION_PATH)) {
+      if (workerReplies.actionGate) await workerReplies.actionGate;
       const reply = workerReplies.action;
       return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
     }
@@ -326,6 +360,8 @@ function setup(overrides = {}) {
     now: clock.now,
     setInterval: clock.setInterval,
     clearInterval: clock.clearInterval,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
     LK,
     onVisibility: (v) => visibility.push(v),
   });
@@ -365,6 +401,41 @@ function setMeta(ctx, fields) {
 async function mountWithView(ctx) {
   await ctx.panel.refresh();
   return ctx.panel.element;
+}
+
+// Fires every wait limit that has come after moving the clock forward by ms (Join's grant and token waits).
+function advance(ctx, ms) {
+  ctx.clock.t += ms;
+  for (const [id, timer] of [...ctx.clock.timeouts]) {
+    if (timer.at > ctx.clock.t) continue;
+    ctx.clock.timeouts.delete(id);
+    timer.fn();
+  }
+}
+
+// An answer the test releases by hand: the server or the worker has not answered yet.
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const grantEnvelope = (grantId) => ({
+  status: "ok",
+  data: {
+    grant_id: grantId,
+    ticket_id: TICKET,
+    handoff_token: `HANDOFF-${grantId}`,
+    expires_at: "2026-12-18T00:05:00Z",
+  },
+});
+
+// Lets Join run to its end (its awaits are promises only). Used instead of awaiting the click, so a red test
+// fails on its assertion rather than hanging.
+async function settle() {
+  for (let i = 0; i < 10; i++) await flush();
 }
 
 // Joins, then gives the room a metadata document (the state the staff panel sees after admission).
@@ -910,10 +981,10 @@ test("the realtime ping re-reads join_view at once, so a waiting escalation enab
   assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2);
 });
 
-test("a 409 call_not_live from request_grant shows no error, creates no room, keeps Join disabled while preparing and re-reads join_view", async () => {
+test("a 409 conflict (the not-live refusal) from request_grant shows no error, creates no room, keeps Join disabled while preparing and re-reads join_view", async () => {
   let phase = "waiting";
   const conflict = () => {
-    throw Object.assign(new Error("conflict"), { responseJSON: { message: { status: "conflict", code: "call_not_live" } } });
+    throw Object.assign(new Error("conflict"), { responseJSON: { message: { status: "conflict", code: NOT_LIVE_CODE } } });
   };
   const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData(phase) }), GRANT: conflict } });
   const root = await mountWithView(ctx);
@@ -934,6 +1005,699 @@ test("a refused room token releases the grant and re-reads join_view", async () 
   assert.equal(callsTo(ctx, M.RELEASE).length, 1);
   assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read after the refused token");
   assert.equal(byTestId(root, "acc-call-join").disabled, false, "the server still says waiting, so Join is enabled again");
+});
+
+// ---- tests: Join's refusals and its wait limits ------------------------------------------------------------
+
+const { WAIT_MS } = loadScripts({}).AccDeskCallPanel;
+const RELAY_TEXT_RE = /audio server refused or did not answer/;
+
+test("a conflict from a step after the grant is not the quiet refusal: the error is shown and the grant is released", async () => {
+  const ctx = setup();
+  ctx.LK.Room = class extends FakeRoom {
+    async connect() {
+      throw Object.assign(new Error("synthetic connect failure"), { code: NOT_LIVE_CODE });
+    }
+  };
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.match(byTestId(root, "acc-call-error").text(), /join failed: /);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+});
+
+test("no answer to request_grant: the wait ends at its limit with an error, nothing is released, join_view is re-read and Join is usable again", async () => {
+  const never = deferred();
+  const ctx = setup({ routes: { GRANT: () => never.promise } });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  assert.equal(byTestId(root, "acc-call-join").disabled, true, "Join is busy while the grant is awaited");
+  advance(ctx, WAIT_MS.grant - 1);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-error").hidden, true, "no error before the limit");
+  advance(ctx, 1);
+  await click;
+  assert.match(byTestId(root, "acc-call-error").text(), /join failed: .*could not be reached/);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 0, "no grant was held");
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read");
+  assert.equal(FakeRoom.instances.length, 0, "no room is created");
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 0, "no room token is asked for");
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "busy is cleared");
+});
+
+test("a grant that arrives after the limit is released by its own id and never puts staff in the call", async () => {
+  const late = deferred();
+  const ctx = setup({ routes: { GRANT: () => late.promise } });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  advance(ctx, WAIT_MS.grant);
+  await click;
+  late.resolve(grantEnvelope("GRANT-1"));
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"]);
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 0, "no room token is asked for");
+  assert.equal(FakeRoom.instances.length, 0, "no room is created");
+  assert.equal(ctx.panel.grantHeld, false);
+});
+
+test("a late grant after a second Join releases only the late grant and keeps the newer one", async () => {
+  const late = deferred();
+  let grants = 0;
+  const ctx = setup({
+    routes: {
+      GRANT: () => {
+        grants += 1;
+        return grants === 1 ? late.promise : grantEnvelope("GRANT-2");
+      },
+    },
+  });
+  const root = await mountWithView(ctx);
+  const first = byTestId(root, "acc-call-join").click();
+  advance(ctx, WAIT_MS.grant);
+  await first;
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(ctx.panel.grantHeld, true, "the second Join holds GRANT-2");
+  late.resolve(grantEnvelope("GRANT-1"));
+  await settle();
+  const released = callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id);
+  assert.deepEqual(released, ["GRANT-1"], "only the late grant is released");
+  assert.equal(ctx.panel.grantHeld, true, "the newer grant is still held");
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 1, "only the second Join asks for a room token");
+});
+
+test("no answer to the room token: the wait ends at its limit, the grant is released, join_view is re-read and Join is usable again", async () => {
+  const gate = deferred();
+  const ctx = setup();
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 1, "the room token is asked for");
+  advance(ctx, WAIT_MS.roomToken);
+  await click;
+  assert.match(byTestId(root, "acc-call-error").text(), RELAY_TEXT_RE);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1, "the grant is released");
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read");
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "busy is cleared");
+});
+
+test("a room token that arrives after the limit never connects", async () => {
+  const gate = deferred();
+  const ctx = setup();
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  advance(ctx, WAIT_MS.roomToken);
+  await click;
+  gate.resolve();
+  await settle();
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 1);
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false, "the late token is never connected");
+  assert.equal(byTestId(root, "acc-call-error").hidden, false, "the error from the limit stays");
+});
+
+test("leave during the room-token wait: the late token does not connect, the grant is released once, no error and Join is usable again", async () => {
+  const gate = deferred();
+  const ctx = setup();
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  await byTestId(root, "acc-call-leave").click();
+  await click;
+  gate.resolve();
+  await settle();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false, "the late token does not connect");
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1, "the grant is released once");
+  assert.equal(byTestId(root, "acc-call-error").hidden, true, "leaving shows no error");
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "busy is cleared");
+});
+
+test("destroy during the room-token wait: the late token does not connect", async () => {
+  const gate = deferred();
+  const ctx = setup();
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  ctx.panel.destroy();
+  await click;
+  gate.resolve();
+  await settle();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false, "the late token does not connect");
+});
+
+test("destroy during the grant wait: the late grant is released by its id and no room is created", async () => {
+  const late = deferred();
+  const ctx = setup({ routes: { GRANT: () => late.promise } });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  ctx.panel.destroy();
+  await click;
+  late.resolve(grantEnvelope("GRANT-1"));
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"]);
+  assert.equal(FakeRoom.instances.length, 0, "no room is created");
+  assert.equal(postsTo(ctx, ROOM_TOKEN_PATH).length, 0, "no room token is asked for");
+});
+
+test("the wait limits are named constants above the worker's own routing deadline, so a slow honest answer is not refused", () => {
+  assert.ok(WAIT_MS && Number.isFinite(WAIT_MS.grant), "WAIT_MS.grant is exported");
+  assert.ok(WAIT_MS && Number.isFinite(WAIT_MS.roomToken), "WAIT_MS.roomToken is exported");
+  assert.ok(WAIT_MS.roomToken > workerSecondsMs("READ_TIMEOUT") + workerSecondsMs("ROUTE_DEADLINE"), "the room-token limit exceeds the worker's own limits");
+});
+
+test("the relay text never tells staff to request the call again, and says the call may have gone back to the AI", async () => {
+  const ctx = setup({ workerReplies: { room: { result: "refused" } } });
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  const text = byTestId(root, "acc-call-error").text();
+  assert.match(text, /may have gone back to the AI receptionist/);
+  assert.doesNotMatch(text, /request the call again/i);
+});
+
+test("a refused call action does not say that the call went back to the AI, because staff are still in the call", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  ctx.workerReplies.action = { status: 500, body: {} };
+  await byTestId(root, "acc-call-hold").click();
+  const text = byTestId(root, "acc-call-error").text();
+  assert.match(text, /refused or did not answer/);
+  assert.doesNotMatch(text, /gone back to the AI|request the call again/i);
+});
+
+test("after a limit Join is usable again even when the release and the join_view re-read get no answer either", async () => {
+  for (const step of ["grant", "roomToken"]) {
+    const never = deferred();
+    let views = 0;
+    const routes = {
+      JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : never.promise),
+      RELEASE: () => never.promise,
+    };
+    if (step === "grant") routes.GRANT = () => never.promise;
+    const ctx = setup({ routes });
+    if (step === "roomToken") ctx.workerReplies.tokenGate = never.promise;
+    const root = await mountWithView(ctx);
+    byTestId(root, "acc-call-join").click();
+    await settle();
+    advance(ctx, WAIT_MS[step]);
+    await settle();
+    assert.equal(byTestId(root, "acc-call-error").hidden, false, `${step}: the error is shown`);
+    assert.equal(byTestId(root, "acc-call-join").disabled, false, `${step}: Join is not busy`);
+    assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, `${step}: join_view is re-read`);
+    assert.equal(callsTo(ctx, M.RELEASE).length, step === "roomToken" ? 1 : 0, `${step}: a held grant is released`);
+  }
+});
+
+test("an answered refusal does not leave Join busy when the follow-up calls get no answer", async () => {
+  const never = deferred();
+  let views = 0;
+  const routes = {
+    JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : never.promise),
+    RELEASE: () => never.promise,
+  };
+  const ctx = setup({ routes, workerReplies: { room: { result: "refused" } } });
+  const root = await mountWithView(ctx);
+  byTestId(root, "acc-call-join").click();
+  await settle();
+  advance(ctx, WAIT_MS.followUp);
+  await settle();
+  advance(ctx, WAIT_MS.followUp);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "Join is not busy");
+});
+
+test("the quiet conflict path does not leave Join busy when its join_view re-read gets no answer", async () => {
+  const never = deferred();
+  let views = 0;
+  const routes = {
+    JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : never.promise),
+    GRANT: () => {
+      throw Object.assign(new Error("conflict"), { responseJSON: { message: { status: "conflict", code: NOT_LIVE_CODE } } });
+    },
+  };
+  const ctx = setup({ routes });
+  const root = await mountWithView(ctx);
+  byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").disabled, true, "Join waits for the re-read");
+  advance(ctx, WAIT_MS.followUp);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "Join is not busy after the limit");
+  assert.equal(byTestId(root, "acc-call-error").hidden, true, "the path stays quiet");
+});
+
+const lastShown = (ctx) => ctx.visibility[ctx.visibility.length - 1];
+const REFUSED_VIEW = { status: "refused", data: null };
+
+test("a join_view answer from before a second Join never hides the section, during that Join or in the live call", async () => {
+  for (const when of ["during the grant wait", "in the live call"]) {
+    const oldView = deferred();
+    const secondGrant = deferred();
+    let views = 0;
+    let grants = 0;
+    const ctx = setup({
+      routes: {
+        JOIN_VIEW: () => (++views === 2 ? oldView.promise : { status: "ok", data: viewData("waiting") }),
+        GRANT: () => (++grants === 1 ? deferred().promise : secondGrant.promise),
+      },
+    });
+    const root = await mountWithView(ctx);
+    const first = byTestId(root, "acc-call-join").click();
+    advance(ctx, WAIT_MS.grant);
+    await first;
+    const second = byTestId(root, "acc-call-join").click();
+    await settle();
+    if (when === "during the grant wait") {
+      oldView.resolve(REFUSED_VIEW);
+      await settle();
+      assert.equal(root.hidden, false, `${when}: the panel is shown`);
+      assert.equal(lastShown(ctx), true, `${when}: the section is shown`);
+    }
+    secondGrant.resolve(grantEnvelope("GRANT-2"));
+    await second;
+    oldView.resolve(REFUSED_VIEW);
+    await settle();
+    assert.equal(ctx.panel.inCall, true);
+    assert.equal(root.hidden, false, `${when}: the panel is shown in the call`);
+    assert.equal(lastShown(ctx), true, `${when}: the section is shown in the call`);
+  }
+});
+
+test("Leave stays visible when a ping's join_view re-read fails while the room token is awaited", async () => {
+  const gate = deferred();
+  let views = 0;
+  const ctx = setup({ routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW) } });
+  ctx.workerReplies.tokenGate = gate.promise;
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await settle();
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+  assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is visible");
+  gate.resolve();
+  await click;
+  assert.equal(lastShown(ctx), true, "still shown in the live call");
+});
+
+test("a ping's failed re-read while the grant is awaited hides nothing, and the live call shows the section", async () => {
+  const grant = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW), GRANT: () => grant.promise },
+  });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+  grant.resolve(grantEnvelope("GRANT-1"));
+  await click;
+  assert.equal(ctx.panel.inCall, true);
+  assert.equal(root.hidden, false);
+  assert.equal(lastShown(ctx), true);
+});
+
+test("after a refused Join whose re-read shows no call, the panel and the section hide", async () => {
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW) },
+    workerReplies: { room: { result: "refused" } },
+  });
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(root.hidden, true, "the server no longer shows a call");
+  assert.equal(lastShown(ctx), false, "the section follows");
+});
+
+test("a refused grant re-reads join_view, so Join is not left enabled for a call that is gone", async () => {
+  // A ping's "no call" answer is dropped because a Join has started since; the refusal must read the view again.
+  const pinged = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? pinged.promise : REFUSED_VIEW;
+      },
+      GRANT: () => ({ status: "refused", code: "not_found", data: null }),
+    },
+  });
+  const root = await mountWithView(ctx);
+  const ping = ctx.panel.ping();
+  const click = byTestId(root, "acc-call-join").click();
+  pinged.resolve(REFUSED_VIEW);
+  await ping;
+  await click;
+  await settle();
+  assert.equal(root.hidden, true, "the panel hides");
+  assert.equal(lastShown(ctx), false, "the section hides");
+});
+
+test("a call action that gets no answer does not keep the section shown after the call ended", async () => {
+  const never = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: { JOIN_VIEW: () => (++views === 1 ? { status: "ok", data: viewData("waiting") } : REFUSED_VIEW), ISSUE: () => never.promise },
+  });
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  byTestId(root, "acc-call-hold").click();
+  await settle();
+  lastRoom().emit(ctx.LK.RoomEvent.Disconnected);
+  await ctx.panel.ping();
+  await settle();
+  assert.equal(ctx.panel.inCall, false);
+  assert.equal(lastShown(ctx), false, "the section hides");
+});
+
+test("an old join_view answer is not applied during a second Join, also when that Join then fails", async () => {
+  const oldView = deferred();
+  const secondGrant = deferred();
+  const never = deferred();
+  let views = 0;
+  let grants = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? oldView.promise : never.promise;
+      },
+      GRANT: () => (++grants === 1 ? never.promise : secondGrant.promise),
+    },
+  });
+  const root = await mountWithView(ctx);
+  const first = byTestId(root, "acc-call-join").click();
+  advance(ctx, WAIT_MS.grant);
+  await first;
+  const second = byTestId(root, "acc-call-join").click();
+  oldView.resolve(REFUSED_VIEW);
+  await settle();
+  advance(ctx, WAIT_MS.grant);
+  await second;
+  assert.equal(byTestId(root, "acc-call-join").hidden, false, "the old answer did not remove the call");
+  assert.equal(root.hidden, false);
+});
+
+test("connected but not admitted yet: Leave is visible and works, Hang up is hidden; after admission it is the other way round", async () => {
+  const connect = async () => {
+    const ctx = setup();
+    const root = await mountWithView(ctx);
+    await byTestId(root, "acc-call-join").click();
+    await settle();
+    return { ctx, root };
+  };
+  const shows = (root, leave, hangUp, when) => {
+    assert.equal(byTestId(root, "acc-call-leave").hidden, !leave, `${when}: Leave`);
+    assert.equal(byTestId(root, "acc-call-hangup").hidden, !hangUp, `${when}: Hang up`);
+  };
+
+  const { ctx, root } = await connect();
+  assert.equal(ctx.panel.inCall, true);
+  assert.equal(root.hidden, false);
+  shows(root, true, false, "no metadata");
+  setMeta(ctx, { epoch: 1, state: "staff_admitting" });
+  shows(root, true, false, "staff_admitting");
+  setMeta(ctx, { epoch: 2, state: "transferred" });
+  shows(root, false, true, "transferred");
+  setMeta(ctx, { epoch: 3, state: "staff_hold", hold: { kind: "staff" } });
+  shows(root, false, true, "staff_hold");
+  let epoch = 3;
+  for (const state of ["returned_to_ai", "ai_recovery", "ended"]) {
+    epoch += 1;
+    setMeta(ctx, { epoch, state });
+    shows(root, true, false, `${state} while still connected`);
+  }
+
+  const other = await connect();
+  await byTestId(other.root, "acc-call-leave").click();
+  await settle();
+  assert.equal(other.ctx.panel.inCall, false, "Leave hangs up");
+  assert.equal(callsTo(other.ctx, M.RELEASE).length, 1, "the grant is released once");
+  assert.equal(other.ctx.panel.grantHeld, false);
+  assert.equal(byTestId(other.root, "acc-call-ended").text(), "You left the call.");
+});
+
+test("two reads inside one Join: an older waiting answer that lands after a newer no-call answer is not used", async () => {
+  const pinged = deferred();
+  const grant = deferred();
+  let views = 0;
+  const ctx = setup({
+    routes: {
+      JOIN_VIEW: () => {
+        views += 1;
+        if (views === 1) return { status: "ok", data: viewData("waiting") };
+        return views === 2 ? pinged.promise : REFUSED_VIEW;
+      },
+      GRANT: () => grant.promise,
+    },
+  });
+  const root = await mountWithView(ctx);
+  const click = byTestId(root, "acc-call-join").click();
+  const ping = ctx.panel.ping(); // read 2, asked during the Join
+  grant.resolve({ status: "refused", code: "not_found", data: null });
+  await click; // read 3 answered: no call
+  assert.equal(root.hidden, true);
+  pinged.resolve({ status: "ok", data: viewData("waiting") });
+  await ping;
+  await settle();
+  assert.equal(root.hidden, true, "the older answer does not bring the call back");
+  assert.equal(byTestId(root, "acc-call-join").hidden, true, "Join stays unavailable");
+  assert.equal(lastShown(ctx), false);
+});
+
+test("a slow read is still used when newer reads have been asked but not answered", async () => {
+  const slow = deferred();
+  const never = deferred();
+  let views = 0;
+  const ctx = setup({ routes: { JOIN_VIEW: () => (++views === 1 ? REFUSED_VIEW : views === 2 ? slow.promise : never.promise) } });
+  const root = await mountWithView(ctx);
+  ctx.panel.ping();
+  ctx.panel.ping();
+  slow.resolve({ status: "ok", data: viewData("waiting") });
+  await settle();
+  assert.equal(byTestId(root, "acc-call-join").hidden, false, "the slow answer is applied");
+});
+
+test("a Leave that is still disconnecting never touches the next Join: its grant, its controls and its text", async () => {
+  const hangingUp = deferred();
+  let grants = 0;
+  const ctx = setup({ routes: { GRANT: () => grantEnvelope(`GRANT-${(grants += 1)}`) } });
+  let rooms = 0;
+  ctx.LK.Room = class extends FakeRoom {
+    constructor(...args) {
+      super(...args);
+      rooms += 1;
+      this.slow = rooms === 1; // only the first room's disconnect is slow
+    }
+    async disconnect() {
+      if (this.slow) await hangingUp.promise;
+      return super.disconnect();
+    }
+  };
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  await settle();
+  const leaving = byTestId(root, "acc-call-leave").click();
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"], "the left call's grant is released at once");
+  await byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(ctx.panel.inCall, true, "the second call is connected");
+  hangingUp.resolve();
+  await leaving;
+  await settle();
+  assert.deepEqual(callsTo(ctx, M.RELEASE).map((c) => c.args.grant_id), ["GRANT-1"], "the second grant is kept");
+  assert.equal(ctx.panel.grantHeld, true);
+  assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is offered in the second call");
+  assert.equal(byTestId(root, "acc-call-ended").text(), "", "no end text in the second call");
+});
+
+// ---- tests: call actions with no answer -------------------------------------------------------------------
+
+const ACTION_CASES = [
+  { name: "Hold", button: "acc-call-hold", state: "transferred" },
+  { name: "Resume", button: "acc-call-resume", state: "staff_hold" },
+  { name: "Return to AI", button: "acc-call-return-to-ai", state: "transferred" },
+];
+const inState = (state) => ({ epoch: 1, state, ...(state === "staff_hold" ? { hold: { kind: "staff" } } : {}) });
+// A new object each time: the panel clears the capability after use.
+const capability = () => ({ status: "ok", data: { capability: "CAP-LATE", expires_at: "2026-12-18T00:01:00Z", action: "hold" } });
+async function clickHangUp(root) {
+  await byTestId(root, "acc-call-hangup").click();
+  return byTestId(root, "acc-call-hangup-confirm-yes").click();
+}
+
+test("a call action with no answer ends at one limit: a message, the buttons work again, staff stay in the call, no retry", async () => {
+  for (const step of ["capability", "worker"]) {
+    for (const c of ACTION_CASES) {
+      const when = `${c.name}, no answer from the ${step}`;
+      const gate = deferred();
+      const ctx = setup(step === "capability" ? { routes: { ISSUE: () => gate.promise } } : {});
+      if (step === "worker") ctx.workerReplies.actionGate = gate.promise;
+      const root = await joinCall(ctx, inState(c.state));
+      byTestId(root, c.button).click();
+      await settle();
+      assert.equal(byTestId(root, "acc-call-hangup").disabled, true, `${when}: busy`);
+      advance(ctx, WAIT_MS.action);
+      await settle();
+      assert.equal(byTestId(root, "acc-call-hangup").disabled, false, `${when}: Hang up works again`);
+      assert.equal(byTestId(root, c.button).disabled, false, `${when}: the button works again`);
+      assert.match(byTestId(root, "acc-call-error").text(), /did not answer/, when);
+      const posts = postsTo(ctx, CALL_ACTION_PATH).length;
+      // The late answer: nothing is sent to the worker, no message, no state change.
+      const text = byTestId(root, "acc-call-error").text();
+      gate.resolve(capability());
+      await settle();
+      assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, posts, `${when}: a late capability is not used`);
+      assert.equal(byTestId(root, "acc-call-error").text(), text, `${when}: no new message`);
+      assert.equal(ctx.panel.inCall, true, `${when}: still in the call`);
+      assert.equal(ctx.panel.grantHeld, true, when);
+      assert.equal(callsTo(ctx, M.ISSUE).length, 1, `${when}: no retry`);
+    }
+  }
+});
+
+test("the limit covers the capability and the worker request together", async () => {
+  const capabilityGate = deferred();
+  const ctx = setup({ routes: { ISSUE: () => capabilityGate.promise } });
+  ctx.workerReplies.actionGate = deferred().promise;
+  const root = await joinCall(ctx, inState("transferred"));
+  byTestId(root, "acc-call-hold").click();
+  await settle();
+  advance(ctx, WAIT_MS.action - 1);
+  capabilityGate.resolve(capability());
+  await settle();
+  assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, 1);
+  advance(ctx, 1);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hold").disabled, false);
+});
+
+test("Hang up that is not confirmed (no answer, or no server) leaves locally once and says that the caller may still be connected", async () => {
+  const cases = {
+    "no answer": { ISSUE: () => deferred().promise },
+    "server unreachable": { ISSUE: () => Promise.reject(new Error("offline")) },
+  };
+  for (const [when, routes] of Object.entries(cases)) {
+    const ctx = setup({ routes });
+    const root = await joinCall(ctx, inState("transferred"));
+    const click = clickHangUp(root);
+    await settle();
+    advance(ctx, WAIT_MS.action);
+    await click;
+    assert.equal(ctx.panel.inCall, false, `${when}: staff have left`);
+    assert.equal(lastRoom().calls.filter((c) => c[0] === "disconnect").length, 1, `${when}: one disconnect`);
+    assert.equal(callsTo(ctx, M.RELEASE).length, 1, `${when}: one release`);
+    const text = byTestId(root, "acc-call-ended").text();
+    assert.match(text, /You left the call/, when);
+    assert.match(text, /caller may still be connected/, when);
+  }
+});
+
+test("an unconfirmed Hang up never says that the call ended, also while the disconnect is still running", async () => {
+  const disconnecting = deferred();
+  const ctx = setup({ routes: { ISSUE: () => Promise.reject(new Error("offline")) } });
+  ctx.LK.Room = class extends FakeRoom {
+    async disconnect() {
+      await disconnecting.promise;
+      return super.disconnect();
+    }
+  };
+  const root = await joinCall(ctx, inState("transferred"));
+  const click = clickHangUp(root);
+  await settle();
+  const ended = () => byTestId(root, "acc-call-ended").text();
+  assert.doesNotMatch(ended(), /Call ended/, "while disconnecting");
+  assert.match(ended(), /caller may still be connected/, "while disconnecting");
+  disconnecting.resolve();
+  await click;
+  assert.match(ended(), /caller may still be connected/);
+});
+
+test("Hang up with no clear answer from the worker is unconfirmed too: a failed request, or a 500", async () => {
+  for (const when of ["failed request", "500"]) {
+    const ctx = setup();
+    const root = await joinCall(ctx, inState("transferred"));
+    if (when === "500") ctx.workerReplies.action = { status: 500, body: {} };
+    else ctx.workerReplies.actionGate = Promise.reject(new Error("offline"));
+    await clickHangUp(root);
+    assert.equal(ctx.panel.inCall, false, when);
+    assert.match(byTestId(root, "acc-call-ended").text(), /caller may still be connected/, when);
+  }
+});
+
+test("a late answer of an old call's action never touches a newer Join", async () => {
+  for (const action of ["hang up", "return to AI"]) {
+    const late = deferred();
+    let issues = 0;
+    let grants = 0;
+    const ctx = setup({
+      routes: { ISSUE: () => (++issues === 1 ? late.promise : capability()), GRANT: () => grantEnvelope(`GRANT-${(grants += 1)}`) },
+    });
+    const root = await joinCall(ctx, inState("transferred"));
+    const click = action === "hang up" ? clickHangUp(root) : byTestId(root, "acc-call-return-to-ai").click();
+    await settle();
+    // The call ends from the other side while the action is pending: Join is usable at once.
+    lastRoom().emit(EVENTS.Disconnected, "server");
+    await settle();
+    await byTestId(root, "acc-call-join").click();
+    await settle();
+    assert.equal(ctx.panel.inCall, true, `${action}: the second call is connected`);
+    const released = callsTo(ctx, M.RELEASE).length;
+    const posts = postsTo(ctx, CALL_ACTION_PATH).length;
+    late.resolve(capability());
+    advance(ctx, WAIT_MS.action);
+    await click;
+    await settle();
+    assert.equal(ctx.panel.inCall, true, `${action}: still in the second call`);
+    assert.equal(ctx.panel.grantHeld, true, action);
+    assert.equal(callsTo(ctx, M.RELEASE).length, released, `${action}: the second grant is kept`);
+    assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, posts, `${action}: nothing is sent for the old call`);
+    assert.equal(byTestId(root, "acc-call-error").hidden, true, `${action}: no message in the new call`);
+    assert.equal(byTestId(root, "acc-call-ended").text(), "", action);
+  }
+});
+
+test("one action at a time: the hang-up confirmation cannot start a second one while an action is pending", async () => {
+  const ctx = setup({ routes: { ISSUE: () => deferred().promise } });
+  const root = await joinCall(ctx, inState("transferred"));
+  await byTestId(root, "acc-call-hangup").click();
+  byTestId(root, "acc-call-return-to-ai").click();
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hangup-confirm-yes").disabled, true);
+  advance(ctx, WAIT_MS.action);
+  await settle();
+  assert.equal(byTestId(root, "acc-call-hangup-confirm-yes").disabled, false);
+});
+
+test("no wait timer is left running after a join, a leave or a destroy", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  assert.equal(ctx.clock.timeouts.size, 0, "after a successful join");
+  assert.equal(byTestId(root, "acc-call-error").hidden, true);
+  const gate = deferred();
+  const left = setup();
+  left.workerReplies.tokenGate = gate.promise;
+  const leftRoot = await mountWithView(left);
+  const leaving = byTestId(leftRoot, "acc-call-join").click();
+  await settle();
+  await byTestId(leftRoot, "acc-call-leave").click();
+  await leaving;
+  assert.equal(left.clock.timeouts.size, 0, "after a leave");
+  const other = setup();
+  other.workerReplies.tokenGate = gate.promise;
+  const otherRoot = await mountWithView(other);
+  const click = byTestId(otherRoot, "acc-call-join").click();
+  await settle();
+  assert.equal(other.clock.timeouts.size, 1, "the token wait has its limit");
+  other.panel.destroy();
+  await click;
+  assert.equal(other.clock.timeouts.size, 0, "after a destroy");
 });
 
 test("Resume right after Hold is valid: Resume is enabled on the hold metadata and posts resume with the new epoch", async () => {

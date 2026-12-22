@@ -107,16 +107,33 @@
     unreachable: "The server could not be reached.",
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
     preparing: "Preparing the call...",
-    relay: "The audio server refused or could not be reached. Request the call again.",
+    relay: "The audio server refused or did not answer. The call may have gone back to the AI receptionist.",
+    actionRelay: "The call server refused or did not answer. Try again.",
+    actionTimeout: "The server did not answer in time. The buttons show the call's real state: check it before you try again.",
     stale: "The call changed just now. Try again.",
     notAllowed: "That action is not available now.",
     left: "You left the call.",
+    // Hang up without a confirmation: the worker then sees the staff member leave (call-state.md T54, T57).
+    leftUnconfirmed: "You left the call. The hang-up was not confirmed: the caller may still be connected, and the AI receptionist takes the caller back.",
     ended: "Call ended.",
   });
   const LIVE_STATES = Object.freeze(["connecting", "connected", "ai-speaking", "ai-listening", "on-hold", "reconnecting"]);
   // "Preparing" re-read (notifications.md §2): every 2 s for at most 30 s from the first preparing answer.
   const POLL_MS = 2000;
   const POLL_WINDOW_MS = 30000;
+  // Join's waits for the grant and for the room token. A stalled answer must not keep Join busy forever, and an
+  // answer after the limit must never connect. The room-token limit is above the worker's READ_TIMEOUT plus
+  // ROUTE_DEADLINE (5 s and 10 s, agent/src/receptionist/handoff_endpoint.py), so a slow answer is rarely cut off;
+  // if it is, a new Join replaces the unused admission. The grant limit is the client's bound on one join_view
+  // request (acc_call_notify.js, 20 s). action covers a call action's capability and worker request together.
+  // followUp bounds the release and the re-read after an answered refusal.
+  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 20000, followUp: 5000, action: 20000 });
+  // The envelope code of a not-live escalation (desk-methods.md; server: handoff.py, class CallNotLive). Only this
+  // code from request_grant takes the quiet path. The desk test reads the server's value, so the two cannot drift.
+  const NOT_LIVE_CODE = "conflict";
+  const CANCELLED = "cancelled"; // a Join wait ended by leave or destroy
+  const TIMEOUT = "timeout"; // a Join or a call action reached its limit
+  const UNCONFIRMED = "unconfirmed"; // the server could not be reached, or gave no clear answer
 
   const isObject = (value) => value !== null && typeof value === "object";
   const errText = (err) => String((err && err.message) || "failed").slice(0, 200);
@@ -163,6 +180,7 @@
   //   fetch          fetch for the worker calls (defaults to window.fetch)
   //   now            () -> ms, the clock for the hold timer (defaults to window.performance.now)
   //   setInterval, clearInterval  the "preparing" re-read timer (default: the window's)
+  //   setTimeout, clearTimeout    the Join wait limits (WAIT_MS; default: the window's)
   //   LK             optional livekit namespace for the call core (defaults to window.LivekitClient)
   //   onVisibility   (visible: boolean) -> void, so the host section can show or hide
   function createDeskCallPanel(options) {
@@ -174,6 +192,8 @@
     const now = options.now || (() => win.performance.now());
     const setIntervalFn = options.setInterval || ((fn, ms) => win.setInterval(fn, ms));
     const clearIntervalFn = options.clearInterval || ((id) => win.clearInterval(id));
+    const setTimeoutFn = options.setTimeout || ((fn, ms) => win.setTimeout(fn, ms));
+    const clearTimeoutFn = options.clearTimeout || ((id) => win.clearTimeout(id));
     if (!AC || !doc || !ticketId) throw new Error("the desk call panel needs the call core, a document and a ticket");
 
     let config = null; // validConfig(join_config), or null
@@ -181,6 +201,12 @@
     let grantId = null; // the one grant this tab holds; release is bound to it
     let pageHiding = false;
     let busy = false;
+    let leaveText = null; // the end text of the Leave that is hanging up right now, or null
+    let joining = false; // a Join is under way (busy also covers the call actions)
+    let joinSeq = 0; // raised by every Join: a join_view answer asked for before it is out of date
+    let readSeq = 0; // the number of the latest join_view read asked for
+    let appliedRead = 0; // the number of the latest read whose answer was used: an older one is never used after it
+    let shown = false; // the visibility last given to the host section; null: give it again at the next render
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
     let metaCache = null; // { epoch, parsed, receivedAt } for the metadata document of the applied epoch
@@ -299,7 +325,7 @@
       try {
         message = await options.frappeCall(method, args || {}, httpMethod || "POST");
       } catch (err) {
-        throw coded(TEXT.unreachable, refusalCode(err));
+        throw coded(TEXT.unreachable, refusalCode(err) || UNCONFIRMED);
       }
       if (!isObject(message) || message.status !== "ok") throw coded(TEXT.notAvailable, refusalCode(message));
       return message.data;
@@ -319,7 +345,7 @@
           body: JSON.stringify(body),
         });
       } catch {
-        throw new Error(failure);
+        throw coded(failure, UNCONFIRMED);
       }
       let reply = null;
       try {
@@ -341,12 +367,12 @@
 
     // The call action: success is HTTP 200 with an empty object. Any other body is a refusal with an error code.
     async function postCallAction(token) {
-      const r = await postWorker(config.callActionPath, { capability: token }, "same-origin", TEXT.relay);
+      const r = await postWorker(config.callActionPath, { capability: token }, "same-origin", TEXT.actionRelay);
       if (r.status === 200 && isObject(r.body) && Object.keys(r.body).length === 0) return;
       const code = isObject(r.body) && typeof r.body.error === "string" ? r.body.error : "";
       if (code === "stale_epoch") throw new Error(TEXT.stale);
       if (code === "action_not_allowed" || code === "hold_window_exhausted" || code === "call_ended") throw new Error(TEXT.notAllowed);
-      throw new Error(TEXT.relay);
+      throw coded(TEXT.actionRelay, UNCONFIRMED);
     }
 
     // ---- metadata (the epoch and the clock come from the document of the applied epoch only) -----
@@ -436,7 +462,9 @@
       // Join is shown while the escalation is preparing (disabled) or waiting (enabled).
       refs.join.hidden = isLive || !(waiting || preparing);
       refs.join.disabled = busy || !waiting || Boolean(secureError) || !config;
-      refs.leave.hidden = !(grantId !== null && (!isLive || coreState === "connecting"));
+      // The way out until the admission: also when connected, because the worker may never complete it. From then
+      // on Hang up takes over, so exactly one of the two is offered while the grant is held.
+      refs.leave.hidden = grantId === null || inAdmission;
       refs.leave.disabled = false;
       refs.mute.hidden = !isLive;
       refs.mute.textContent = snap && snap.micOn ? TEXT.mute : TEXT.unmute;
@@ -451,9 +479,17 @@
       refs.returnToAi.disabled = busy;
       refs.hangUp.hidden = !inAdmission;
       refs.hangUp.disabled = busy;
+      refs.hangUpYes.disabled = busy;
       if (!inAdmission) refs.hangUpConfirm.hidden = true;
 
-      refs.element.hidden = !(callVisible() || isLive);
+      // Never hidden while a Join is under way or the call is live, whatever join_view answered: the controls
+      // (Leave above all) must stay in reach. The host section follows every change, not only a re-read.
+      const visible = callVisible() || isLive || joining;
+      refs.element.hidden = !visible;
+      if (visible !== shown) {
+        shown = visible;
+        if (typeof options.onVisibility === "function") options.onVisibility(visible);
+      }
       refs.unavailable.hidden = !(callVisible() && !config);
     }
 
@@ -470,17 +506,26 @@
     // Re-reads join_view only. Called by refresh(), by the realtime ping and by the preparing poll.
     async function refreshView() {
       if (destroyed) return;
+      const seq = joinSeq;
+      readSeq += 1;
+      const read = readSeq;
+      let answer;
       try {
-        view = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
+        answer = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
       } catch {
-        view = null; // not visible, not staff, or no live call: one identical answer, the panel hides
+        answer = null; // not visible, not staff, or no live call: one identical answer, the panel hides
       }
-      if (!isObject(view)) view = null;
-      if (view) {
-        refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
+      // Not used: an answer asked for before a Join that has started since, or before the last answer used. A
+      // slow answer is still used while the newer reads have no answer (the 2 s poll must not starve it).
+      if (seq === joinSeq && read > appliedRead) {
+        appliedRead = read;
+        view = isObject(answer) ? answer : null;
+        if (view) {
+          refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
+        }
+        trackPreparing();
       }
-      trackPreparing();
-      if (typeof options.onVisibility === "function") options.onVisibility(callVisible() || live());
+      shown = null; // the Desk may have rebuilt its section: every re-read gives the visibility again
       render();
     }
 
@@ -553,6 +598,46 @@
         // Nothing to release, or the grant already expired: the grant expires in five minutes anyway.
       }
     }
+    // A grant that arrives after Join gave up is given back by its own id. grantId is not touched, so this
+    // release never gives back a grant held by a second Join.
+    function releaseLateGrant(late) {
+      if (!isObject(late) || typeof late.grant_id !== "string") return;
+      serverCall(METHODS.RELEASE, { ticket_id: ticketId, grant_id: late.grant_id }, "POST").catch(() => {});
+    }
+
+    // ---- Join's waits ---------------------------------------------------------------------------
+    const joinWaits = new Set(); // cancel functions of the Join waits in progress
+    // Waits for one answer for at most ms. Gives up with a TIMEOUT error (text: failure), or with CANCELLED when
+    // leave or destroy ends the wait. An answer after that is ignored here; the caller decides what it means.
+    function bounded(promise, ms, failure) {
+      return new Promise((resolve, reject) => {
+        let done = false;
+        let timer = null;
+        const end = (settle, value) => {
+          if (done) return;
+          done = true;
+          joinWaits.delete(cancel);
+          if (timer !== null) clearTimeoutFn(timer);
+          settle(value);
+        };
+        const cancel = () => end(reject, coded("", CANCELLED));
+        joinWaits.add(cancel);
+        timer = setTimeoutFn(() => end(reject, coded(failure, TIMEOUT)), ms);
+        promise.then(
+          (value) => end(resolve, value),
+          (err) => end(reject, err),
+        );
+      });
+    }
+    // The release and the re-read after a failed Join may get no answer either: they never keep Join busy for
+    // longer than their own limit. Never rejects.
+    function followUp(promise) {
+      return bounded(promise, WAIT_MS.followUp, "").catch(() => {});
+    }
+    // Leave and destroy end every Join wait at once, so Join is not busy until a limit.
+    function cancelWaits() {
+      for (const cancel of [...joinWaits]) cancel();
+    }
 
     // ---- the call core --------------------------------------------------------------------------
     try {
@@ -595,9 +680,10 @@
         refs.startAudio.hidden = Boolean(event && event.canPlayback);
       });
       call.on("ended", () => {
+        endAction(); // an action still pending is about the call that has just ended
         releaseGrant();
         canPublish = false;
-        endText = TEXT.ended;
+        endText = leaveText || TEXT.ended; // a Leave says what it knows, never that the call ended
         setError(null);
         render();
       });
@@ -618,50 +704,94 @@
       const target = waitingCall();
       if (!target) return;
       endText = null;
+      joinSeq += 1;
+      joining = true;
       busy = true;
       render();
       let handoffToken = null;
+      // Until the grant is held, a failure is the grant step's. Only its not-live conflict is the quiet refusal.
+      let fromGrant = true;
       try {
-        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId, call_key: target.callKey, n: target.n }, "POST");
+        const grantArgs = { ticket_id: ticketId, call_key: target.callKey, n: target.n };
+        const pendingGrant = serverCall(METHODS.REQUEST_GRANT, grantArgs, "POST");
+        let grant;
+        try {
+          grant = await bounded(pendingGrant, WAIT_MS.grant, TEXT.unreachable);
+        } catch (err) {
+          // An answer after the limit (or after leave or destroy) is never used; its grant is released by id.
+          pendingGrant.then(releaseLateGrant, () => {});
+          throw err;
+        }
         if (!isObject(grant) || typeof grant.grant_id !== "string" || typeof grant.handoff_token !== "string") {
           throw new Error(TEXT.notAvailable);
         }
         grantId = grant.grant_id;
         handoffToken = grant.handoff_token;
-        // If the staff member leaves during this call, the core returns without throwing; nothing more to do.
+        fromGrant = false;
+        // A token after the limit never connects: the core connects only what its getToken resolves, and this
+        // wait has already rejected. If the staff member leaves during the call, the core returns without throwing.
         await call.join(async () => {
-          const reply = await postRoomToken(handoffToken);
+          const reply = await bounded(postRoomToken(handoffToken), WAIT_MS.roomToken, TEXT.relay);
           return { url: config.livekitUrl, token: reply.room_token };
         });
       } catch (err) {
         const code = err && err.code;
-        if (code === "call_not_live") {
+        if (code === CANCELLED) {
+          // Leave or destroy ended the wait: the staff member has already left, so there is nothing to show.
+        } else if (fromGrant && code === NOT_LIVE_CODE) {
           // Not live (preparing, or the escalation moved on): no error copy; Join stays disabled until join_view
           // says waiting again.
-          await refreshView();
+          await followUp(refreshView());
         } else {
           setError(`join failed: ${errText(err)}`);
-          await releaseGrant();
-          // A refused room token: the grant is released; re-read join_view so the panel shows the server's state.
-          if (code === "room_token_refused") await refreshView();
+          const releasing = followUp(releaseGrant());
+          if (code === TIMEOUT) {
+            // The server is not answering: the release and the re-read are sent, and Join does not wait for them.
+            followUp(refreshView());
+          } else {
+            // Any other refusal: the grant is released, and join_view is re-read so the panel shows the server's
+            // state. An answer asked for before this Join was not used, so nothing else would correct the view.
+            await releasing;
+            await followUp(refreshView());
+          }
         }
       } finally {
         handoffToken = null;
+        joining = false;
         busy = false;
         render();
       }
     }
 
     // Leave before admission completes, or after it: the core hangs up locally and the grant is released.
-    async function leave() {
+    // The disconnect may still be running when the staff member joins again: from then on nothing here is about
+    // the panel's current call, so its grant and its text are not touched.
+    async function leave(text = TEXT.left) {
+      const seq = joinSeq;
       try {
-        if (call) await call.hangUp();
+        if (call) {
+          // The core drops a pending room token first (its attempt is cancelled), then the Join waits return.
+          leaveText = text;
+          let hanging;
+          try {
+            hanging = call.hangUp(); // the core says "ended" before this returns
+          } finally {
+            leaveText = null;
+          }
+          cancelWaits();
+          releaseGrant(); // takes this call's grant now, before a new Join can hold another one
+          await hanging;
+        }
       } catch {
         // the room is abandoned either way
       } finally {
-        await releaseGrant();
-        endText = TEXT.left;
-        setError(null);
+        if (seq === joinSeq) {
+          await releaseGrant();
+        }
+        if (seq === joinSeq) {
+          endText = text;
+          setError(null);
+        }
         render();
       }
     }
@@ -688,34 +818,50 @@
 
     // One capability per request: issued for the action and the epoch the panel last applied, posted once,
     // then dropped. The server decides; the room metadata (not this click) changes the labels.
-    async function requestCapability(action) {
+    // wanted() is false once the action's limit has passed or its call has ended: a capability that arrives after
+    // that is dropped, so a late action can never take effect.
+    async function requestCapability(action, wanted) {
       if (!Number.isInteger(call.epoch)) throw new Error(TEXT.notAvailable);
       const data = await serverCall(METHODS.ISSUE_CAPABILITY, { ticket_id: ticketId, action, epoch: call.epoch }, "POST");
       let token = isObject(data) ? data.capability : null;
       if (typeof token !== "string" || token === "") throw new Error(TEXT.notAvailable);
       try {
-        await postCallAction(token);
+        if (wanted()) await postCallAction(token);
       } finally {
         token = null;
         data.capability = null;
       }
     }
 
+    // One action at a time, with one limit for its two requests. The outcome: "accepted", "refused",
+    // "unconfirmed" (no answer in time, or no clear one), or "ended" (its call ended meanwhile). Nothing that
+    // arrives after the outcome is used.
+    let endAction = () => {}; // ends the pending action, if there is one
     async function runAction(action) {
+      if (busy) return "refused";
       setError(null);
       if (!config || !call) {
         setError(TEXT.notAvailable);
-        return false;
+        return "refused";
       }
       busy = true;
       render();
+      let open = true;
+      const callEnded = new Promise((resolve, reject) => {
+        endAction = () => reject(coded("", CANCELLED));
+      });
       try {
-        await requestCapability(action);
-        return true;
+        const work = requestCapability(action, () => open);
+        await bounded(Promise.race([work, callEnded]), WAIT_MS.action, TEXT.actionTimeout);
+        return "accepted";
       } catch (err) {
+        const code = err && err.code;
+        if (code === CANCELLED) return "ended";
         setError(errText(err));
-        return false;
+        return code === TIMEOUT || code === UNCONFIRMED ? "unconfirmed" : "refused";
       } finally {
+        open = false;
+        endAction = () => {};
         busy = false;
         render();
       }
@@ -724,8 +870,9 @@
     // Return to AI: the server must accept before the staff member leaves the room.
     async function returnToAi() {
       if (!live()) return;
-      const accepted = await runAction(ACTIONS.RETURN_TO_AI);
-      if (accepted) await leave();
+      const seq = joinSeq;
+      const outcome = await runAction(ACTIONS.RETURN_TO_AI);
+      if (seq === joinSeq && (outcome === "accepted" || outcome === "ended")) await leave();
     }
 
     function openHangUpConfirm() {
@@ -737,12 +884,14 @@
       refs.hangUpConfirm.hidden = true;
     }
 
-    // Hang up: the server is told first (best effort), then the staff side leaves the room.
+    // Hang up: the server is told first (best effort, bounded), then the staff side leaves the room, whatever the
+    // outcome. Without a confirmation the end text says so.
     async function confirmHangUp() {
       closeHangUpConfirm();
       if (!live()) return;
-      await runAction(ACTIONS.HANG_UP);
-      await leave();
+      const seq = joinSeq;
+      const outcome = await runAction(ACTIONS.HANG_UP);
+      if (seq === joinSeq) await leave(outcome === "unconfirmed" ? TEXT.leftUnconfirmed : TEXT.left);
     }
 
     function destroy() {
@@ -750,7 +899,8 @@
       destroyed = true;
       stopPoll();
       if (typeof win.removeEventListener === "function") win.removeEventListener("pagehide", onPageHide);
-      if (call) call.destroy();
+      if (call) call.destroy(); // the core drops a pending room token first
+      cancelWaits();
       releaseGrant();
     }
 
@@ -776,5 +926,6 @@
     ACTIONS,
     TESTID,
     STATE_TEXT,
+    WAIT_MS,
   });
 });
