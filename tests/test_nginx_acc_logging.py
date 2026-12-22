@@ -45,6 +45,14 @@ def test_log_format_has_no_query_string_variable() -> None:
     assert "$status" in fmt
 
 
+def test_log_format_records_the_limit_status() -> None:
+    # Dry-run limit hits leave no other per-request trace (limit messages sit below error level), so
+    # the status (PASSED, DELAYED, REJECTED, *_DRY_RUN) is logged. It carries no query string.
+    fmt = _log_format()
+    assert "$limit_req_status" in fmt
+    assert FORBIDDEN.search("$limit_req_status") is None
+
+
 def test_forbidden_pattern_catches_the_stock_combined_format() -> None:
     combined = (
         '$remote_addr "$request" $status "$http_referer" "$request_uri" $args ${query_string}'
