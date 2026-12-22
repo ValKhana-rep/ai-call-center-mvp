@@ -1071,14 +1071,6 @@ class CallShutdown:
         self.closing = True
         await self._step("silence", self._silence.aclose())
         await self._step("supervisor", self._supervisor.aclose())
-        # The handoff's unconfirmed completion is flagged before the call log freezes its summary
-        # (the writer runs the same flag on the normal path). Idempotent; a failure stops nothing.
-        handoff = self._handoff()
-        if handoff is not None:
-            try:
-                handoff.finalize_evidence()
-            except Exception as exc:
-                logger.warning("handoff evidence not finalised (%s)", type(exc).__name__)
         # S1-8w: one attempt at the transcript, only while pending and inside the retry window.
         await self._step("transcript", self._transcript.store_at_shutdown())
         await self._step(
@@ -1097,6 +1089,7 @@ class CallShutdown:
             "end_session",
             self._runtime.close(disconnected=self._closing_watch.disconnected),
         )
+        handoff = self._handoff()
         if handoff is not None:
             await self._step("handoff", handoff.aclose())
         endpoint = self._endpoint()

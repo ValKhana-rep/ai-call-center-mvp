@@ -967,9 +967,10 @@ class HandoffRuntime:
             await self._remove_human(staff_user)
 
     def finalize_evidence(self) -> None:
-        """Synchronous and non-blocking; called before the call log is written. A completion whose
-        outcome is unknown (sent and never confirmed, or still in flight) when the call ends flags
-        the summary; a transferred call, or a grant that never sent, does not."""
+        """Synchronous and non-blocking. The call log writer calls it just before the summary freeze
+        (no await in between: a completion that commits during the shutdown is then settled). A
+        completion whose outcome is unknown (sent and never confirmed, or still in flight) when the
+        call ends flags the summary; a transferred call, or a grant that never sent, does not."""
         if not self.transferred and (self._unconfirmed_grants or self._completing):
             self._runtime.evidence.unconfirmed()
 
