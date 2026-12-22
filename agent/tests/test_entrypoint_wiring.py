@@ -14,7 +14,7 @@ import pytest
 
 from receptionist import agent, call_wiring
 from receptionist.call_binding import CallBinding
-from receptionist.call_log import CallLogWriter
+from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
 from receptionist.config import ConfigError
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
@@ -124,6 +124,8 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class FakeSupervisor:
         def __init__(self, ports: Any, **kwargs: Any) -> None:
             self.done = asyncio.Event()
+            # The machine as the call ended: a normal hang-up (the call log logs it Completed).
+            self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
             self.done.set()  # the call is over as soon as the wiring has run
 
         def start_keepalive(self) -> None:
@@ -308,6 +310,13 @@ async def test_the_call_log_is_one_writer_wired_into_effects_and_shutdown(
     (transcript,) = made
     assert kwargs["ended_at"]() is transcript.ended_at is ended  # the transition, not an attempt
     assert kwargs["flag_evidence"]() is None  # no handoff on this call: the flag is a no-op
+    # The receiver, the end reason and the flag are the worker's own wiring: each one is pinned, so
+    # a None in place of any of them fails here (S1-4c PR C review P1).
+    assert kwargs["end_reason"]() == "guest_hangup"
+    assert kwargs["end_reason"]() in COMPLETED_REASONS
+    source = inspect.getsource(agent.receptionist_session)
+    assert "staff_user=lambda: handoff.completed_staff_user" in source
+    assert "flag_evidence=lambda: handoff.finalize_evidence()" in source
 
 
 async def test_a_bound_call_with_no_valid_spend_guard_settles_and_touches_nothing(
