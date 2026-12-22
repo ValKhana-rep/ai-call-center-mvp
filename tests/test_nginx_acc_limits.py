@@ -91,7 +91,7 @@ def test_website_headers_apply_under_azure_haven_only(uri: str) -> None:
 def test_uploaded_active_content_is_an_attachment() -> None:
     public = "/site.example/public//files/"
     # Upper and mixed case fall through the server template's case-sensitive location.
-    for name in ("a.SVG", "a.Html", "a.XHTML", "a.xht", "a.SvgZ", "a.xsl", "a.MHT", "a.mhtml"):
+    for name in ("a.SVG", "a.Html", "a.XHTML", "a.xht", "a.SvgZ", "a.xsl", "a.MHT", "a.MHTML"):
         assert _map("$acc_disposition", public + name) == "attachment", name
     for name in ("a.pdf", "a.png", "a.txt"):
         assert _map("$acc_disposition", public + name) == "", name
@@ -99,7 +99,9 @@ def test_uploaded_active_content_is_an_attachment() -> None:
 
 def test_attachment_header_is_not_duplicated() -> None:
     # Already set by the template location, or by the backend for private files.
-    for uri in ("/site.example/public//files/a.svg", "/protected/private/files/a.SVG"):
+    # The template pattern is unanchored, so lower-case .mhtml is one of its matches ("mhtm").
+    public = "/site.example/public//files/"
+    for uri in (public + "a.svg", public + "a.mhtml", "/protected/private/files/a.SVG"):
         assert _map("$acc_disposition", uri) == "", uri
 
 
