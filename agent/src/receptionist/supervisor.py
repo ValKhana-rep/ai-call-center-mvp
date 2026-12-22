@@ -425,7 +425,11 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("hold release failed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
-            await self._close_ai_session()
+            try:
+                await self._close_ai_session()
+            except Exception as close_exc:  # the signal must follow: no timer bounds this state
+                logger.warning("held session close failed (%s)", type(close_exc).__name__)
+                self._ports.audit("ai.close_failed")
             self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
             return
         self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))

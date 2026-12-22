@@ -276,6 +276,32 @@ async def test_a_failed_release_closes_the_held_session_before_another_one_start
     assert most == 1
 
 
+async def test_a_failed_close_after_a_failed_release_still_gives_the_caller_an_ai() -> None:
+    """Pre-transfer recovery has no recovery_start timer: a lost signal would leave the caller in
+    silence until max_call. Release and close may both fail (a failing room connection)."""
+    rig = Rig()
+    unpublish = rig.ports.unpublish_ai_audio
+    failures = 0
+
+    async def failing(name: str) -> None:
+        raise RuntimeError("synthetic: hold release failed")
+
+    async def unpublish_fails_once() -> None:
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise RuntimeError("synthetic: unpublish failed")
+        await unpublish()
+
+    rig.ports.handlers[RELEASE] = failing
+    rig.ports.unpublish_ai_audio = unpublish_fails_once  # type: ignore[method-assign]
+    await _reach_t31(rig)
+    await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
+    assert failures == 1
+    assert "ai.close_failed" in rig.ports.audits
+    assert rig.sup.ai_session is not None
+
+
 async def test_the_recovery_signal_is_stamped_when_it_is_processed() -> None:
     """An input that moved the clock past the release first must not lose the signal: the call
     would stay in ai_recovery with no timer to end it."""
