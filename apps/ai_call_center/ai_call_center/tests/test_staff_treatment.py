@@ -17,7 +17,12 @@ from frappe.utils import cint, get_datetime, to_timedelta
 from ai_call_center import booking_guard, booking_setup, service_catalogue
 from ai_call_center.boundary import ProtectedRecordError
 from ai_call_center.tests.support import Principal, Response, http
-from ai_call_center.tests.test_book03_3_tools import REASON, SEED_CUSTOMER, BookingToolsTestCase
+from ai_call_center.tests.test_book03_3_tools import (
+	OTHER_CUSTOMER,
+	REASON,
+	SEED_CUSTOMER,
+	BookingToolsTestCase,
+)
 from ai_call_center.tests.test_book03_capacity import (
 	POOL,
 	SETTINGS,
@@ -49,9 +54,11 @@ def closing_time(day: datetime.date) -> datetime.datetime:
 
 
 class TestStaffTreatment(BookingToolsTestCase):
-	def staff_row(self, start: datetime.datetime, code: str | None, label: str = "staff") -> str:
-		"""A booking staff made for the seeded customer, written through the native controller."""
-		values = appointment(start, label, party=SEED_CUSTOMER)
+	def staff_row(
+		self, start: datetime.datetime, code: str | None, label: str = "staff", party: str = SEED_CUSTOMER
+	) -> str:
+		"""A booking staff made for the seeded customer (or ``party``), written through the native controller."""
+		values = appointment(start, label, party=party)
 		if code:
 			values[FIELD] = code
 		ok, value = in_connection(lambda: str(frappe.get_doc(values).insert().name))
@@ -217,6 +224,21 @@ class TestStaffTreatment(BookingToolsTestCase):
 		_session_id, anonymous = self.session()
 		refused = self.call("get_my_appointments", anonymous)
 		self.assertRefused(refused, 403, "policy_refused", "verification_required")
+
+	def test_ruling_v_another_customers_staff_booking_is_not_in_the_answer(self) -> None:
+		set_pool(POOL[:2])
+		session = self.verified_session()
+		own = self.staff_row(next(self.slots), SHORT, "own")
+		next(self.slots)
+		theirs = self.staff_row(next(self.slots), LONG, "theirs", party=OTHER_CUSTOMER)
+		row = self.appointment(theirs)
+		self.assertEqual((row.party, row.status, row.get(FIELD)), (OTHER_CUSTOMER, "Open", LONG))
+		response = self.call("get_my_appointments", session)
+		self.assertEqual(response.status, 200, response.body)
+		told = {a["appointment_id"]: a["service_code"] for a in response.message["data"]["appointments"]}
+		self.assertEqual(told.get(own), SHORT)
+		self.assertNotIn(theirs, told)
+		self.assertNotIn(LONG, told.values())
 
 	# --- capacity, values and the Desk form -------------------------------------------------------------
 
