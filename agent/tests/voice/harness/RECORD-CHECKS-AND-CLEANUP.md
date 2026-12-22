@@ -58,7 +58,7 @@ you choose; no workstation path is built into any tool (see README, "Live inputs
 | `AI Confirmation` | proposal / confirmation (state may change at proposal, before the click) | 2 |
 | `AI Verification Challenge` | verification (run sheet steps 6–7) | 2 |
 | `HD Ticket` (complaint) | `ticket.create_ticket` (step 13) | 2 |
-| `TP Call Log` (`AI-CALL-<session_id>`) | `calls.log_call` at worker shutdown, one per call | 1, 2, 3 |
+| `TP Call Log` (`AI-CALL-<session_id>`) | `calls.start_call_log` at connect, `calls.end_call_log` at the call end, one per call | 1, 2, 3 |
 | `AI Handoff Grant` | staff handoff only | none in Phase 1 |
 | `AI Operation`, `AI Action Log` | audit rows written by the server | all (kept, see section 5) |
 
@@ -286,8 +286,8 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
   made-up tables, not on a Frappe site. A dry run on the Hub (site `demo-clinic.localhost`, container
   `acc-demo-backend-1`) passed before `started_at` was added to the SQL; repeat it with this version.
 - **Rows committed late.** A read sees committed rows only. A row stamped before `taken_at` and committed after it is
-  not in that snapshot. The control is operational: the worker writes the TP Call Log (`calls.log_call`) at job
-  shutdown (~20 s after disconnect), so **stop the worker only after the harness prints
+  not in that snapshot. The control is operational: the worker ends the TP Call Log (`calls.end_call_log`) at the true
+  end of the call, before `end_session`, so **stop the worker only after the harness prints
   `"call log written; safe to stop the worker"`** (it tails `ACC_WORKER_LOG` up to 90 s after hangup), and take the
   post-hangup snapshot only after the worker process has exited and the site is quiet.
 

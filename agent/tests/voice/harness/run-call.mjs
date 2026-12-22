@@ -366,7 +366,7 @@ async function main(args) {
     });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
-  // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  // Reuses the same log tail for both stop rules and the post-hangup calls.end_call_log write.
   // Losing the worker log monitor ends the active call (finding 2): the run is aborted and the browser closes now, so no
   // call runs unobserved. Coverage is then not established, so the reservation is never finalized as DONE.
   const endCallMonitorLost = () => {
@@ -707,7 +707,7 @@ async function main(args) {
     }
     if (!args.offline) {
       // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
-      // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
+      // (`calls.end_call_log` with `status: "committed"`, written when the call ends; wait up to 90 s).
       if (wren && wrenConnected && guestMonitor && guestMonitor.current()?.state !== "ended") {
         await page.click(tid(WREN.hangup)).catch(() => {});
       }

@@ -369,7 +369,7 @@ test("call-log wait: a committed line from a replacement file is not accepted", 
   const callLog = boundCallLog();
   const tail = createLogTail(logPath, callLog, { intervalMs: 1e9, onError: () => {} });
   unlinkSync(logPath);
-  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.log_call", status: "committed" }) + " " + "z".repeat(60) + "\n");
+  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.end_call_log", status: "committed" }) + " " + "z".repeat(60) + "\n");
   const accepted = await waitForCallLog(tail, callLog, { timeoutMs: 200, pollMs: 5 });
   assert.equal(accepted, false, "a commit seen in the same poll that latched the loss is rejected");
   assert.ok(tail.failure(), "the loss is latched");
@@ -416,7 +416,7 @@ const fakeDockerChild = () => {
 };
 // The dispatched room the commit record names (S2-7 Sol r12 finding 3): the call-log watcher accepts only this room.
 const TEST_ROOM = "acc-test-room";
-const COMMIT_LINE = JSON.stringify({ ai_method: "calls.log_call", status: "committed", room: TEST_ROOM });
+const COMMIT_LINE = JSON.stringify({ ai_method: "calls.end_call_log", status: "committed", room: TEST_ROOM });
 const boundCallLog = (onCommitted) => { const w = createCallLogWatcher(onCommitted); w.bindRoom(TEST_ROOM); return w; };
 
 // Round 8, item 1: the initial read succeeds, the source becomes unavailable during the token fill, and Connect must not run.
@@ -598,7 +598,7 @@ for (const stream of ["stdout", "stderr"]) {
 test("record model: commit fields split across stdout and stderr tails, then an unrelated line next poll, never commit", async () => {
   const callLog = boundCallLog();
   const docker = scriptedDocker([
-    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.log_call", ')); c.stderr.emit("data", Buffer.from('"status": "committed"}')); return 0; },
+    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.end_call_log", ')); c.stderr.emit("data", Buffer.from('"status": "committed"}')); return 0; },
     (c) => { c.stdout.emit("data", Buffer.from("an unrelated line\n")); return 0; },
   ]);
   const reader = createContainerLogReader({
@@ -613,7 +613,7 @@ test("record model: commit fields split across stdout and stderr tails, then an 
 test("record model: commit fields split across two polls of one stream never commit", async () => {
   const callLog = boundCallLog();
   const docker = scriptedDocker([
-    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.log_call",')); return 0; },
+    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.end_call_log",')); return 0; },
     (c) => { c.stdout.emit("data", Buffer.from(' "status": "committed"}\n')); return 0; },
   ]);
   const reader = createContainerLogReader({
@@ -893,7 +893,7 @@ test("spend stop and call-log watcher (spec 3.1, 3.2): a stop for another room i
   assert.equal(w.evidence.workerStop.reason, "spend-ceiling");
   const c = createCallLogWatcher(() => {});
   c.bindRoom("acc-ah-r1");
-  const commit = (room) => `{"ai_method": "calls.log_call", "status": "committed", "room": "${room}"}`;
+  const commit = (room) => `{"ai_method": "calls.end_call_log", "status": "committed", "room": "${room}"}`;
   c.record(commit("other"));
   assert.equal(c.committed, false);
   c.record(commit("acc-ah-r1"));

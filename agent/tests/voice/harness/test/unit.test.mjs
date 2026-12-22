@@ -1470,16 +1470,16 @@ test("X-10 marker tie prevention: waitNextMs advances past the previous marker e
   assert.equal(waited, 1_700_000_000_001);
 });
 
-test("worker call log watcher: tails synthetic log for committed calls.log_call and times out when absent", async () => {
+test("worker call log watcher: tails synthetic log for committed calls.end_call_log and times out when absent", async () => {
   assert.equal(CALL_LOG_WAIT_MS, 90000);
-  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "failed"}'), false);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.end_call_log", "status": "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.end_call_log", "status": "failed"}'), false);
   assert.equal(isCallLogCommittedLine('{"ai_method": "booking.book", "status": "committed"}'), false);
 
   const dir = tmp();
   const log = join(dir, "worker.log");
   // Historical line before the run starts must be ignored.
-  writeFileSync(log, '{"ai_method": "calls.log_call", "status": "committed", "seq": 0}\n');
+  writeFileSync(log, '{"ai_method": "calls.end_call_log", "status": "committed", "seq": 0}\n');
 
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
@@ -1494,7 +1494,7 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
 
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
-      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1", "room": "r1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.end_call_log", "status": "committed", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -1523,11 +1523,13 @@ test("upgradeCap and upgrade-cap.mjs refuse targets above DEFAULT_CALL_CAP (8)",
   assert.equal(readCounter(path).cap, 3);
 });
 
-test("isCallLogCommittedLine tolerates JSON whitespace and requires literal calls.log_call", () => {
-  assert.equal(isCallLogCommittedLine('{"ai_method":"calls.log_call","status":"committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.log_call",  "status":  "committed"}'), true);
-  assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.log_call" , "status" : "committed"}'), true);
+test("isCallLogCommittedLine tolerates JSON whitespace and requires literal calls.end_call_log", () => {
+  assert.equal(isCallLogCommittedLine('{"ai_method":"calls.end_call_log","status":"committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.end_call_log",  "status":  "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.end_call_log" , "status" : "committed"}'), true);
   assert.equal(isCallLogCommittedLine('{"ai_method": "callsXlog_call", "status": "committed"}'), false);
+  // The retired method never matches: a committed calls.log_call record is not the call log end.
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), false);
 });
 
 test("stop rule: receptionist.usage call-usage summary with errors=none and key=unavailable telemetry do not stop", () => {

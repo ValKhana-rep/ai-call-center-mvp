@@ -202,11 +202,11 @@ export const CALL_LOG_WAIT_MS = 90000;
 
 // The worker logs each Frappe call as ONE log record: agent/src/receptionist/frappe_client.py emits
 // logger.info("ai_call_center call", extra={"ai_method": method, "status": outcome.status, ...}) after every call (the
-// calls.log_call write included). LiveKit's JsonFormatter writes a record as one JSON object on one line with the extras as
+// calls.end_call_log write included). LiveKit's JsonFormatter writes a record as one JSON object on one line with the extras as
 // top-level keys (agent/tests/test_log_redaction.py, test_ordinary_record_with_harmless_extras_is_unchanged), and neither the
 // fixed message nor these scalar extras hold a newline, so the record is one line in any formatter. Both fields of the commit
 // evidence are therefore always in the same record, and a match never needs a second record.
-const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.log_call"/;
+const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.end_call_log"/;
 const CALL_LOG_STATUS_RE = /"status"\s*:\s*"committed"/;
 
 // True when ONE worker log record records a committed TP Call Log write at job shutdown.
@@ -214,7 +214,7 @@ export function isCallLogCommittedLine(line) {
   return typeof line === "string" && !/[\r\n]/.test(line) && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
 }
 
-// Watcher for the worker's shutdown call-log write (`calls.log_call` committed). Same two entry points as the stop matcher:
+// Watcher for the worker's shutdown call-log write (`calls.end_call_log` committed). Same two entry points as the stop matcher:
 //   matches(line) pure test of ONE whole record (no state).
 //   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
 //   feed / flush  the file tail's continuous single stream.
@@ -225,7 +225,7 @@ export function callLogRoomOf(line) {
   return m ? m[1] : null;
 }
 
-// Watcher for the worker's shutdown call-log write (`calls.log_call` committed). Same two entry points as the stop matcher:
+// Watcher for the worker's shutdown call-log write (`calls.end_call_log` committed). Same two entry points as the stop matcher:
 //   matches(line) pure test of ONE whole record (no state).
 //   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
 //   feed / flush  the file tail's continuous single stream.
