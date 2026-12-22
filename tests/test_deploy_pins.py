@@ -347,3 +347,61 @@ def test_head_mismatch_after_successful_fetch_is_not_retried(
 
     assert _fetch_calls(calls) == 1
     assert sleeps == []
+
+
+NLTK_COMMIT = "550b6625bcef1f2abff2ff770a5a0d272c9c6b2a"
+NLTK_SHA256 = {
+    "NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG": (
+        "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b"
+    ),
+    "NLTK_SHA256_PUNKT_TAB": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
+    "NLTK_SHA256_BROWN": "9b275f9b3b95d7bd66ccfb7cd259f445a13bbe5d1f4107aba09fd3e8364bafa6",
+}
+
+
+def test_image_bakes_nltk_data_and_procps_for_helpdesk_offline() -> None:
+    # P-104 / P-121 / P-131: helpdesk.search.download_corpus (frappe/helpdesk at the pinned commit)
+    # looks for these three nltk zips and downloads them when one is missing. The image bakes them
+    # at pinned, checksum-verified versions, and bakes procps so that `ps` exists for flow-server.
+    data = pins.load()
+    assert pins.get_value(data, "image.nltk_data_commit") == NLTK_COMMIT
+    assert pins.get_value(data, "image.nltk_data_sha256_brown") == NLTK_SHA256["NLTK_SHA256_BROWN"]
+    assert pins.get_value(data, "image.nltk_data_sha256_punkt_tab") == (
+        NLTK_SHA256["NLTK_SHA256_PUNKT_TAB"]
+    )
+    assert pins.get_value(data, "image.nltk_data_sha256_averaged_perceptron_tagger_eng") == (
+        NLTK_SHA256["NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG"]
+    )
+
+    containerfile = CONTAINERFILE.read_text(encoding="utf-8")
+    assert re.search(r"\bprocps\b", containerfile)
+    assert "/usr/share/nltk_data" in containerfile
+    assert "sha256sum -c -" in containerfile
+    assert "/home/frappe/nltk_data" not in containerfile
+    for arg in ("NLTK_DATA_COMMIT", *NLTK_SHA256):
+        assert f"ARG {arg}\n" in containerfile
+
+    build = (REPO_ROOT / "deploy" / "build-image.sh").read_text(encoding="utf-8")
+    assert "check-image-offline.sh" in build
+    assert "--build-arg=NLTK_DATA_COMMIT=$(pin image.nltk_data_commit)" in build
+
+    proof = (REPO_ROOT / "deploy" / "check-image-offline.sh").read_text(encoding="utf-8")
+    assert "--network none" in proof
+    assert "ps" in proof
+    for resource in (
+        "taggers/averaged_perceptron_tagger_eng.zip",
+        "tokenizers/punkt_tab.zip",
+        "corpora/brown.zip",
+    ):
+        assert resource in proof
+
+
+def test_validate_rejects_malformed_nltk_pins() -> None:
+    data = copy.deepcopy(pins.load())
+    data["image"]["nltk_data_commit"] = "v16"
+    with pytest.raises(pins.PinError, match="nltk_data_commit"):
+        pins.validate(data)
+    data = copy.deepcopy(pins.load())
+    data["image"]["nltk_data_sha256_brown"] = "ABC"
+    with pytest.raises(pins.PinError, match="nltk_data_sha256_brown"):
+        pins.validate(data)
