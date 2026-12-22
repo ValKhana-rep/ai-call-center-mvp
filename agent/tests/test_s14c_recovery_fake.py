@@ -10,9 +10,8 @@ an activation in flight when the recovery happens, in both server orders.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from receptionist.call_wiring import CurrentSession, EscalationMap, build_effects
 from receptionist.config import ApiCredential
@@ -67,7 +66,7 @@ def wire(
     call: Call, trusted: Any, supervisor: StubSupervisor, window_ms: int | None = None
 ) -> tuple[Wired, EscalationMap]:
     escalations = EscalationMap()
-    timing: dict[str, int] = {} if window_ms is None else {"window_ms": window_ms}
+    timing: dict[str, Any] = {} if window_ms is None else {"window_ms": window_ms}
     ports = Wired()
     binding: Any = SimpleNamespace(reservation_id="res", call_key=REF_A)
     effects = build_effects(
@@ -78,7 +77,7 @@ def wire(
         usage_ledger=None,
         binder=None,
         binding=binding,
-        lifecycle=None,
+        lifecycle=cast(Any, None),
         runtime=None,
         closing=SimpleNamespace(disconnected=False),
         end_flush_ms=500,
@@ -98,7 +97,7 @@ async def settled(escalations: EscalationMap) -> None:
     """Wait until the worker's reset and unanswered writes have ended (none pending)."""
 
     def idle() -> bool:
-        pending = getattr(escalations, "pending_tasks", lambda: [])()
+        pending: list[Any] = getattr(escalations, "pending_tasks", lambda: [])()
         return not pending
 
     await until(idle)
@@ -109,9 +108,14 @@ async def join_refused(site: FakeSite, ticket: str) -> dict[str, Any]:
     return await staff_post(site, STAFF_USER, REQUEST_GRANT, body)
 
 
+def _live_on(escalations: EscalationMap) -> bool:
+    entry = escalations.current()
+    return entry is not None and entry.live_on
+
+
 async def _activated(call: Call, ports: Wired, escalations: EscalationMap) -> None:
     await ports.effect("frappe.call_live_set")  # T10
-    await until(lambda: escalations.current() is not None and escalations.current().live_on)
+    await until(lambda: _live_on(escalations))
 
 
 async def test_a_committed_activation_is_closed_by_the_recovery_and_cannot_be_joined(
@@ -206,7 +210,7 @@ async def test_an_on_in_flight_when_the_reset_commits_is_refused_and_never_joina
         await ports.effect(RESET)  # (c) order 2: the reset commits first
         await settled(escalations)
         trusted.hang.set()  # the late -on now reaches the server
-        await until(lambda: escalations.current().live_on or trusted.log.count("on") >= 1)
+        await until(lambda: _live_on(escalations) or trusted.log.count("on") >= 1)
         await asyncio.sleep(0.02)
         entry = escalations.current()
         assert entry is not None and entry.live_on is False

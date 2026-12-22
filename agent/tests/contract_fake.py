@@ -1478,8 +1478,12 @@ def _reset_after_recovery(call: Call) -> Result:
     if ticket.acc_handoff_key != key or ticket.acc_call_live_key not in (None, "", key):
         return Result(
             "committed",
-            {"ticket_id": ticket.ticket_id, "changed": False, "reason": "superseded",
-             "handoff_status": ticket.handoff_status or ""},
+            {
+                "ticket_id": ticket.ticket_id,
+                "changed": False,
+                "reason": "superseded",
+                "handoff_status": ticket.handoff_status or "",
+            },
         )
     if reason in CALLBACK_RESET_REASONS:
         ticket.handoff_status = "requested"
@@ -1490,8 +1494,11 @@ def _reset_after_recovery(call: Call) -> Result:
     site.writes += 1
     return Result(
         "committed",
-        {"ticket_id": ticket.ticket_id, "changed": True,
-         "handoff_status": ticket.handoff_status or ""},
+        {
+            "ticket_id": ticket.ticket_id,
+            "changed": True,
+            "handoff_status": ticket.handoff_status or "",
+        },
     )
 
 
@@ -1502,8 +1509,9 @@ def _renotify(call: Call) -> Result:
     n = call.fields["n"]
     call_key = state.external_session_ref or ""
     if not _join_eligible(site, ticket, call_key, n):
-        return Result("committed", {"ticket_id": ticket.ticket_id, "changed": False,
-                                    "reason": "not_live"})
+        return Result(
+            "committed", {"ticket_id": ticket.ticket_id, "changed": False, "reason": "not_live"}
+        )
     site.pings.append({"ticket_id": ticket.ticket_id, "n": n, "epoch": call.fields["epoch"]})
     return Result("committed", {"ticket_id": ticket.ticket_id, "changed": True})
 

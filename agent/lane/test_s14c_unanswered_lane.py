@@ -76,7 +76,10 @@ class RecoveryLedger:
 
 
 def _handlers(
-    call_key: str, trusted: Any, escalations: EscalationMap, tasks: set[asyncio.Task[Any]],
+    call_key: str,
+    trusted: Any,
+    escalations: EscalationMap,
+    tasks: set[asyncio.Task[Any]],
     admitting: dict[str, bool],
 ) -> dict[str, Callable[[str], Any]]:
     """The worker's real handlers for this call. The supervisor reports the T10 epoch as written and
@@ -131,7 +134,9 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
     inner = httpx2.AsyncHTTPTransport()
     try:
         async with httpx2.AsyncClient(
-            base_url=frappe_url, timeout=httpx2.Timeout(30.0), follow_redirects=False,
+            base_url=frappe_url,
+            timeout=httpx2.Timeout(30.0),
+            follow_redirects=False,
             trust_env=False,
         ) as http:
             admin = _Admin(http, creds[ADMIN])
@@ -144,7 +149,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                     return
                 committed: list[tuple[str, int | None, int | None]] = []
                 await tools.escalate(
-                    call.client, tools.KeyLedger(), "warm_transfer", SUMMARY, warm_tickets=set(),
+                    call.client,
+                    tools.KeyLedger(),
+                    "warm_transfer",
+                    SUMMARY,
+                    warm_tickets=set(),
                     on_warm_committed=lambda ticket, n, recipients: committed.append(
                         (ticket, n, recipients)
                     ),
@@ -153,7 +162,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                     ledger.check("ask.committed", False)
                     return
                 ledger.check("ask.committed", True)
-                ticket, n = committed[0][0], int(cast(int, committed[0][1]))
+                ticket, n_value = committed[0][0], committed[0][1]
+                if n_value is None:
+                    ledger.check("ask.committed", False)
+                    return
+                n = n_value
                 escalations = EscalationMap()
                 escalations.record(ticket, n)
                 admitting = {"open": True}
@@ -198,7 +211,8 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                 ledger.check("mark.committed", entry is not None and entry.marked is True)
 
                 rows = await admin.rows(
-                    "HD Ticket", [["name", "=", ticket]],
+                    "HD Ticket",
+                    [["name", "=", ticket]],
                     ["ai_handoff_status", "ai_handoff_type"],
                 )
                 ledger.check(
@@ -209,8 +223,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                 )
                 todos = await admin.rows(
                     "ToDo",
-                    [["reference_type", "=", "HD Ticket"], ["reference_name", "=", ticket],
-                     ["status", "=", "Open"]],
+                    [
+                        ["reference_type", "=", "HD Ticket"],
+                        ["reference_name", "=", ticket],
+                        ["status", "=", "Open"],
+                    ],
                     ["name"],
                 )
                 ledger.check("callback.one_todo", len(todos) == 1)
@@ -223,8 +240,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                 )
                 todos = await admin.rows(
                     "ToDo",
-                    [["reference_type", "=", "HD Ticket"], ["reference_name", "=", ticket],
-                     ["status", "=", "Open"]],
+                    [
+                        ["reference_type", "=", "HD Ticket"],
+                        ["reference_name", "=", ticket],
+                        ["status", "=", "Open"],
+                    ],
                     ["name"],
                 )
                 ledger.check("replay.no_second_todo", len(todos) == 1)

@@ -271,7 +271,7 @@ def make_callback_promise(
             return False
         try:
             await asyncio.wait_for(asyncio.shield(entry.reset_task), wait_ms / 1000)
-        except (TimeoutError, Exception):
+        except TimeoutError, Exception:
             return False
         return entry.callback_saved
 
