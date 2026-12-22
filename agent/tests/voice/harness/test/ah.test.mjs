@@ -275,18 +275,33 @@ describe("live WAV gate (assertLiveWavs)", () => {
     "ah_anchor_opening.wav", "ah01_amenities.wav", "ah01_rates.wav",
     "ah01_availability_pause.wav", "ah01_decline.wav", "ah_common_goodbye.wav",
   ];
+  const AH08_WAVS = ["ah_anchor_opening.wav", "ah08_report.wav", "ah_anchor_ah08_interrupt.wav"];
   const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-  // Writes one WAV per AH-01 clip and a manifest for them; `placeholder` names the one clip flagged as a placeholder.
-  function liveFixture({ placeholder = null } = {}) {
+  // Writes one WAV per clip of the scenario and a manifest for them; `placeholder` names the one clip flagged as a placeholder.
+  function liveFixture({ placeholder = null, scenario = "ah01.yaml", clips = AH01_WAVS } = {}) {
     const dir = tmp();
-    const wavs = AH01_WAVS.map((file) => {
+    const wavs = clips.map((file) => {
       const bytes = Buffer.from(`RIFF-live-${file}`);
       writeFileSync(join(dir, file), bytes);
       return { file, sha256: sha(bytes), placeholder: file === placeholder };
     });
     writeFileSync(join(dir, "manifest.json"), JSON.stringify({ synthetic: true, wavs }));
-    return { dir, wavs, doc: loadScenario(join(SCENARIOS_DIR, "ah01.yaml"), dir) };
+    return { dir, wavs, doc: loadScenario(join(SCENARIOS_DIR, scenario), dir) };
   }
+  // A dated step-9 clip bound to a run-params file. `boundText` is the text the manifest hashes; `paramsText` is
+  // what the file holds on disk. The doc is hand-built: assertLiveWavs reads only doc.steps.
+  function datedFixture({ paramsText, boundText = paramsText, bound = true, dateSource = "run-params:params.json" }) {
+    const dir = tmp();
+    const clip = Buffer.from("RIFF-dated-step09");
+    writeFileSync(join(dir, "step09_booking_request.wav"), clip);
+    writeFileSync(join(dir, "params.json"), paramsText);
+    const entry = { file: "step09_booking_request.wav", sha256: sha(clip), placeholder: false };
+    if (dateSource !== null) entry.date_source = dateSource;
+    if (bound) entry.run_params_sha256 = sha(Buffer.from(boundText));
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ synthetic: true, wavs: [entry] }));
+    return { dir, doc: { steps: [{ do: "speak", wav: "step09_booking_request.wav" }] } };
+  }
+  const NOW = new Date("2026-12-10T15:00:00Z");
 
   test("accepts a scenario whose WAVs are non-placeholder and match their pinned sha256", () => {
     const { dir, doc } = liveFixture();
@@ -309,5 +324,52 @@ describe("live WAV gate (assertLiveWavs)", () => {
     const kept = wavs.filter((w) => w.file !== "ah01_rates.wav");
     writeFileSync(join(dir, "manifest.json"), JSON.stringify({ synthetic: true, wavs: kept }));
     assert.throws(() => assertLiveWavs(doc, dir), /ah01_rates\.wav is not in the manifest/);
+  });
+
+  test("refuses a speak_over step whose WAV is flagged as a placeholder (ah08)", () => {
+    const { dir, doc } = liveFixture({
+      scenario: "ah08.yaml", clips: AH08_WAVS, placeholder: "ah_anchor_ah08_interrupt.wav",
+    });
+    assert.throws(() => assertLiveWavs(doc, dir), /ah_anchor_ah08_interrupt\.wav is a placeholder/);
+  });
+
+  test("refuses a WAV whose manifest entry has no pinned sha256", () => {
+    const { dir, doc } = liveFixture();
+    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+    delete manifest.wavs.find((w) => w.file === "ah01_rates.wav").sha256;
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest));
+    assert.throws(() => assertLiveWavs(doc, dir), /ah01_rates\.wav has no pinned sha256/);
+  });
+
+  test("refuses a dated WAV with no date_source naming a run-params file", () => {
+    const { dir, doc } = datedFixture({ paramsText: '{"weekday_date":"2026-12-15"}', dateSource: null, bound: false });
+    assert.throws(() => assertLiveWavs(doc, dir, NOW), /names no run-params file/);
+  });
+
+  test("refuses a dated WAV whose run-params file is not bound by run_params_sha256", () => {
+    const { dir, doc } = datedFixture({ paramsText: '{"weekday_date":"2026-12-15"}', bound: false });
+    assert.throws(() => assertLiveWavs(doc, dir, NOW), /not bound to its run params/);
+  });
+
+  test("refuses a dated WAV whose run-params file was edited after it was hashed", () => {
+    const { dir, doc } = datedFixture({
+      paramsText: '{"weekday_date":"2026-12-16"}', boundText: '{"weekday_date":"2026-12-15"}',
+    });
+    assert.throws(() => assertLiveWavs(doc, dir, NOW), /generated from different run params/);
+  });
+
+  test("refuses a dated WAV whose bound run-params file is not valid JSON", () => {
+    const { dir, doc } = datedFixture({ paramsText: "not json" });
+    assert.throws(() => assertLiveWavs(doc, dir, NOW), /run params are not valid JSON/);
+  });
+
+  test("accepts a dated WAV bound to run params with a weekday inside the booking window", () => {
+    const { dir, doc } = datedFixture({ paramsText: '{"weekday_date":"2026-12-15"}' });
+    assert.doesNotThrow(() => assertLiveWavs(doc, dir, NOW));
+  });
+
+  test("refuses a dated WAV whose weekday_date is outside the 14-day booking window", () => {
+    const { dir, doc } = datedFixture({ paramsText: '{"weekday_date":"2026-12-30"}' });
+    assert.throws(() => assertLiveWavs(doc, dir, NOW), /outside the 14-day booking window/);
   });
 });
