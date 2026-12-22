@@ -770,8 +770,11 @@ def redact_transcript(
 	exact_refs: tuple[str, ...] | list[str] = (),
 	pepper: bytes = b"",
 ) -> tuple[str, int]:
-	"""Redact one transcript line: ``(redacted text, number of replacements)``. Linear in ``len(text)`` (the code step is bounded by
-	the number of 6-unit windows); see the section comment for the order."""
+	"""Redact one transcript line: ``(redacted text, number of replacements)``.
+
+	Linear in ``len(text)`` times the number of issued codes loaded for the session (``code_secrets``):
+	the code step checks each 6-unit window against every issued code hash. See the section comment for
+	the order."""
 	total = 0
 	secrets = tuple((str(salt), str(digest)) for salt, digest in code_secrets)
 	if secrets:

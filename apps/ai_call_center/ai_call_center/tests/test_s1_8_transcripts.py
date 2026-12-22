@@ -304,7 +304,9 @@ class TestTranscriptRecord(TranscriptTestCase):
 		listed = ", ".join(code)
 		self.recorded(session, segments=self.segments(("guest", f"list {listed} or {code[:3]}, {code[3:]}")))
 		row = self.transcript_of(session_id)
-		self.assertIn("[redacted:code]", row.segments)
+		stored = json.loads(row.segments)
+		# Both renderings are masked by the code step itself, not left to the digit floor.
+		self.assertEqual(stored[0]["text"], "list [redacted:code] or [redacted:code]")
 		for raw in (listed, f"{code[:3]}, {code[3:]}"):
 			with self.subTest(raw=raw):
 				self.assertNotIn(raw, row.segments)
