@@ -9,8 +9,6 @@ export const WREN = Object.freeze({
   confirmSummary: "wren-call-confirm-summary", confirmYes: "wren-call-confirm-yes", confirmNo: "wren-call-confirm-no",
   ended: "wren-call-ended", audioSink: "wren-call-audio-sink",
 });
-// PROVISIONAL (not in dom-contract.md): where the simulated device shows the delivered code. Confirm with S2-5.
-export const WREN_PROVISIONAL = Object.freeze({ verifyDelivered: "wren-call-verify-delivered" });
 // Website chat ids (azure-haven site, tools/qa/wren-ai.e2e.mjs); not part of dom-contract.md.
 export const WREN_CHAT = Object.freeze({ launcher: "wren-launcher", panel: "wren-panel", input: "wren-input", send: "wren-send", thinking: "wren-thinking" });
 export const DESK = Object.freeze({

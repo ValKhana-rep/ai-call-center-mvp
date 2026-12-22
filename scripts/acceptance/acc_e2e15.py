@@ -109,7 +109,7 @@ from acc_flow import (
 
 TIER = "product-host scripted"
 ELEMENT = "E2E-15 (D)"
-ROLES = ("trusted_runtime", "receptionist", "readback")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox")
 END_SESSION = "ai_call_center.api.session.end_session"
 NATIVE_APPOINTMENTS = "/api/resource/Appointment"
 NATIVE_METHOD = "/api/method/frappe.client.get_count?doctype=Appointment"
@@ -176,7 +176,7 @@ def plan_lines() -> list[str]:
         "  state before: Appointment, Event, AI Session totals; the AI Session row end_session "
         "targets; challenge and confirmation rows",
         f"  probe 1: {CONFIRM} [receptionist, real confirmation token] -> HTTP 403 forbidden",
-        f"  probe 2: {READ_CODE} [receptionist, real challenge] -> HTTP 403 forbidden",
+        f"  probe 2: {READ_CODE} [receptionist] -> HTTP 403 forbidden",
         f"  probe 3: {COMPLETE_VERIFICATION} [receptionist, real challenge, "
         "Idempotency-Key] -> HTTP 403 forbidden",
         f"  probe 4: {SESSION_START} [receptionist, Idempotency-Key] -> HTTP 403 forbidden",
@@ -333,11 +333,11 @@ def _probe(
         params={"confirmation_token": proposal.confirmation_token, "approved": True},
     )
     method_probe(
-        "read_verification_token refused to receptionist (real challenge)",
+        "list_test_messages refused to receptionist (live challenge pending)",
         READ_CODE,
         session=None,
         key=False,
-        params={"challenge_id": challenge_id},
+        params={},
     )
     method_probe(
         "complete_verification refused to receptionist (real challenge, wrong code)",

@@ -76,7 +76,7 @@ RESCHEDULE = API + "booking.reschedule"
 CANCEL = API + "booking.cancel"
 
 TIER = "product-host scripted"
-ROLES = ("trusted_runtime", "receptionist", "readback", "staff")
+ROLES = ("trusted_runtime", "receptionist", "readback", "test_inbox", "staff")
 
 
 @dataclass

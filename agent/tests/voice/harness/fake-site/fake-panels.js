@@ -134,7 +134,6 @@
         text(q("wren-call-ended"), m.state === "ended" ? "The call has ended." : "");
         show(q("wren-call-verify"), s.verify.visible);
         text(q("wren-call-verify-result"), s.verify.result || "");
-        text(q("wren-call-verify-delivered"), s.verify.visible && s.verify.code ? s.verify.code : "");
         show(q("wren-call-confirm"), s.confirm.visible);
         text(q("wren-call-confirm-summary"), s.confirm.visible ? s.confirm.summary : "");
         if (m.state === "ai_active" && !audioAdded) {

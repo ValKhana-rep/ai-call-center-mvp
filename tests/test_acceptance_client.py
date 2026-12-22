@@ -29,6 +29,7 @@ from acc_config import Credential
 from acc_envelope import classify_native_refusal, classify_refusal, parse_envelope
 
 CONTRACT = Path(__file__).resolve().parents[1] / "agent" / "src" / "receptionist" / "contract.py"
+INBOX = "verification.list_test_messages"
 START = "ai_call_center.api.session.start_session"
 PING = "ai_call_center.api.ping"
 CRED = Credential("receptionist", "k1", "s1")
@@ -53,6 +54,11 @@ def test_method_rules_match_the_published_contract_file() -> None:
         sys.modules.pop(spec.name, None)
     published = module.PUBLISHED_METHODS
     for name, rule in METHOD_RULES.items():
+        # A person reads the inbox (BL-01): the runtime contract must not carry it.
+        if name == INBOX:
+            assert name not in published
+            assert not rule.keyed and not rule.session_header and rule.http_method == "POST"
+            continue
         assert name in published, f"{name} is not a published method"
         assert published[name].keyed == rule.keyed, f"{name}: keyed differs from the contract"
         assert published[name].http_method == rule.http_method, (

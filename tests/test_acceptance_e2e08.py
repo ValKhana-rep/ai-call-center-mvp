@@ -52,7 +52,7 @@ def test_happy_path_books_replays_and_proves_nothing_changed() -> None:
     assert site.calls[:4] == [
         "session.start_session",
         "verification.verify_customer",
-        "verification.read_verification_token",
+        "verification.list_test_messages",
         "verification.complete_verification",
     ]
 

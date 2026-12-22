@@ -65,7 +65,7 @@ METHOD_RULES: dict[str, MethodRule] = {
     "session.start_session": MethodRule(keyed=True, session_header=False),
     "session.end_session": MethodRule(keyed=False),
     "verification.verify_customer": MethodRule(keyed=False),
-    "verification.read_verification_token": MethodRule(keyed=False, session_header=False),
+    "verification.list_test_messages": MethodRule(keyed=False, session_header=False),
     "verification.complete_verification": MethodRule(keyed=True, session_header=False),
     "ticket.create_ticket": MethodRule(keyed=True),
 }

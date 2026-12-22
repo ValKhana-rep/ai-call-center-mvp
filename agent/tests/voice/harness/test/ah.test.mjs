@@ -10,7 +10,7 @@ import { loadScenario } from "../lib/scenario.mjs";
 import { checkAhBinding, hasMidClausePauseClip } from "../lib/ah-scenario.mjs";
 import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, parseTokenReply } from "../lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey, RUN_RE } from "../lib/admission.mjs";
-import { WREN, DESK, WREN_PROVISIONAL, WREN_LISTENING_COPY, agentStateOf, matchHistory, voiceActiveInWindow, wrongCode } from "../lib/panels.mjs";
+import { WREN, DESK, WREN_LISTENING_COPY, agentStateOf, matchHistory, voiceActiveInWindow, wrongCode } from "../lib/panels.mjs";
 import { buildRoundManifest, writeManifestAtomic } from "../lib/round-manifest.mjs";
 import {
   ALL_AH_CLIPS, AH_LINES, ANCHORS, assertAnchorText, assertClipShape, composeWithPause, makePlaceholderWav, pcmOf,
@@ -249,12 +249,11 @@ describe("pure panel helpers", () => {
     assert.equal(wrongCode("000001"), "000002");
   });
 
-  test("T-A11 every WREN and DESK testid is in dom-contract.md; provisional ids are not", () => {
+  test("T-A11 every WREN and DESK testid is in dom-contract.md", () => {
     const md = readFileSync(CONTRACT_MD, "utf8");
     for (const id of [...Object.values(WREN), ...Object.values(DESK)]) {
       assert.ok(md.includes(id), `missing from dom-contract.md: ${id}`);
     }
-    for (const id of Object.values(WREN_PROVISIONAL)) assert.ok(!md.includes(id), `provisional id must not be in the contract: ${id}`);
   });
 
   test("T-A12 every DESK testid appears in the Desk panel script (needs S2-2)", () => {
