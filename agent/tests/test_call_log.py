@@ -1,364 +1,315 @@
-"""R9 item 7: `calls.log_call` at session end (CALL-01; `call-01-log-call` api/calls.py, docs/12
-"CALL-01"). One call log per session, written by the trusted runtime before `end_session` on every
-termination path, never blocking `end_session`; the fake enforces the server's gates."""
+"""S1-4c PR C: `calls.start_call_log` at connect and `calls.end_call_log` at the true end
+(call-logs.md sections 3-4, contract ``acc-receptionist/1``). The receptionist writes its call log
+through :class:`receptionist.call_log.CallLogWriter`; `calls.log_call` is never sent. The fake
+enforces the server's gates for the two new methods (``tests/contract_fake.py``)."""
 
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime, timedelta
+import asyncio
+from datetime import timedelta
 from typing import Any
 
-import httpx2
 import pytest
 
+from receptionist.call_log import CallLogNotConfirmed, CallLogWriter
 from receptionist.config import ApiCredential
-from receptionist.contract import CallOutcome
-from receptionist.frappe_client import FrappeClient, SessionContext
+from receptionist.contract import PUBLISHED_METHODS, CallOutcome
 from receptionist.session_runtime import SessionEvidence
-from receptionist.tools import KeyLedger, create_ticket, escalate, search_kb
-from tests.conftest import BASE_URL
+from receptionist.tools import KeyLedger, create_ticket, search_kb
 from tests.contract_fake import FakeSite, FakeTicket
-from tests.session_support import END, KB, LOG, START, Call, open_call
+from tests.session_support import END, Call, open_call
 
-TRUSTED_AUTH = "token MARKER-trusted-runtime-key:"
-
-
-def log_requests(site: FakeSite) -> list[dict[str, Any]]:
-    return [r.params for r in site.requests if r.path == LOG]
+START_LOG = "/api/method/ai_call_center.api.calls.start_call_log"
+END_LOG = "/api/method/ai_call_center.api.calls.end_call_log"
+REF = "room-synthetic-0001"
+END_REASONS = (
+    ("guest_hangup", "Completed"),
+    ("staff_hangup", "Completed"),
+    ("max_duration", "Completed"),
+    ("guest_lost", "Failed"),
+    ("recovery_failed", "Failed"),
+    ("floor_unverifiable", "Failed"),
+)
 
 
 def paths(site: FakeSite) -> list[str]:
     return [r.path for r in site.requests]
 
 
-def log_ops(site: FakeSite) -> list[Any]:
-    return [op for identity, op in site.journal.items() if identity[2] == "calls.log_call"]
+def requests_to(site: FakeSite, path: str) -> list[Any]:
+    return [r for r in site.requests if r.path == path]
 
 
-def verify_session(call: Call, site: FakeSite, contact: str = "CONT-SYN-0001") -> None:
-    """Mark the runtime's session verified on the fake (as `complete_verification` would)."""
-    state = site.session_by_name(call.runtime.session_id or "")
-    assert state is not None
-    state.contact, state.verified, state.state = contact, True, "verified"
-    state.verification_expires_at = site.now + timedelta(minutes=30)
-    # The tool layer checks verification against the wall clock (tools.escalate).
-    call.client.session.set(
-        call.client.session.token, verified_until=datetime.now(UTC) + timedelta(minutes=30)
+def writer_for(
+    call: Call,
+    site: FakeSite,
+    *,
+    reason: str | None = None,
+    staff_user: str | None = None,
+    audit: Any = None,
+) -> CallLogWriter:
+    return CallLogWriter(
+        call.trusted,
+        call.runtime,
+        call_key=REF,
+        clock=lambda: site.now,
+        audit=audit or (lambda name: None),
+        end_reason=lambda: reason,
+        staff_user=lambda: staff_user,
     )
 
 
-def log_params(site: FakeSite, overrides: dict[str, str] | None = None) -> dict[str, str]:
-    params = {
-        "direction": "inbound",
-        "started_at": site.now.isoformat(),
-        "ended_at": site.now.isoformat(),
-        "summary": "Synthetic summary.",
-        "outcome": "unknown",
-    }
-    params.update(overrides or {})
-    return params
+async def settle_tasks() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
 
 
-# --- termination paths ---------------------------------------------------------------------------
+# --- start: at connect, off the serial queue ----------------------------------------------------
 
 
-async def test_normal_end_logs_the_call_then_ends_the_session(
+async def test_start_key_is_start_dash_external_ref(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
-        started = site.now
+        writer_for(call, site).start()
+        await settle_tasks()
+    (request,) = requests_to(site, START_LOG)
+    assert request.headers["idempotency-key"] == f"start-{REF}"
+    assert request.params == {"direction": "inbound", "started_at": site.now.isoformat()}
+    assert site.call_logs  # the server created the rows at connect
+
+
+async def test_start_runs_off_the_serial_queue(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    gate = asyncio.Event()
+
+    async with open_call(site, credential, trusted_credential) as call:
+        real_call = call.trusted.call
+
+        async def stalled(method: str, *args: Any, **kwargs: Any) -> CallOutcome:
+            if method == "calls.start_call_log":
+                await gate.wait()
+            return await real_call(method, *args, **kwargs)
+
+        call.trusted.call = stalled  # type: ignore[method-assign]
+        writer = writer_for(call, site)
+        writer.start()  # returns at once: the write is a tracked task
+        await settle_tasks()
+        assert requests_to(site, START_LOG) == []  # still stalled, nothing blocked
+        gate.set()
+        await settle_tasks()
+    assert len(requests_to(site, START_LOG)) == 1
+
+
+async def test_start_skipped_without_active_session(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential, start=False) as call:
+        writer_for(call, site).start()
+        await settle_tasks()
+    assert requests_to(site, START_LOG) == []
+
+
+# --- end: the true end, once, with the same outcome as end_session ------------------------------
+
+
+async def test_never_connected_sends_no_end(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        await writer_for(call, site, reason="guest_hangup").end(disconnected=True)
+    assert requests_to(site, END_LOG) == []
+
+
+@pytest.mark.parametrize(("reason", "status"), END_REASONS)
+async def test_end_status_by_end_reason(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    reason: str,
+    status: str,
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason=reason)
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    (request,) = requests_to(site, END_LOG)
+    assert request.params["status"] == status
+    assert request.headers["idempotency-key"] == f"end-{REF}"
+
+
+async def test_end_without_reached_ended_state_is_failed(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason=None)
+        writer.start()
+        await settle_tasks()
+        await writer.end_at_shutdown()
+    (request,) = requests_to(site, END_LOG)
+    assert request.params["status"] == "Failed"
+
+
+async def test_end_body_identical_across_retries(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        real_call = call.trusted.call
+        seen: list[tuple[str, dict[str, Any]]] = []
+        lost = {"once": True}
+
+        async def uncertain_once(method: str, params: Any = None, **kwargs: Any) -> CallOutcome:
+            if method == "calls.end_call_log":
+                seen.append((kwargs["idempotency_key"], dict(params)))
+                if lost["once"]:
+                    lost["once"] = False
+                    return CallOutcome(method=method, status="unknown", retryable=True)
+            return await real_call(method, params, **kwargs)
+
+        call.trusted.call = uncertain_once  # type: ignore[method-assign]
+        with pytest.raises(CallLogNotConfirmed):
+            await writer.end(disconnected=False)
+        site.now += timedelta(seconds=5)
+        await writer.end(disconnected=False)  # the finalizer's retry
+    assert [key for key, _ in seen] == [f"end-{REF}", f"end-{REF}"]
+    assert seen[0][1] == seen[1][1]  # built once: the retry sends the same body
+
+
+async def test_end_outcome_equals_end_session_outcome(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
         await search_kb(call.client, "opening hours")
-        site.now += timedelta(minutes=3)
+        await writer.end(disconnected=False)
         assert await call.runtime.close() == "resolved_by_ai"
-    assert paths(site) == [START, KB, LOG, END]
-    log_request = next(r for r in site.requests if r.path == LOG)
-    assert log_request.headers["authorization"].startswith(TRUSTED_AUTH)
-    assert log_request.headers["x-ai-session"] == site.issued_tokens[-1]
-    assert log_request.headers["idempotency-key"]
-    assert log_request.params == {
-        "direction": "inbound",
-        "started_at": started.isoformat(),
-        "ended_at": (started + timedelta(minutes=3)).isoformat(),
-        "summary": (
-            "AI receptionist call (structured summary, no transcript). Outcome: resolved_by_ai. "
-            "Ended by: call close. Caller verified: no. Handoff: none. Tickets: 0. "
-            "Requests: kb.search_kb ok x1."
-        ),
-        "outcome": "resolved_by_ai",
-    }
-    (log,) = site.call_logs.values()
-    assert (log.call_log_id, log.principal, log.ticket_id) == (
-        "AI-CALL-AIS-0001",
-        "ai-trusted-runtime",
-        None,
-    )
-    assert call.runtime.call_log is not None and call.runtime.call_log.status == "committed"
-    state = site.session_by_name("AIS-0001")
-    assert state is not None and (state.state, state.outcome) == ("ended", "resolved_by_ai")
+    (end_request,) = requests_to(site, END_LOG)
+    (session_end,) = requests_to(site, END)
+    assert end_request.params["outcome"] == session_end.params["outcome"] == "resolved_by_ai"
+    assert paths(site).index(END_LOG) < paths(site).index(END)  # the log first
 
 
-async def test_caller_disconnect_logs_an_abandoned_call(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        assert await call.runtime.close(disconnected=True) == "abandoned"
-    assert paths(site) == [START, LOG, END]
-    (params,) = log_requests(site)
-    assert params["outcome"] == "abandoned"
-    assert "Ended by: caller disconnect." in params["summary"]
-    assert "Requests: none." in params["summary"]
-
-
-async def test_completed_handoff_links_the_ticket_created_in_this_session(
+async def test_ticket_out_of_scope_retries_same_key_without_ticket(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
         ledger = KeyLedger()
         await create_ticket(call.client, ledger, "faq", "Synthetic issue", "Synthetic summary")
-        await escalate(call.client, ledger, "warm_transfer", "Caller asked for a person")
-        assert await call.runtime.close(disconnected=True) == "escalated"
-    (params,) = log_requests(site)
-    assert params["ticket_id"] == "HD-00002"  # the most recent ticket of this session
-    assert params["outcome"] == "escalated"
-    assert "Handoff: requested. Tickets: 2." in params["summary"]
-    assert "HD-0000" not in params["summary"]  # identifiers travel in fields, never the summary
+        # An escalated ticket of an earlier session is out of scope for this one.
+        site.tickets.append(FakeTicket(ticket_id="HD-OTHER", session="AIS-OTHER"))
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        call.runtime.evidence.tickets.append("HD-OTHER")
+        await writer.end(disconnected=False)
+    first, second = requests_to(site, END_LOG)
+    assert first.params["ticket_id"] == "HD-OTHER"
+    assert "ticket_id" not in second.params
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"] == f"end-{REF}"
     (log,) = site.call_logs.values()
-    assert log.ticket_id == "HD-00002"
-    assert paths(site)[-2:] == [LOG, END]
+    assert log.ticket_id is None and log.outcome
 
 
-async def test_error_and_timeout_outcomes_are_logged_as_unknown(
+async def test_staff_user_only_from_committed_completion(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
-        # Both attempts lose the response: the ticket write stays open (`unknown`).
-        site.fail_after.extend([httpx2.ReadTimeout("lost"), httpx2.ReadTimeout("lost")])
-        await create_ticket(call.client, KeyLedger(), "faq", "Synthetic issue", "Synthetic")
-        assert await call.runtime.close() == "unknown"
-    (params,) = log_requests(site)
-    assert params["outcome"] == "unknown"
-    assert "ticket.create_ticket unknown x1" in params["summary"]
-    assert "ticket_id" not in params  # no ticket ID was ever confirmed
-    assert paths(site)[-2:] == [LOG, END]
+        writer = writer_for(call, site, reason="guest_hangup", staff_user=None)
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    (request,) = requests_to(site, END_LOG)
+    assert "staff_user" not in request.params
 
 
-async def test_server_ended_session_sends_neither_log_nor_end(
+async def test_unverified_summary_has_no_contact_or_ids(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with open_call(site, credential, trusted_credential) as call:
-        site.now += timedelta(minutes=15)  # idle: the server expires the session
-        await search_kb(call.client, "parking")
-        assert call.client.session.ended
-        await call.runtime.close(disconnected=True)
-        assert call.runtime.call_log is None
-    # The server would refuse both (401 session_expired); nothing is sent after the expiry.
-    assert paths(site) == [START, KB]
-    assert site.call_logs == {}
-
-
-async def test_failed_start_sends_neither_log_nor_end(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    site.method_errors["ai_call_center.api.session.start_session"] = "forbidden"
-    async with open_call(site, credential, trusted_credential, start=False) as call:
-        assert await call.runtime.start() is False
-        await call.runtime.close(disconnected=True)
-    assert paths(site) == [START]
-
-
-async def test_close_is_idempotent_and_logs_exactly_once(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        await call.runtime.close()
-        await call.runtime.close(disconnected=True)
-    assert paths(site) == [START, LOG, END]
-    assert len(site.call_logs) == 1
-
-
-# --- failure isolation ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("code", ["internal_error", "policy_refused", "forbidden", "unavailable"])
-async def test_a_refused_or_failed_log_never_prevents_end_session(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential, code: str
-) -> None:
-    site.method_errors["ai_call_center.api.calls.log_call"] = code
-    async with open_call(site, credential, trusted_credential) as call:
-        assert await call.runtime.close() == "unknown"
-        assert call.runtime.call_log is not None and call.runtime.call_log.code == code
-    assert paths(site)[-1] == END and LOG in paths(site)
-    state = site.session_by_name("AIS-0001")
-    assert state is not None and state.state == "ended"
-
-
-async def test_a_log_transport_failure_never_prevents_end_session(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        # Both keyed attempts of log_call (MAX_ATTEMPTS_KEYED) fail before reaching the server.
-        site.fail_before.extend([httpx2.ConnectError("down")] * 2)
-        await call.runtime.close()
-        assert call.runtime.call_log is not None
-        assert call.runtime.call_log.status in ("failed", "unknown")
-    state = site.session_by_name("AIS-0001")
-    assert state is not None and state.state == "ended"
-    assert site.call_logs == {}
-
-
-async def test_an_exception_while_logging_never_prevents_end_session(
-    site: FakeSite,
-    credential: ApiCredential,
-    trusted_credential: ApiCredential,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def broken(self: SessionEvidence, *args: object, **kwargs: object) -> str:
-        raise RuntimeError("synthetic summary failure")
-
-    monkeypatch.setattr(SessionEvidence, "summary", broken)
-    async with open_call(site, credential, trusted_credential) as call:
-        assert await call.runtime.close() == "unknown"
-        assert call.runtime.state == "ended" and call.client.session.ended
-    assert paths(site) == [START, END]
-
-
-# --- replay semantics and the server gates -------------------------------------------------------
-
-
-async def test_lost_log_response_is_replayed_with_the_same_key(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        site.fail_after.append(httpx2.ReadError("synthetic lost response"))
-        await call.runtime.close()
-        assert call.runtime.call_log is not None
-        assert call.runtime.call_log.status == "committed"
-    logs = [r for r in site.requests if r.path == LOG]
-    assert len(logs) == 2 and len({r.headers["idempotency-key"] for r in logs}) == 1
-    assert len(site.call_logs) == 1 and len(log_ops(site)) == 1
-    assert paths(site)[-1] == END
-
-
-async def test_one_call_log_per_session_replay_and_conflict(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        params = log_params(site)
-        first = await call.trusted.call("calls.log_call", params, idempotency_key="k-log")
-        again = await call.trusted.call("calls.log_call", params, idempotency_key="k-log")
-        assert first.status == again.status == "committed"
-        assert again.operation_id == first.operation_id
-        assert again.data == first.data == {"call_log_id": "AI-CALL-AIS-0001"}
-        changed = await call.trusted.call(
-            "calls.log_call", {**params, "outcome": "abandoned"}, idempotency_key="k-log"
-        )
-        assert (changed.http_status, changed.code) == (409, "idempotency_conflict")
-        second = await call.trusted.call("calls.log_call", params, idempotency_key="k-log-2")
-        assert (second.http_status, second.code) == (403, "policy_refused")  # already logged
-        # The runtime close then meets `call_already_logged` and still ends the session.
-        await call.runtime.close()
-    assert len(site.call_logs) == 1
-    assert ("calls.log_call", "call_already_logged") in site.denials
-    assert paths(site)[-1] == END
-
-
-async def test_ended_session_replay_is_refused_without_a_result(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        token = call.client.session.token
-        await call.runtime.close()
-    key = next(r.headers["idempotency-key"] for r in site.requests if r.path == LOG)
-    params = log_requests(site)[0]
-    async with FrappeClient(
-        BASE_URL, trusted_credential, session=SessionContext(token), transport=site.transport()
-    ) as trusted:
-        replay = await trusted.call("calls.log_call", params, idempotency_key=key)
-    assert (replay.http_status, replay.code, replay.operation_id) == (401, "session_expired", None)
-    assert replay.data == {}
-
-
-async def test_ticket_of_another_session_is_refused_like_a_missing_one(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    site.tickets.append(FakeTicket("HD-00001", "faq", "i", "s", "Low", None, session="AIS-9999"))
-    async with open_call(site, credential, trusted_credential) as call:
-        answers = []
-        for ticket_id in ("HD-00001", "HD-09999"):
-            outcome = await call.trusted.call(
-                "calls.log_call",
-                log_params(site, {"ticket_id": ticket_id}),
-                idempotency_key=ticket_id,
-            )
-            answers.append((outcome.http_status, outcome.status, outcome.code))
-        assert answers == [(403, "rejected", "policy_refused")] * 2
-    assert log_ops(site) == []
-    assert site.denials.count(("calls.log_call", "ticket_out_of_scope")) == 2
-
-
-async def test_out_of_scope_ticket_falls_back_to_a_log_without_a_ticket(
-    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
-) -> None:
-    # Escalating the caller's ticket from an earlier session: its ID is not a ticket of this
-    # session, so the server refuses it in the call log; the runtime logs without a ticket.
-    site.tickets.append(
-        FakeTicket("HD-00001", "faq", "i", "s", "Low", "CONT-SYN-0001", session="AIS-EARLIER")
-    )
-    async with open_call(site, credential, trusted_credential) as call:
-        verify_session(call, site)
-        result = json.loads(
-            await escalate(call.client, KeyLedger(), "callback", "About my ticket", "HD-00001")
-        )
-        assert result["status"] == "committed"
-        assert await call.runtime.close() == "escalated"
-    first, second = log_requests(site)
-    assert first["ticket_id"] == "HD-00001" and "ticket_id" not in second
-    keys = [r.headers["idempotency-key"] for r in site.requests if r.path == LOG]
-    assert keys[0] != keys[1]
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+    (request,) = requests_to(site, END_LOG)
+    assert set(request.params) == {
+        "started_at",
+        "ended_at",
+        "status",
+        "outcome",
+        "summary",
+    }  # no contact, no receiver, no ticket on an unverified call
+    assert "CONT-" not in request.params["summary"]
     (log,) = site.call_logs.values()
-    assert log.ticket_id is None and log.contact == "CONT-SYN-0001"
-    assert ("calls.log_call", "ticket_out_of_scope") in site.denials
-    assert paths(site)[-1] == END
+    assert log.contact is None
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"transcript": "synthetic"},
-        {"contact": "CONT-SYN-0002"},
-        {"recording_url": "https://example.test/r"},
-        {"session_token": "x"},
-        {"direction": "sideways"},
-        {"outcome": "great"},
-        {"summary": "x" * 2001},
-        {"started_at": "2026-12-01T10:00:00"},  # no offset
-        {"ended_at": "2026-12-01T09:00:00-05:00"},  # before started_at
-        {"ended_at": "2026-12-01T10:06:00-05:00"},  # more than 300 s in the future
-    ],
-)
-async def test_fake_rejects_invalid_log_requests_like_the_server(
-    site: FakeSite,
-    credential: ApiCredential,
-    trusted_credential: ApiCredential,
-    overrides: dict[str, str],
-) -> None:
-    async with open_call(site, credential, trusted_credential) as call:
-        times = {"started_at": "2026-12-01T09:30:00-05:00", "ended_at": "2026-12-01T10:00:00-05:00"}
-        params = log_params(site, {**times, **overrides})
-        outcome = await call.trusted.call("calls.log_call", params, idempotency_key="k-bad")
-        assert (outcome.http_status, outcome.code) == (400, "invalid_request")
-    assert site.call_logs == {}
-
-
-async def test_conversational_credential_never_authorizes_log_call(
+async def test_shutdown_without_finalization_ends_once(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
-    # Owner decision C-09 / 2026-12-01: `AI Receptionist` with a valid bound session -> 403
-    # `forbidden` (`role_missing`); no call log, no journal row.
     async with open_call(site, credential, trusted_credential) as call:
-        outcome = await call.client.call("calls.log_call", log_params(site))
-        assert (outcome.http_status, outcome.code) == (403, "forbidden")
-    assert site.call_logs == {} and log_ops(site) == []
+        writer = writer_for(call, site, reason="max_duration")
+        writer.start()
+        await settle_tasks()
+        await writer.end_at_shutdown()
+        await writer.end_at_shutdown()  # the second call is a no-op
+    assert len(requests_to(site, END_LOG)) == 1
+    assert requests_to(site, END_LOG)[0].params["status"] == "Completed"
+
+
+def test_log_call_is_retired_from_the_contract() -> None:
+    assert "calls.log_call" not in PUBLISHED_METHODS
+    assert "calls.start_call_log" in PUBLISHED_METHODS
+    assert "calls.end_call_log" in PUBLISHED_METHODS
+
+
+async def test_server_refuses_a_second_start_as_call_already_logged(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer_for(call, site).start()
+        await settle_tasks()
+        outcome = await call.trusted.call(
+            "calls.start_call_log",
+            {"direction": "inbound", "started_at": site.now.isoformat()},
+            idempotency_key=f"start-{REF}-again",
+        )
+    assert outcome.code == "policy_refused"
+    assert ("calls.start_call_log", "call_already_logged") in site.denials
+
+
+async def test_server_refuses_an_end_after_end_as_call_already_ended(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup")
+        writer.start()
+        await settle_tasks()
+        await writer.end(disconnected=False)
+        outcome = await call.trusted.call(
+            "calls.end_call_log",
+            {
+                "started_at": site.now.isoformat(),
+                "ended_at": site.now.isoformat(),
+                "status": "Completed",
+                "outcome": "unknown",
+                "summary": "Synthetic.",
+            },
+            idempotency_key=f"end-{REF}-again",
+        )
+    assert outcome.code == "policy_refused"
+    assert ("calls.end_call_log", "call_already_ended") in site.denials
+
+
+def test_summary_builder_needs_no_log_call_fields() -> None:
+    # The summary text is built from structured evidence only; the writer reuses it unchanged.
+    assert SessionEvidence().summary("unknown", disconnected=False).startswith("AI receptionist")
 
 
 def test_summary_is_built_from_structured_evidence_only() -> None:
