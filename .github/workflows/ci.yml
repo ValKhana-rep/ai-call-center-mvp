@@ -5,6 +5,11 @@ on:
     branches: [main]
   push:
     branches: [main]
+    # Only the two cache keys (pip/yarn on deploy/pins.json, uv on agent/uv.lock). Caches from
+    # merge_group runs are not visible to PRs, so main still needs a run when they change.
+    paths:
+      - deploy/pins.json
+      - agent/uv.lock
   merge_group:
     types: [checks_requested]
 
@@ -418,8 +423,9 @@ jobs:
           python3 "${GITHUB_WORKSPACE}/scripts/ci_frappe_shards.py" run --shard "${SHARD_INDEX}" --site "${TEST_SITE}" --bench-dir ~/frappe-bench --log /tmp/frappe-tests-1.log
           python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-1.log --min-tests-file /tmp/frappe-shard/min_tests.txt
 
-      # Pass 2 and the residue check skip pull_request runs only; merge_group (merge queue) and push
-      # to main still run them, so every change is checked for re-runnability before it lands.
+      # Pass 2 and the residue check skip pull_request runs only. merge_group (merge queue) always
+      # runs them; push to main runs them only when a pin or lock file changes (the push paths
+      # filter in `on:`), so every change is checked for re-runnability before it lands.
       - name: Run ai_call_center tests for this shard (second run, same site - re-runnability)
         if: github.event_name != 'pull_request'
         run: |
