@@ -670,8 +670,12 @@ The entrypoint (`receptionist_session`) binds the room to a claimed reservation 
 | `frappe.session_keepalive` | replay `call.requested` (same seq and data) |
 | `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
 | `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
+| `frappe.call_live_set` | S1-4c: after the T10 metadata epoch is confirmed (2 s, else audit only), `calls.set_call_live` with key `live-<call_key>-<n>-on`, retried with the same key; a tracked task, never blocks the queue |
+| `frappe.call_live_clear` | S1-4c, finalization only: `calls.set_call_live` with `live-<call_key>-<n>-off` for each activated escalation; raises only while unsettled, so the finalizer retries |
 
-Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
+The escalation map (`EscalationMap`, one per call) holds each committed warm transfer's ticket and the server's escalation number `n`, filled from the trusted `ticket.escalate` result only. Its `n` is not the machine's own count.
+
+Not registered, so the adapter audits `effect.unhandled`. The S1-4c later slices add `frappe.mark_unanswered*`, `frappe.renotify` and `frappe.reset_after_recovery:*` (notifications and recovery), the call-log effects `frappe.call_log_start`/`end` (S1-7), and the `cap.*` route (S1-6). Their server rows are published now (`call_notify.*`, `handoff.reset_after_recovery`, `calls.start_call_log`, `calls.end_call_log`), with handlers that wait for those slices.
 
 Stated limitations of this wiring (L-n):
 
