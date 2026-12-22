@@ -365,13 +365,9 @@ def test_image_bakes_nltk_data_and_procps_for_helpdesk_offline() -> None:
     # at pinned, checksum-verified versions, and bakes procps so that `ps` exists for flow-server.
     data = pins.load()
     assert pins.get_value(data, "image.nltk_data_commit") == NLTK_COMMIT
-    assert pins.get_value(data, "image.nltk_data_sha256_brown") == NLTK_SHA256["NLTK_SHA256_BROWN"]
-    assert pins.get_value(data, "image.nltk_data_sha256_punkt_tab") == (
-        NLTK_SHA256["NLTK_SHA256_PUNKT_TAB"]
-    )
-    assert pins.get_value(data, "image.nltk_data_sha256_averaged_perceptron_tagger_eng") == (
-        NLTK_SHA256["NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG"]
-    )
+    for name in ("brown", "punkt_tab", "averaged_perceptron_tagger_eng"):
+        expected = NLTK_SHA256[f"NLTK_SHA256_{name.upper()}"]
+        assert pins.get_value(data, f"image.nltk_data_sha256_{name}") == expected
 
     containerfile = CONTAINERFILE.read_text(encoding="utf-8")
     assert re.search(r"\bprocps\b", containerfile)
