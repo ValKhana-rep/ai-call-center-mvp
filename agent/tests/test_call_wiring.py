@@ -203,19 +203,6 @@ async def _no_op(name: str) -> None:
     return None
 
 
-class _NoCallLog:
-    """A call log writer that records nothing (the call-log effects are tested in test_call_log)."""
-
-    def start(self) -> None:
-        return None
-
-    async def end(self, *, disconnected: bool) -> None:
-        return None
-
-    async def end_at_shutdown(self, *, disconnected: bool) -> None:
-        return None
-
-
 def _effects(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "hold": SimpleNamespace(hold=lambda: None, release=lambda: None),
@@ -232,7 +219,6 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
         "transcript": None,
-        "call_log": _NoCallLog(),
         "trusted": None,
         "escalations": EscalationMap(),
     }
