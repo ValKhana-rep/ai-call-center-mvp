@@ -411,3 +411,35 @@ class TestStaffTreatment(BookingToolsTestCase):
 				ok, value = self.staff_save(first, **values)
 				self.assertTrue(ok, value)
 				self.assertEqual(self.assigned(first), [x])
+
+	def closed_on_x(self, start: datetime.datetime) -> str:
+		"""A 90-minute staff booking on the first pool agent, then closed (it keeps its assignee)."""
+		name = self.staff_row(start, LONG, "reopened")
+		self.assign(name, POOL[0])
+		ok, value = self.staff_save(name, status="Closed")
+		self.assertTrue(ok, value)
+		return name
+
+	def test_reopening_a_booking_into_an_overlap_reassigns_it(self) -> None:
+		x, y = POOL[:2]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		reopened = self.closed_on_x(base)
+		other = self.staff_row(base + minutes(60), None, "other")
+		self.assign(other, x)
+		ok, value = self.staff_save(reopened, status="Open")
+		self.assertTrue(ok, value)
+		self.assertEqual((self.assigned(reopened), self.assigned(other)), ([y], [x]))
+		self.assertEqual(self.todos(reopened, "Open"), {y})
+		self.assertIn(x, self.todos(reopened, "Cancelled"))
+
+	def test_reopening_a_booking_without_an_overlap_keeps_its_agent(self) -> None:
+		x = POOL[0]
+		set_pool(POOL[:2])
+		base = next(self.slots)
+		reopened = self.closed_on_x(base)
+		self.assign(self.staff_row(base + minutes(120), None, "other"), x)
+		ok, value = self.staff_save(reopened, status="Open")
+		self.assertTrue(ok, value)
+		self.assertEqual(self.assigned(reopened), [x])
+		self.assertEqual(self.todos(reopened, "Open"), {x})
