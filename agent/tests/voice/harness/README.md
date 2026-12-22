@@ -1,6 +1,11 @@
 # Autonomous voice harness (Phase 1 prep)
 
-Drives the existing `agent/demo/caller.html` in Chromium with fixed WAV utterances, so the real
+**S2-10: the legacy caller page is retired.** `agent/demo/caller.html` no longer exists, and the harness
+refuses every run that is not `ui: wren` (offline included, with the retired-page message; live runs keep the
+call-token message). Only the `ui: wren` calls started from the call chip run. The legacy `call1`-`call8`
+scenarios and the WAV set remain in the repository until the S2-10b cleanup; `--check-only` still works for them.
+
+The description below is the legacy page's, kept for history. It used to drive the page in Chromium with fixed WAV utterances, so the real
 receptionist can be exercised without a person speaking. Synthetic data only. Prep only in this
 change: no live call has been made with it.
 
@@ -36,7 +41,7 @@ it runs no worker, tests or builds.
 | Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
-| Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
+| Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in the legacy `caller.html`, retired in S2-10), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
 | Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB by `hub-snapshot`, a read-only database read; the harness holds no record credential and runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
@@ -162,7 +167,7 @@ node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH on
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
 node run-call.mjs --check-only --scenario scenarios/call1.yaml
-node run-call.mjs --offline --scenario scenarios/call1.yaml   # no connect, no reservation; out-offline/
+node run-call.mjs --offline --scenario scenarios/call1.yaml   # S2-10: refused (legacy page retired); only ui: wren runs offline
 # LIVE: one call. Every value is an absolute path; none has a default. The Hub writes the pre-run
 # snapshot just before the call; ACC_WORKER_LOG is the worker log the stop rule watches.
 export ACC_VOICE_CALL_COUNTER="<abs path to the existing campaign ledger>"

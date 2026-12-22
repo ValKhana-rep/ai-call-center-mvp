@@ -3,10 +3,10 @@ the worker endpoint and says only what it can know.
 
 Hermetic: no browser and no network. The page's route and request body are read from ``staff.js``
 and driven through the real endpoint logic (contract fake behind it), so a renamed route or field
-fails here. The page is also checked for the demo's safety rules (the same as the caller page): a
-version-pinned CDN script with the caller page's SRI, no HTML sinks or eval, no browser storage or
-URL-borne token, no console logging and nothing that looks like a credential, plus honesty: it is
-labelled synthetic, is not a console, and never claims a completed handoff.
+fails here. The page is also checked for the demo's safety rules: a version-pinned CDN script with a
+literal SRI digest, no HTML sinks or eval, no browser storage or URL-borne token, no console logging
+and nothing that looks like a credential, plus honesty: it is labelled synthetic, is not a console,
+and never claims a completed handoff.
 """
 
 from __future__ import annotations
@@ -22,15 +22,47 @@ from receptionist.handoff_endpoint import ROUTE, HandoffEndpoint
 from receptionist.secrets import Secret
 from tests.contract_fake import FakeSite
 from tests.handoff_support import STAFF_USER, handoff_call, request_grant
-from tests.test_caller_page import CDN, FORBIDDEN, SECRET_PATTERNS
 
 AGENT_DIR = Path(__file__).resolve().parents[1]
 DEMO = AGENT_DIR / "demo"
 HTML = (DEMO / "staff.html").read_text(encoding="utf-8")
 JS = (DEMO / "staff.js").read_text(encoding="utf-8")
-CALLER_HTML = (DEMO / "caller.html").read_text(encoding="utf-8")
 README = (AGENT_DIR / "README.md").read_text(encoding="utf-8")
 ORIGIN = "http://127.0.0.1:5173"
+
+CDN = re.compile(
+    r'<script src="(https://cdn\.jsdelivr\.net/npm/livekit-client@(\d+\.\d+\.\d+)'
+    r'/dist/livekit-client\.umd\.js)"\s+integrity="(sha384-[A-Za-z0-9+/]{64})"\s+'
+    r'crossorigin="anonymous"></script>'
+)
+PINNED_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
+PINNED_SRI = "sha384-GpoGEkJlx2sLomFuCCD/fOOaQojhrcwfW03ncXAYsWGWrC3G72awbt2c21WDrOvH"
+
+FORBIDDEN = (
+    "innerHTML",
+    "outerHTML",
+    "insertAdjacentHTML",
+    "document.write",
+    "eval(",
+    "new Function",
+    "localStorage",
+    "sessionStorage",
+    "indexedDB",
+    "document.cookie",
+    "console.",
+    "location.search",
+    "location.hash",
+    "URLSearchParams",
+    "history.",
+    "postMessage",
+)
+
+SECRET_PATTERNS = (
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),  # JWT (an access token)
+    re.compile(r"\bAPI[A-Za-z0-9]{8,}\b"),  # LiveKit API key shape
+    re.compile(r"[A-Za-z0-9]{32,}"),  # long opaque value (LiveKit API secret shape)
+    re.compile(r"(?i)(api[_-]?secret|api[_-]?key)\s*[:=]"),
+)
 
 
 def page_route() -> str:
@@ -79,12 +111,12 @@ async def test_page_requests_drive_the_real_endpoint_and_every_reply_field_is_re
             assert f".{field}" in JS and field in payload, field
 
 
-def test_cdn_script_is_the_caller_pages_pinned_version_with_the_same_sri() -> None:
+def test_cdn_script_is_the_pinned_livekit_client_with_its_sri() -> None:
+    # The literal URL, version (2.24.1) and SRI digest the page must load; a bump is a deliberate edit here.
     (cdn,) = CDN.findall(HTML)
-    (caller_cdn,) = CDN.findall(CALLER_HTML)
-    assert cdn == caller_cdn  # same URL, same version (2.24.1), same SRI digest
-    assert f"livekit-client@{cdn[1]}" in README and cdn[1] == "2.24.1"
-    assert re.findall(r'<script src="([^"]+)"', HTML) == [cdn[0], "staff.js"]
+    assert cdn == (PINNED_URL, "2.24.1", PINNED_SRI)
+    assert f"livekit-client@{cdn[1]}" in README
+    assert re.findall(r'<script src="([^"]+)"', HTML) == [PINNED_URL, "staff.js"]
     assert len(re.findall(r"<script\b", HTML)) == 2
     assert not re.search(r"\son[a-z]+\s*=", HTML)
 

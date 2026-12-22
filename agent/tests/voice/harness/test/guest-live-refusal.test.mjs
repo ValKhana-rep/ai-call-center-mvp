@@ -1,18 +1,25 @@
-// S1-3: a live harness run is refused with the call-token message, placed before any folder, clock
-// sample, reservation or token. Hermetic: no process is started against a live system.
+// S1-3 and S2-10: a harness run is refused with the call-token message (live) or the retired-page message
+// (offline), placed before any folder, clock sample, reservation or token. Hermetic: no process is started
+// against a live system.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LIVE_TOKEN_REFUSAL, liveTokenRefusal } from "../lib/guard.mjs";
+import { LEGACY_PAGE_REFUSAL, LIVE_TOKEN_REFUSAL, liveTokenRefusal } from "../lib/guard.mjs";
 
 const HERE = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("a live run is refused with the call-token message", () => {
   assert.equal(liveTokenRefusal({ offline: false }), LIVE_TOKEN_REFUSAL);
   assert.equal(LIVE_TOKEN_REFUSAL, "live tokens come from the worker call-token endpoint");
+});
+
+test("an offline run on a legacy path is refused with the retired-page message", () => {
+  assert.equal(liveTokenRefusal({ offline: true }), LEGACY_PAGE_REFUSAL);
+  assert.equal(liveTokenRefusal({ offline: true }, { wren: false }), LEGACY_PAGE_REFUSAL);
+  assert.equal(LEGACY_PAGE_REFUSAL, "the legacy caller page is retired; only ui: wren calls started from the call chip run");
 });
 
 test("a live run on a legacy path stays refused unless the wren flag is exactly true", () => {
@@ -25,9 +32,9 @@ test("a live ui: wren run is allowed (the site asks the call-token endpoint)", (
   assert.equal(liveTokenRefusal({ offline: false }, { wren: true }), null);
 });
 
-test("an offline run is not refused by this guard", () => {
-  assert.equal(liveTokenRefusal({ offline: true }), null);
+test("an offline ui: wren run is allowed by this guard; an offline legacy run is refused", () => {
   assert.equal(liveTokenRefusal({ offline: true }, { wren: true }), null);
+  assert.equal(liveTokenRefusal({ offline: true }, { wren: false }), LEGACY_PAGE_REFUSAL);
 });
 
 test("run-call.mjs passes the wren flag to the guard", () => {
@@ -44,6 +51,7 @@ test("the offline check path still runs without the live refusal", () => {
   );
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /call-token endpoint/);
+  assert.doesNotMatch(result.stderr, /legacy caller page is retired/);
 });
 
 test("the ui: wren path never deletes the room with lk (it loads no LiveKit API key)", () => {
