@@ -1,0 +1,147 @@
+"""Shared helpers for the S1-4c G1 callback-details tests (not a test module: no ``test_`` prefix).
+
+The fixtures are a mixin: a test class sets ``self.residue``, ``self.ai``, ``self.runtime`` and ``self.tickets``
+in its ``setUp`` (see ``test_s1_4c_g1_callback_details.py``), then inherits these methods.
+"""
+
+import json
+from typing import Any
+
+import frappe
+
+from ai_call_center import callback_details, sessions
+from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
+from ai_call_center.tests.support import http, unique
+
+TICKET = "HD Ticket"
+HEADER = sessions.SESSION_HEADER
+PATH = "/api/method/ai_call_center.api.ticket."
+SET_DETAILS = "set_callback_details"
+NAME = callback_details.NAME_FIELD
+NUMBER = callback_details.NUMBER_FIELD
+SAVED_AT = callback_details.SAVED_AT_FIELD
+FIELDS = callback_details.FIELDS
+# One canary, made-up data only. The normalised number is what the server stores.
+CANARY_NAME = "Marisol Quillfeather"
+CANARY_NUMBER = "+1 555 010 0777"
+CANARY_NUMBER_STORED = "+15550100777"
+# Every table a canary could be written to, read or emitted into. Searched with the test's start time as the lower
+# bound, so only rows this test created are looked at.
+CANARY_DOCTYPES = (
+	"AI Operation",
+	"AI Operation Event",
+	"AI Action Log",
+	"AI Event Delivery",
+	"Comment",
+	"Version",
+	"Notification Log",
+	"Error Log",
+	"ToDo",
+	"Deleted Document",
+	"Activity Log",
+	"Communication",
+	"Email Queue",
+)
+
+
+def resolved_status() -> str:
+	name = frappe.db.get_value("HD Ticket Status", {"category": "Resolved"}, "name")
+	assert name, "a Resolved HD Ticket Status exists on a Helpdesk site"
+	return str(name)
+
+
+def canary_free(text: str, label: str) -> None:
+	for needle in (CANARY_NAME, "Quillfeather", "15550100777", "0100777"):
+		if needle in text:
+			raise AssertionError(f"{needle!r} found in {label}")
+
+
+def body_text(response: Any) -> str:
+	"""The whole response as text: a JSON body re-serialised, or the raw text (CSV exports)."""
+	if isinstance(response.body, str):
+		return response.body
+	return json.dumps(response.body, default=str, ensure_ascii=False)
+
+
+class CallbackDetailsFixtures:
+	"""Fixtures and HTTP helpers. Needs ``self.residue``, ``self.ai``, ``self.runtime`` and ``self.tickets``."""
+
+	def new_session(self) -> dict[str, str]:
+		"""An anonymous session the trusted runtime starts for the test receptionist (as in handoff tests)."""
+		frappe.set_user(self.runtime.user)
+		try:
+			_doc, credential = sessions.start_session(
+				channel="simulated", external_session_ref=unique("ref"), service_user=self.ai.user
+			)
+			frappe.db.commit()
+		finally:
+			frappe.set_user("Administrator")
+		return {HEADER: credential}
+
+	def escalate(self, session: dict[str, str], request_type: str = "callback") -> str:
+		"""The receptionist requests a callback in ``session``: unlinked ticket, status ``requested``."""
+		response = raw_tool(
+			self.ai,
+			"escalate",
+			{"request_type": request_type, "summary": unique("callback")},
+			session=session,
+		)
+		self.assertEqual(response.status, 200, response.body)
+		name = str(response.message["data"]["ticket_id"])
+		self.tickets.tickets.add(name)
+		return name
+
+	def runtime_call(self, method, body, *, session, keyed=False, key=None, principal=None):
+		headers = {**(principal or self.runtime).auth, **session, **self.residue.correlation("g1")}
+		if keyed:
+			headers["Idempotency-Key"] = key or unique("key")
+		return http("POST", f"{PATH}{method}", headers=headers, json_body=body or {})
+
+	def set_details(
+		self,
+		session: dict[str, str],
+		ticket: str,
+		name: str = CANARY_NAME,
+		number: str = CANARY_NUMBER,
+		*,
+		key: str | None = None,
+	):
+		return self.runtime_call(
+			SET_DETAILS,
+			{"ticket_id": ticket, "name": name, "number": number},
+			session=session,
+			keyed=True,
+			key=key,
+		)
+
+	def row(self, ticket: str):
+		frappe.db.rollback()  # fresh snapshot: the request committed in another connection
+		return frappe.db.get_value(
+			TICKET,
+			ticket,
+			[NAME, NUMBER, SAVED_AT, "ai_callback", "ai_handoff_type", "ai_handoff_status", "status"],
+			as_dict=True,
+		)
+
+	def empty(self, ticket: str) -> bool:
+		row = self.row(ticket)
+		return not (row[NAME] or row[NUMBER] or row[SAVED_AT])
+
+	def saved_by_runtime(self, *, label: str = "saved") -> str:
+		"""A callback ticket with the canary details saved through the method (the normal route)."""
+		session = self.new_session()
+		ticket = self.escalate(session)
+		response = self.set_details(session, ticket, key=unique(label))
+		self.assertEqual(response.status, 200, response.body)
+		return ticket
+
+	def canary_rows_since(self, doctype: str, since: Any) -> list[Any]:
+		frappe.db.rollback()
+		return frappe.get_all(doctype, filters={"creation": [">=", since]}, fields=["*"])
+
+	def assert_no_canary_since(self, since: Any) -> None:
+		for doctype in CANARY_DOCTYPES:
+			rows = self.canary_rows_since(doctype, since)
+			canary_free(
+				json.dumps([{k: str(v) for k, v in row.items()} for row in rows], default=str), doctype
+			)

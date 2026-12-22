@@ -2,7 +2,7 @@
 
 The AI may take both for a requested callback only (``api.ticket.set_callback_details``, runtime role
 ``AI Trusted Runtime``). The values are saved in three ``HD Ticket`` fields (``ticket_setup``:
-``acc_callback_name``, ``acc_callback_number``, ``acc_callback_details_at``; permission level 9) by a direct
+``acc_callback_name``, ``acc_callback_number``, ``acc_callback_details_at``; permission level 8) by a direct
 field write under the ticket row lock, so no ``doc.save`` runs: no Version row, no assignment, mail or ping,
 and no Contact, Customer or Lead lookup.
 
@@ -37,6 +37,10 @@ TICKET = "HD Ticket"
 NAME_FIELD = "acc_callback_name"
 NUMBER_FIELD = "acc_callback_number"
 SAVED_AT_FIELD = "acc_callback_details_at"
+FIELDS = (NAME_FIELD, NUMBER_FIELD, SAVED_AT_FIELD)
+# Permission level of the three fields (HD Ticket). Level 8 is read and written natively only by System Manager,
+# Agent and Agent Manager; the owner-approved deviation from level 9 is recorded in docs/receptionist/contracts.
+LEVEL = 8
 KIND = "ticket.set_callback_details"
 PURGE_ACTION = "ticket.callback_details_purge"
 PURGE_REASON = "retention"
@@ -144,7 +148,7 @@ def purge() -> int:
 		frappe.db.set_value(
 			TICKET,
 			name,
-			{NAME_FIELD: None, NUMBER_FIELD: None, SAVED_AT_FIELD: None},
+			{field: None for field in FIELDS},
 			update_modified=False,
 		)
 	if names:

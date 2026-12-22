@@ -72,34 +72,53 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - Caller: `AI Trusted Runtime` only, with the `X-AI-Session` it started. A conversational principal (`AI Receptionist`,
   `AI Automation`, or the configured receptionist user) is refused even when it also holds the runtime role.
 - Request body: `ticket_id` (1-140), `name`, `number`. Send the values in the body only, with an `Idempotency-Key`
-  header. Nothing in the URL.
+  header (1-128 printable ASCII). Nothing in the URL.
 - `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, `'`, `.`, `-`;
-  no digits, no `@`, no `://`, no `www.`, no dot between two letters (reads as a domain). Refused as `name_invalid`.
+  no digits, no `@`, no `://`, no `www.`, no dot between two letters (reads as a domain). Refused as `invalid_request`
+  (400, reason `name_invalid`).
 - `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
-  normalised form. Refused as `number_invalid`.
+  normalised form. Refused as `invalid_request` (400, reason `number_invalid`).
 - Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
   stored result. The same key with other values is `409 request_mismatch` (journal rule).
 - Refused as `403 policy_refused` (the reason stays on the server, never in the body): `ticket_out_of_scope` (not a
   ticket of this session), `session_verified` (the session was verified at any time), `not_requested_callback`
   (`ai_callback` is not 1, `ai_handoff_type` is not `callback`, or `ai_handoff_status` is not `requested`),
-  `ticket_not_open` (resolved or closed), `callback_details_already_saved` (any earlier committed save on this ticket,
-  in any session, with any values: one save per ticket, ever).
+  `ticket_not_open` (resolved or closed), `callback_details_already_saved`.
+- **One save per ticket, ever.** Any earlier committed save on the ticket, in any session and with any values, refuses
+  every later save with `callback_details_already_saved`, including a save of the same values under a new key. The
+  worker retries a lost response with the SAME key. A reopened ticket does not get the values back.
 - Nothing is saved on a refusal, and nothing is saved when the write fails (the operation rolls back, `500`).
-- Storage: three `HD Ticket` fields, permission level 9, written by a direct field update (no `save`, so no Version
-  row, no assignment, no e-mail, no realtime ping). No Contact, Customer or Lead is read or created.
+- Storage: three `HD Ticket` fields, `acc_callback_name`, `acc_callback_number`, `acc_callback_details_at`, at
+  **permission level 8** (the owner-approved deviation from the spec's level 9: level 8 is read and written natively
+  only by System Manager, Agent and Agent Manager, so no customer role (`HD Customer`, `HD Customer Manager`) and no
+  Nod role (`AI Team Supervisor`, `AI Operations Manager`) reads them; no DocPerm, role or nod_access grant changed).
+  Read-only, no copy, not in list view, global search or print. A direct field update (no `save`, so no Version row,
+  no assignment, no e-mail, no realtime ping). No Contact, Customer or Lead is read or created.
+- Staff cannot change the values. Agent, Agent Manager and System Manager have level 8 write, but `ticket_guard`
+  refuses every change to these fields outside this method, for every user, by `save` and by `frappe.client.set_value`.
+  The fields therefore never look confirmed by a staff edit.
+- Deletion: `ticket_guard.ticket_on_trash` empties the three fields on the document object before Frappe writes its
+  `Deleted Document` copy, so a deleted ticket keeps neither value.
+- Split: `api.split_ticket` (Helpdesk) copies the ticket and inserts the copy; the insert carries the AI fields and is
+  refused by `ticket_validate`, so no second ticket carries the values.
 - The journal and the audit: the operation fingerprint and payload carry only HMAC-SHA256 digests of the normalised
   values (`AI Settings.pepper_secret`, domain-separated per field); the operation result and the audit `allowed_diff`
-  carry `true`/`false` only; no event row is written.
+  carry `true`/`false` only; no event row is written. A refused or invalid request writes no Error Log row with a value.
 - Retention: a daily job empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever
-  is first, and writes one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`) per run that clears
-  a ticket. A reopened ticket does not get the values back.
+  is first (a resolved ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is
+  `resolution_date`, or `modified` when that is empty). It writes one count-only `AI Action Log` row (`action`
+  `ticket.callback_details_purge`, details `tickets_cleared`) per run that clears a ticket.
 
 | Check | Where | Test |
 |---|---|---|
-| Runtime role only; receptionist refused | `api/ticket.py` `set_callback_details` decorator (`roles`, `runtime_only`) | G1 role test |
-| Refusals by reason (function level) | `api/ticket.py` `set_callback_details` / `execute` | G1 `test_s1_4c_g1_callback_details.py` |
-| Shape (`name_invalid`, `number_invalid`) before the claim | `callback_details.name_field`, `number_field` | G1 shape tests |
-| Canary: no raw value in any stored row or log | all of the above | G1 canary test |
+| Runtime role only; receptionist refused | `api/ticket.py` `set_callback_details` decorator (`roles`, `runtime_only`) | `test_s1_4c_g1_callback_details.py` role tests |
+| Refusals by reason | `api/ticket.py` `set_callback_details` / `execute`; reason in the one audit row | `test_refusals_leave_no_details_and_name_their_reason` and siblings |
+| Shape (`name_invalid`, `number_invalid`) before the claim | `callback_details.name_field`, `number_field` | `test_name_shape_is_checked_on_the_function`, `test_number_shape_is_checked_on_the_function` |
+| Level 8 reads per role (form, API, report, export, search, Insights) | `ticket_setup.custom_fields` | `test_s1_4c_g1_level_eight_reads.py` |
+| Only the three staff roles hold level 8 | Custom DocPerm rows of `HD Ticket` | `test_only_the_staff_roles_hold_level_eight_on_ticket` |
+| Staff cannot change the values | `ticket_guard.ticket_validate` | `test_staff_cannot_change_the_values_by_save_or_set_value` |
+| Deletion and split | `ticket_guard.ticket_on_trash`, `ticket_validate` | `test_deleting_a_ticket_keeps_no_value_in_deleted_document`, `test_split_copy_carries_no_value` |
+| Canary (no raw value in any stored row, Error Log or log) | all of the above | `test_canary_is_in_the_three_fields_and_nowhere_else`, `test_refused_and_invalid_requests_leave_no_value_in_error_log` |
 
 ## 5. Roles summary
 

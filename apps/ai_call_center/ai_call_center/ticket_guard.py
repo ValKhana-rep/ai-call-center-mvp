@@ -43,7 +43,7 @@ from typing import Any
 import frappe
 from frappe.utils import cint
 
-from ai_call_center import boundary, nod_access
+from ai_call_center import boundary, callback_details, nod_access
 from ai_call_center.ticket_setup import AI_TICKET_FIELDS
 
 TICKET = "HD Ticket"
@@ -189,6 +189,11 @@ def ticket_validate(doc: Any, method: str | None = None) -> None:
 def ticket_on_trash(doc: Any, method: str | None = None) -> None:
 	if not _active(TICKET_FLAG) and boundary.is_ai_role_holder(frappe.session.user):
 		_refuse(doc.name, result_code="protected_record", reason="ai_principal_ticket_delete")
+	# S1-4c G1: Frappe's delete_doc serialises THIS object into Deleted Document after on_trash
+	# (frappe/model/delete_doc.py add_to_deleted_document(doc), data=doc.as_json()), so the caller's name and number
+	# are emptied here, in memory only, and never reach the deleted-document copy. No save, no Version row.
+	for fieldname in callback_details.FIELDS:
+		doc.set(fieldname, None)
 
 
 def ticket_before_rename(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
