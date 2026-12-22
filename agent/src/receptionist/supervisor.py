@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import replace
 from typing import Any, Protocol
 
 from receptionist import call_contract as cc
@@ -179,10 +180,14 @@ class CallSupervisor:
     ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
-        is false the input is dropped (nothing changes)."""
+        is false the input is dropped (nothing changes); when it is true the input is stamped then,
+        so an input processed in between cannot make it late (``time_backwards``)."""
         async with self._lock:
-            if when is not None and not when():
-                return None
+            if when is not None:
+                if not when():
+                    return None
+                if event is not None:
+                    event = replace(event, at_ms=self._ports.now_ms())
             now = event.at_ms if event is not None else self._ports.now_ms()
             await self._advance_timers(now)
             result: Transition | Refused | None = None
@@ -410,7 +415,8 @@ class CallSupervisor:
     async def _release_hold(self) -> None:
         """ai.release_hold (T31, T61). The release runs in the serial step; the recovery signal
         is a spawned task (awaiting submit here would deadlock). A release that fails signals
-        recovery.failed instead, never recovery.ready."""
+        recovery.failed instead, never recovery.ready. It closes the held session first: T64 then
+        starts another one, and the room must never have two AI sessions."""
         self._release_seq += 1
         token = self._release_seq
         self._release_token = token
@@ -419,6 +425,7 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("hold release failed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
+            await self._close_ai_session()
             self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
             return
         self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))

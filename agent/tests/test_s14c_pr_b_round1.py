@@ -496,7 +496,7 @@ async def test_a_frappe_recovery_inside_the_window_settles_then_mark_clear_trans
     assert "finalization.write_lost" not in rec.audits
     assert router.sent(RESET)[-1][1] == f"reset-{CALL_KEY}-1"
     assert router.sent(MARK)[-1][1] == f"unanswered-{CALL_KEY}-1"
-    # The reset settled, then the mark and the clear, then the transcript and end_session.
+    # First sends in this order; the fix2 finalize tests assert the settle before end_session.
     assert order.index(RESET) < order.index(MARK) < order.index("calls.set_call_live")
     assert order.index("calls.set_call_live") < order.index("frappe.store_transcript")
     assert order.index("frappe.store_transcript") < order.index("frappe.end_session")
@@ -713,6 +713,24 @@ async def test_renotify_not_live_is_audited_skipped_and_never_retried() -> None:
     assert audits == ["renotify.skipped"]
 
 
+async def test_renotify_stops_once_the_recovery_began() -> None:
+    """A late ``waiting`` ping would call staff to an escalation that is already over."""
+    escalations = EscalationMap()
+    entry = escalations.record(TICKET, 1)
+    down = CallOutcome(method=RENOTIFY, status="unknown", retryable=True)
+    trusted = Router({RENOTIFY: [down], RESET: [committed(RESET, changed=True)]})
+    effects = handlers(
+        trusted=trusted, supervisor=StubSupervisor(), escalations=escalations, audits=[]
+    )
+    await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await until(lambda: len(trusted.sent(RENOTIFY)) >= 2)  # it is retrying
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    assert entry.closing is True
+    sent = len(trusted.sent(RENOTIFY))
+    await asyncio.sleep(0.03)
+    assert len(trusted.sent(RENOTIFY)) <= sent + 1  # at most the request already in flight
+
+
 # --- the mark: T31 and T47 carry the reason and n; the finalizer waits; nothing raises ----------
 
 
@@ -778,8 +796,10 @@ async def test_no_serial_handler_raises_when_frappe_raises_or_refuses() -> None:
         window_ms=0,
     )
     await settle_escalations(escalations, 0)
-    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
+    # As in a call: T30 re-notifies first; T31 then resets and marks.
     await effects[RENOTIFY_HEAD](RENOTIFY_HEAD)
+    await until(lambda: len(audits) == 1)
+    await effects[RESET_HEAD](f"{RESET_HEAD}:unanswered")
     await effects[MARK_HEAD](MARK_HEAD)
     await until(lambda: len(audits) == 3)
     assert sorted(audits) == sorted(

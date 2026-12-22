@@ -25,7 +25,8 @@
   speaks nothing if the floor or the state moved; the finalizer's settle of an in-flight reset or mark
   is run immediately before `end_session` with the whole remaining window (fix round 2).
 - Fix round 2: a recovery before the transfer finishes. The hold release of T31 and T61 raises
-  `recovery.ready` once it is done (`recovery.failed` when it fails), so the call reaches ai_active and
+  `recovery.ready` once it is done (when it fails, the held session is closed and `recovery.failed`
+  is raised, so two AI sessions are never in the room), so the call reaches ai_active and
   speaks its recovery line; before this, the call stayed in `ai_recovery`.
 - Known window (L-60): while Frappe is unreachable at the T31 recovery, a staff member holding a grant
   from before the recovery is refused by the worker (403 `refused` on the staff page) and the reset

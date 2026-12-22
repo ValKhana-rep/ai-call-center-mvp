@@ -242,6 +242,53 @@ async def test_release_failure_never_claims_ready_and_takes_the_recovery_failed_
     assert rig.spoken.count(RECOVERY_LINE) == 1
 
 
+async def test_a_failed_release_closes_the_held_session_before_another_one_starts() -> None:
+    """Never two AI sessions in the room: T64 has no ``ai.session_close``, so the failed release
+    closes the held session itself. The caller still gets one AI (the seeded recovery session)."""
+    rig = Rig()
+    open_now: list[str] = []
+    most = 0
+
+    class Session:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            open_now.append(name)
+
+        async def aclose(self) -> None:
+            if self.name in open_now:
+                open_now.remove(self.name)
+
+    async def start() -> Any:
+        nonlocal most
+        session = Session("recovery")
+        most = max(most, len(open_now))
+        return session
+
+    async def failing(name: str) -> None:
+        raise RuntimeError("synthetic: hold release failed")
+
+    rig.ports.start_ai_session = start  # type: ignore[method-assign]
+    rig.ports.handlers[RELEASE] = failing
+    rig.sup.attach_ai_session(Session("held"))
+    await _reach_t31(rig)
+    await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
+    assert open_now == ["recovery"]
+    assert most == 1
+
+
+async def test_the_recovery_signal_is_stamped_when_it_is_processed() -> None:
+    """An input that moved the clock past the release first must not lose the signal: the call
+    would stay in ai_recovery with no timer to end it."""
+    rig = Rig()
+    await _reach_t31(rig)
+    async with rig.sup._lock:  # an input is being processed when the signal is raised
+        await settle()
+        rig.ports.now += 5
+        rig.sup.machine.ctx.now = rig.ports.now
+    await rig.until_settled(lambda: rig.sup.machine.state == cc.STATE_AI_ACTIVE)
+    assert rig.spoken.count(RECOVERY_LINE) == 1
+
+
 async def test_a_second_warm_transfer_after_recovery_uses_its_own_n() -> None:
     rig = Rig()
     await _reach_t31(rig)

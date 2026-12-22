@@ -781,11 +781,15 @@ def build_effects(
         return task
 
     async def keyed(
-        method: str, params: dict[str, Any], key: str, until: Callable[[], float | None]
+        method: str,
+        params: dict[str, Any],
+        key: str,
+        until: Callable[[], float | None],
+        stop: Callable[[], bool] = lambda: False,
     ) -> Any:
         """One keyed write, retried with the same key until it settles (a committed answer or a
-        terminal refusal) or ``until`` (a loop time; None: no bound yet) is reached. None when it
-        never settled."""
+        terminal refusal), ``until`` (a loop time; None: no bound yet) is reached or ``stop`` says
+        the write is no longer wanted. None when it never settled."""
         loop = asyncio.get_running_loop()
         delay, cap = retry_ms
         while True:
@@ -800,6 +804,8 @@ def build_effects(
             if limit is not None and loop.time() + delay / 1000 >= limit:
                 return None
             await asyncio.sleep(delay / 1000)
+            if stop():
+                return None
             delay = min(delay * 2, cap)
 
     async def _reset(entry: EscalationEntry, reason: str) -> None:
@@ -910,6 +916,9 @@ def build_effects(
 
     async def _renotify(entry: EscalationEntry, epoch: int) -> None:
         await supervisor.metadata_written(epoch, metadata_confirm_ms)  # sent even on timeout
+        if entry.closing:  # the recovery or the end began meanwhile: do not call staff to it
+            audit("renotify.skipped")
+            return
         window_end = asyncio.get_running_loop().time() + window_ms / 1000
         try:
             outcome = await keyed(
@@ -917,6 +926,7 @@ def build_effects(
                 {"ticket_id": entry.ticket_id, "n": entry.n, "epoch": epoch},
                 f"renotify-{binding.call_key}-{entry.n}",
                 lambda: window_end,
+                lambda: entry.closing,
             )
         except Exception as exc:
             logger.warning("renotify not confirmed (%s)", type(exc).__name__)

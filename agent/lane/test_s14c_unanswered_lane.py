@@ -38,7 +38,6 @@ from .test_handoff_lane import (
     EPOCH,
     SUMMARY,
     _data,
-    _join_call,
     _Staff,
     _staff_credential,
 )
@@ -194,8 +193,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
                     entry is not None and entry.reset_task is not None and entry.reset_task.done(),
                 )
                 ledger.check("recovery.callback_saved", entry is not None and entry.callback_saved)
-                view = _join_call(await staff_http.join_view(ticket))
-                ledger.check("join.not_offered_after_recovery", view.get("phase") != "waiting")
+                view = await staff_http.join_view(ticket)
+                ledger.check(
+                    "join.not_offered_after_recovery",
+                    view.get("http_status") == 404 and view.get("code") == "not_found",
+                )
                 refused = await staff_http.request_grant(ticket, ref, n)
                 ledger.check(
                     "grant.refused_after_recovery",
