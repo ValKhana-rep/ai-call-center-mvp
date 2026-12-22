@@ -26,6 +26,7 @@ from ai_call_center.api.kb import rfc3339
 from ai_call_center.boundary import (
 	AI_RECEPTIONIST,
 	AI_TEST_INBOX,
+	Forbidden,
 	InternalError,
 	Outcome,
 	ai_method,
@@ -102,6 +103,10 @@ def list_test_messages() -> dict[str, Any]:
 	req = current_request()
 	if req is None:
 		raise InternalError("request_not_bound")  # unreachable: ai_method sets it
+	# The check of ``management.require_interactive_session``: a login-as session (Administrator impersonating a
+	# user) is refused before anything is read, so no code is consumed in that session.
+	if (frappe.session.get("data") or {}).get("impersonated_by"):
+		raise Forbidden("impersonated_session")
 	messages = verification.take_inbox_messages()
 	for message in messages:
 		log_action(
