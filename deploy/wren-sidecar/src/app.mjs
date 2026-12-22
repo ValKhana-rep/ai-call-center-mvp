@@ -61,6 +61,37 @@ function readBody(req, limit) {
   });
 }
 
+// True when the Origin is an http or https URL whose host and port (url.host keeps a non-default port)
+// equal the request's Host header. Host is compared case-insensitively. A missing Host never matches.
+function originIsOwnHost(origin, hostHeader) {
+  if (typeof hostHeader !== 'string' || hostHeader === '') return false;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  return url.host.toLowerCase() === hostHeader.toLowerCase();
+}
+
+// Browser fetch metadata. A request that declares Sec-Fetch-Site other than same-origin is refused, and so
+// is Origin 'null'. Browsers send Sec-Fetch-Site only to trustworthy origins (HTTPS or localhost), so a Hub
+// page on plain HTTP sends an Origin and no Sec-Fetch-Site. Its own POST is accepted when the Origin's host
+// and port equal the Host header (the ingress passes the client's Host through). Any other Origin is refused
+// unless Sec-Fetch-Site says same-origin. This is same-origin only: there is no allow-list of other sites.
+// A request with neither header (curl, server-side callers, older clients) is allowed here; the rate limits
+// still apply to it.
+function originRefused(headers) {
+  const site = headers['sec-fetch-site'];
+  if (site !== undefined && site !== 'same-origin') return true;
+  const origin = headers.origin;
+  if (origin === undefined) return false;
+  if (typeof origin !== 'string' || origin === 'null') return true;
+  if (site === 'same-origin') return false;
+  return !originIsOwnHost(origin, headers.host);
+}
+
 export function createHandler({ config, ledger, limiter, client, log, now, TimeoutError }) {
   const systemText = buildSystemText(config.knowledgeText);
   const state = { inFlight: 0 };
@@ -89,11 +120,8 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
       });
     };
 
-    const rate = limiter.tryTake();
-    if (!rate.ok) {
-      return finish(429, 'rate_limited', { error: 'rate_limited' }, {
-        'Retry-After': String(rate.retryAfterS),
-      });
+    if (originRefused(req.headers)) {
+      return finish(403, 'origin_refused', { error: 'origin_refused' }, { Connection: 'close' });
     }
 
     const contentType = typeof req.headers['content-type'] === 'string'
@@ -129,6 +157,14 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
     if (before.requests >= config.perDay) {
       return finish(429, 'daily_limit', { error: 'daily_limit' }, {
         'Retry-After': String(secondsToMidnight()),
+      });
+    }
+
+    // Only a request that passed every check above takes a rate slot, so junk never uses up the minute.
+    const rate = limiter.tryTake();
+    if (!rate.ok) {
+      return finish(429, 'rate_limited', { error: 'rate_limited' }, {
+        'Retry-After': String(rate.retryAfterS),
       });
     }
 
