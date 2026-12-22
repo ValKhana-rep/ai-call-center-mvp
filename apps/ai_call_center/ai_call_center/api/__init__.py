@@ -4,7 +4,7 @@ Published method list (docs/12 §2.1, OC-13): ``ping`` (health, unkeyed read), `
 (unkeyed read), ``operations.get_operation`` (unkeyed read, SEC-02g), ``testonly.journal_probe`` (keyed
 test-only mutation, disabled in production), ``session.start_session`` (keyed) and
 ``session.end_session`` (unkeyed), both trusted-runtime only (SEC-02b), ``verification.verify_customer``
-(unkeyed), ``verification.read_verification_token`` (unkeyed, trusted runtime only) and
+(unkeyed), ``verification.list_test_messages`` (a person holding ``AI Test Inbox``) and
 ``verification.complete_verification`` (keyed, trusted runtime only) (SEC-02e), and
 ``customer.get_my_profile`` (unkeyed read) and ``customer.update_profile_field`` (keyed) (SEC-02f), and
 ``calls.log_call`` (keyed, trusted runtime only, session-bound) (CALL-01), and

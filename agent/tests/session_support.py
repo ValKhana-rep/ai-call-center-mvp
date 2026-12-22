@@ -23,7 +23,6 @@ START = "/api/method/ai_call_center.api.session.start_session"
 END = "/api/method/ai_call_center.api.session.end_session"
 LOG = "/api/method/ai_call_center.api.calls.log_call"
 VERIFY = "/api/method/ai_call_center.api.verification.verify_customer"
-READ = "/api/method/ai_call_center.api.verification.read_verification_token"
 COMPLETE = "/api/method/ai_call_center.api.verification.complete_verification"
 KB = "/api/method/ai_call_center.api.kb.search_kb"
 

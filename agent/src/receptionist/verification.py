@@ -12,9 +12,9 @@ Two separate paths share one per-session :class:`VerificationState`:
   pilot) that accepts the code the caller enters and calls ``complete_verification`` with the
   separate trusted-runtime client. On success it adopts the rotated session credential in one
   step, so every later request carries the new credential and the old one is never sent again.
-  :meth:`VerificationEntry.simulated_delivery` is the pilot's simulated trusted channel (S2): it
-  reads the server-generated code once through ``read_verification_token`` for the simulated
-  caller device. Nothing is ever sent to the customer by SMS, email or WhatsApp.
+  The runtime never reads the code: a person reads it in the simulated test inbox (Desk, role
+  ``AI Test Inbox``) and the caller types it. Nothing is ever sent to the customer by SMS, email or
+  WhatsApp.
 
 The code is compared by the server (constant time, with the failure budget per contact reference
 across challenges and sessions); the runtime never compares or counts locally, so no attempt can
@@ -46,7 +46,6 @@ from receptionist.secrets import Secret
 logger = logging.getLogger("receptionist.verification")
 
 VERIFY_METHOD: Final = "verification.verify_customer"
-READ_METHOD: Final = "verification.read_verification_token"
 COMPLETE_METHOD: Final = "verification.complete_verification"
 CONTACT_REF_MAX: Final = 140  # docs/12 §1.5: contact_ref 1-140 characters
 CODE_MAX: Final = 64  # docs/12 §1.5: verification_token 1-64 characters
@@ -54,9 +53,9 @@ ID_MAX: Final = 140
 
 # The same text whether or not the reference matches a customer record (no existence hint).
 CHALLENGE_STARTED_MESSAGE: Final = (
-    "If these details match a customer record, a one-time code is delivered to the caller's "
-    "device. Ask the caller to enter the code on their keypad or screen. Never ask them to say, "
-    "spell or read out the code in the conversation."
+    "If these details match a customer record, a one-time code is sent to the customer's "
+    "simulated inbox. Ask the caller to enter the code on their keypad or screen. Never ask "
+    "them to say, spell or read out the code in the conversation."
 )
 
 VerificationView = Literal[
@@ -211,7 +210,7 @@ class VerificationEntry:
     """The non-LLM code entry (keypad/form; the test harness in this pilot). Never a model tool.
 
     Uses the trusted-runtime principal's client, which shares the session with the conversational
-    client; ``read_verification_token`` and ``complete_verification`` are sent without
+    client; ``complete_verification`` is sent without
     ``X-AI-Session`` (the server resolves the challenge's session and checks the caller started it).
     """
 
@@ -238,21 +237,6 @@ class VerificationEntry:
         if challenge.in_flight is None and self._clock() >= challenge.expires_at:
             return None
         return EntryView(self._ref, challenge.expires_at)
-
-    async def simulated_delivery(self) -> Secret | None:
-        """The simulated trusted channel (S2): the code for the simulated caller device, once.
-        ``None`` when there is nothing to deliver (unknown contact, already read, expired)."""
-        challenge = self._state.challenge
-        if challenge is None or self._trusted.session.ended:
-            return None
-        outcome = await self._trusted.call(
-            READ_METHOD, {"challenge_id": challenge.challenge_id.reveal()}
-        )
-        code = outcome.data.get("verification_token") if outcome.succeeded else None
-        if isinstance(code, Secret):
-            self._note(code)
-            return code
-        return None
 
     async def submit(self, code: str) -> EntryResult:
         """Check the code the caller entered. The server compares it and counts failures."""
