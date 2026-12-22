@@ -108,6 +108,7 @@
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
     preparing: "Preparing the call...",
     relay: "The audio server refused or did not answer. The call may have gone back to the AI receptionist.",
+    actionRelay: "The call server refused or did not answer. Try again.",
     stale: "The call changed just now. Try again.",
     notAllowed: "That action is not available now.",
     left: "You left the call.",
@@ -118,10 +119,11 @@
   const POLL_MS = 2000;
   const POLL_WINDOW_MS = 30000;
   // Join's waits for the grant and for the room token. A stalled answer must not keep Join busy forever, and an
-  // answer after the limit must never connect. The room-token limit is above the worker's own ROUTE_DEADLINE
-  // (10 s, agent/src/receptionist/handoff_endpoint.py), so an honest answer is not refused. The grant limit is the
-  // client's bound on one join_view request (acc_call_notify.js, 20 s).
-  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 15000 });
+  // answer after the limit must never connect. The room-token limit is above the worker's READ_TIMEOUT plus
+  // ROUTE_DEADLINE (5 s and 10 s, agent/src/receptionist/handoff_endpoint.py), so a slow answer is rarely cut off;
+  // if it is, a new Join replaces the unused admission. The grant limit is the client's bound on one join_view
+  // request (acc_call_notify.js, 20 s). followUp bounds the release and the re-read after an answered refusal.
+  const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 20000, followUp: 5000 });
   // The envelope code of a not-live escalation (desk-methods.md; server: handoff.py, class CallNotLive). Only this
   // code from request_grant takes the quiet path. The desk test reads the server's value, so the two cannot drift.
   const NOT_LIVE_CODE = "conflict";
@@ -354,12 +356,12 @@
 
     // The call action: success is HTTP 200 with an empty object. Any other body is a refusal with an error code.
     async function postCallAction(token) {
-      const r = await postWorker(config.callActionPath, { capability: token }, "same-origin", TEXT.relay);
+      const r = await postWorker(config.callActionPath, { capability: token }, "same-origin", TEXT.actionRelay);
       if (r.status === 200 && isObject(r.body) && Object.keys(r.body).length === 0) return;
       const code = isObject(r.body) && typeof r.body.error === "string" ? r.body.error : "";
       if (code === "stale_epoch") throw new Error(TEXT.stale);
       if (code === "action_not_allowed" || code === "hold_window_exhausted" || code === "call_ended") throw new Error(TEXT.notAllowed);
-      throw new Error(TEXT.relay);
+      throw new Error(TEXT.actionRelay);
     }
 
     // ---- metadata (the epoch and the clock come from the document of the applied epoch only) -----
@@ -566,8 +568,8 @@
         // Nothing to release, or the grant already expired: the grant expires in five minutes anyway.
       }
     }
-    // A grant that arrives after Join gave up is given back by its own id. grantId is not touched, so a grant
-    // held by a second Join is kept.
+    // A grant that arrives after Join gave up is given back by its own id. grantId is not touched, so this
+    // release never gives back a grant held by a second Join.
     function releaseLateGrant(late) {
       if (!isObject(late) || typeof late.grant_id !== "string") return;
       serverCall(METHODS.RELEASE, { ticket_id: ticketId, grant_id: late.grant_id }, "POST").catch(() => {});
@@ -596,6 +598,11 @@
           (err) => end(reject, err),
         );
       });
+    }
+    // The release and the re-read after a failed Join may get no answer either: they never keep Join busy for
+    // longer than their own limit. Never rejects.
+    function followUp(promise) {
+      return bounded(promise, WAIT_MS.followUp, "").catch(() => {});
     }
     // Leave and destroy end every Join wait at once, so Join is not busy until a limit.
     function cancelWaits() {
@@ -701,12 +708,18 @@
         } else if (fromGrant && code === NOT_LIVE_CODE) {
           // Not live (preparing, or the escalation moved on): no error copy; Join stays disabled until join_view
           // says waiting again.
-          await refreshView();
+          await followUp(refreshView());
         } else {
           setError(`join failed: ${errText(err)}`);
-          await releaseGrant();
-          // A refused room token or a wait at its limit: the grant is released and join_view is re-read.
-          if (code === "room_token_refused" || code === TIMEOUT) await refreshView();
+          const releasing = followUp(releaseGrant());
+          if (code === TIMEOUT) {
+            // The server is not answering: the release and the re-read are sent, and Join does not wait for them.
+            followUp(refreshView());
+          } else {
+            await releasing;
+            // A refused room token: the grant is released; re-read join_view so the panel shows the server's state.
+            if (code === "room_token_refused") await followUp(refreshView());
+          }
         }
       } finally {
         handoffToken = null;
