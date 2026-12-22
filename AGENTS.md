@@ -43,7 +43,7 @@ The shared ValKhana rules read their project values from this table.
 | Code approved to run on the owner's laptop | none |
 | Jobs in one PR run, runners available, PRs in CI at once | about 10 jobs per PR run, about 20 runners shared, 2 PRs in CI at once (3 when jobs start within about 5 minutes) |
 | Security files (clearance needed) | names with auth, permission, secret, credential or role, plus guards, tokens, redaction and session code |
-| Full Stop paths | `.github/`, `deploy/`, `AGENTS.md`, `SECURITY.md`, and files with auth, permission, secret, credential or role in the name; each needs `FULL STOP OK #<n> at <full sha>` quoting the owner's approval |
+| Full Stop paths | `.github/`, `deploy/`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`, and files with auth, permission, secret, credential or role in the name; each needs `FULL STOP OK #<n> at <full sha>` quoting the owner's approval |
 | Sensitive areas (external review before merge) | customer data, booking writes, staff handoff, what the AI may do, public endpoints |
 | Environments | Preview, then Demo, on the product host; some files there are made by hand and listed in the deploy runbook |
 | Deployment mode | window: owner approved deploying the finished fixes together in one window, 2026-12-22 |
