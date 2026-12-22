@@ -50,7 +50,7 @@ services:
 
 networks:
   wren_edge:
-    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}
+    name: ${WREN_DEMO_EDGE_NETWORK:?set WREN_DEMO_EDGE_NETWORK}
     external: true
 
 secrets:

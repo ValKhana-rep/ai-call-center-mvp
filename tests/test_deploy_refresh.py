@@ -1798,33 +1798,15 @@ def test_create_site_leaves_the_compose_list_alone_when_missing(tmp_path: Path) 
 
 # ---- Demo Wren edge overlay (deploy/README.md section 13)
 #
-# refresh.sh appends the frontend overlay to HDR_OVERLAY_ARGS after the shared header block,
-# so every compose call (dc_run and the direct frontend calls) includes it when the file
-# exists in the checkout. The shared block itself stays identical in every script.
+# The overlay file is tracked, so its presence says nothing about the stack. It belongs in the Demo's
+# own compose wrapper (dc.sh), never added by a script because it exists. create-site.sh builds its own
+# compose list, so it takes an explicit opt-in: WREN_FRONTEND_OVERLAY=1.
 
 
-def test_wren_edge_overlay_is_appended_when_present_after_the_header_block() -> None:
-    assert TEXT.count("WREN_EDGE_OVERLAY=") == 1
-    header_end = TEXT.index(HDR_END)
-    wren = TEXT.index('WREN_EDGE_OVERLAY="')
-    assert header_end < wren < TEXT.index("dc_run() {")
-    assert 'WREN_EDGE_OVERLAY="$REPO/deploy/compose/compose.wren-frontend.yaml"' in TEXT
-    assert 'if [ -f "$WREN_EDGE_OVERLAY" ]; then' in TEXT
-    assert 'HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")' in TEXT
-    assert "refuse" not in TEXT[wren : TEXT.index("dc_run() {")].lower()
-
-
-def test_wren_edge_overlay_block_prints_no_path() -> None:
-    block = TEXT[TEXT.index('WREN_EDGE_OVERLAY="') : TEXT.index("dc_run() {")]
-    printed = [line for line in block.splitlines() if "printf" in line]
-    assert printed and all(
-        "$WREN_EDGE_OVERLAY" not in line and "$REPO" not in line for line in printed
-    )
-
-
-# ---- Demo Wren edge overlay in create-site.sh (same rule as refresh.sh)
-
-CREATE_SITE_WREN_LINE = 'WREN_EDGE_OVERLAY="$REPO_ROOT/deploy/compose/compose.wren-frontend.yaml"'
+@pytest.mark.parametrize("name", ["refresh.sh", "flow-cutover.sh"])
+def test_wrapper_scripts_add_nothing_about_wren(name: str) -> None:
+    text = (REPO_ROOT / "deploy" / name).read_text(encoding="utf-8")
+    assert "wren" not in text.lower()
 
 
 def _wren_block(text: str) -> str:
@@ -1832,80 +1814,51 @@ def _wren_block(text: str) -> str:
     return text[start : text.index("\nfi\n", start) + len("\nfi\n")]
 
 
-def test_create_site_wren_overlay_follows_the_header_block_before_the_list() -> None:
-    assert CREATE_SITE_TEXT.count(CREATE_SITE_WREN_LINE) == 1
-    header_end = CREATE_SITE_TEXT.index(HDR_END)
-    wren = CREATE_SITE_TEXT.index(CREATE_SITE_WREN_LINE)
-    list_append = CREATE_SITE_TEXT.index('FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")')
-    assert header_end < wren < list_append
-    block = _wren_block(CREATE_SITE_TEXT)
-    assert 'if [ -f "$WREN_EDGE_OVERLAY" ]; then' in block
-    assert 'HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")' in block
-    assert "refuse" not in block.lower()
-
-
-def test_create_site_wren_overlay_block_prints_no_path() -> None:
-    printed = [line for line in _wren_block(CREATE_SITE_TEXT).splitlines() if "printf" in line]
-    assert printed and all(
-        "$WREN_EDGE_OVERLAY" not in line and "$REPO_ROOT" not in line for line in printed
-    )
-
-
-def _run_create_site_wren(home: Path, repo: Path) -> subprocess.CompletedProcess[str]:
-    """create-site.sh header and Wren blocks plus the append line, with a stand-in list."""
+def _run_create_site_wren(tmp_path: Path, opt_in: str | None) -> subprocess.CompletedProcess[str]:
+    """create-site.sh Wren block with a stand-in compose list; the overlay file exists."""
     assert BASH is not None
+    repo = tmp_path / "repo"
+    overlay = repo / "deploy" / "compose" / "compose.wren-frontend.yaml"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_text("services: {}\n", encoding="utf-8")
     body = (
         "set -euo pipefail\n"
         f'REPO_ROOT="{repo.as_posix()}"\n'
         'FRAPPE_COMPOSE=(docker compose -p frappe -f "/base/compose.yaml")\n'
-        + _hdr_block(CREATE_SITE_TEXT)
         + _wren_block(CREATE_SITE_TEXT)
-        + 'FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")\n'
         + 'printf "%s\\n" "${FRAPPE_COMPOSE[@]}"\n'
     )
     env = dict(os.environ)
-    env["HOME"] = home.as_posix()
+    env.pop("WREN_FRONTEND_OVERLAY", None)
+    if opt_in is not None:
+        env["WREN_FRONTEND_OVERLAY"] = opt_in
     return subprocess.run(  # noqa: S603
         [BASH, "-c", body], env=env, capture_output=True, text=True, timeout=60, check=False
     )
 
 
-@needs_bash
-def test_create_site_adds_the_wren_overlay_when_present(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    repo = tmp_path / "repo"
-    wren = repo / "deploy" / "compose" / "compose.wren-frontend.yaml"
-    wren.parent.mkdir(parents=True)
-    wren.write_text("services: {}\n", encoding="utf-8")
-    result = _run_create_site_wren(home, repo)
-    assert result.returncode == 0, result.stderr
-    lines = result.stdout.splitlines()
-    assert lines[-2] == "-f" and lines[-1] == wren.as_posix(), lines
-    assert "compose.wren-frontend.yaml" in result.stdout
-    assert repo.as_posix() not in "\n".join(lines[:-2])
+def test_create_site_wren_overlay_is_added_before_the_first_compose_call() -> None:
+    wren = CREATE_SITE_TEXT.index("# The Demo Wren edge overlay")
+    assert CREATE_SITE_TEXT.index(HDR_END) < wren < CREATE_SITE_TEXT.index("backend() {")
 
 
 @needs_bash
-def test_create_site_keeps_header_then_wren_order_when_both_present(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    hdr = _write_hdr_overlay(home)
-    repo = tmp_path / "repo"
-    wren = repo / "deploy" / "compose" / "compose.wren-frontend.yaml"
-    wren.parent.mkdir(parents=True)
-    wren.write_text("services: {}\n", encoding="utf-8")
-    result = _run_create_site_wren(home, repo)
+@pytest.mark.parametrize("opt_in", [None, "", "0"])
+def test_create_site_without_opt_in_adds_nothing_about_wren(
+    tmp_path: Path, opt_in: str | None
+) -> None:
+    result = _run_create_site_wren(tmp_path, opt_in)
     assert result.returncode == 0, result.stderr
-    lines = result.stdout.splitlines()
-    assert lines[-4:] == ["-f", hdr.as_posix(), "-f", wren.as_posix()], lines
+    assert result.stdout.splitlines()[-1] == "/base/compose.yaml"
+    assert "wren" not in result.stdout.replace(tmp_path.as_posix(), "").lower()
 
 
 @needs_bash
-def test_create_site_leaves_the_list_alone_when_wren_overlay_missing(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    result = _run_create_site_wren(home, tmp_path / "repo")
+def test_create_site_adds_the_wren_overlay_on_opt_in(tmp_path: Path) -> None:
+    result = _run_create_site_wren(tmp_path, "1")
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
-    assert lines[-1] == "/base/compose.yaml", lines
-    assert "compose.wren-frontend" not in result.stdout
+    assert lines[-2] == "-f", lines
+    assert lines[-1].endswith("deploy/compose/compose.wren-frontend.yaml"), lines
+    # The compose args carry the full path by design; the log lines before them must not.
+    assert tmp_path.as_posix() not in "\n".join(lines[: lines.index("docker")])

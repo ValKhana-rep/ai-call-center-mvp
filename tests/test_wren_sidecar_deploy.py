@@ -194,6 +194,7 @@ def test_package_has_exact_sdk_pin_and_engines() -> None:
 
 
 FRONTEND_OVERLAY = ROOT / "deploy" / "compose" / "compose.wren-frontend.yaml"
+EDGE_NAME = "${WREN_DEMO_EDGE_NETWORK:?set WREN_DEMO_EDGE_NETWORK}"
 
 
 def test_sidecar_does_not_join_the_frappe_network() -> None:
@@ -210,26 +211,64 @@ def test_sidecar_service_has_only_the_wren_edge_network() -> None:
     assert service_networks == ["      - wren_edge"], service_networks
 
 
+def _top_networks(path: Path) -> list[str]:
+    text = _without_comments(_text(path))
+    block = text.split("\nnetworks:\n", 1)[1].split("\nsecrets:", 1)[0]
+    return [line for line in block.splitlines() if line.strip()]
+
+
+def _service_networks(path: Path) -> dict[str, list[str]]:
+    """Map each service of a compose file to the networks in its ``networks:`` list."""
+    text = _without_comments(_text(path))
+    services = text.split("services:\n", 1)[1].split("\nnetworks:\n", 1)[0]
+    bodies: dict[str, list[str]] = {}
+    name = ""
+    for line in services.splitlines():
+        if re.match(r"^  [\w.-]+:$", line):
+            name = line.strip().rstrip(":")
+            bodies[name] = []
+        elif name:
+            bodies[name].append(line)
+    return {
+        service: [
+            item.strip().removeprefix("- ")
+            for item in _block_lines("\n".join(body), "networks")
+        ]
+        for service, body in bodies.items()
+    }
+
+
 def test_wren_edge_is_external_and_not_internal() -> None:
-    text = _without_comments(_text(COMPOSE))
-    top = text.split("\nnetworks:\n", 1)[1].split("\nsecrets:", 1)[0]
-    assert top.splitlines() == [
+    assert _top_networks(COMPOSE) == [
         "  wren_edge:",
-        "    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}",
+        f"    name: {EDGE_NAME}",
         "    external: true",
-    ], top
-    assert "internal" not in text
+    ]
+    assert "internal" not in _without_comments(_text(COMPOSE))
 
 
-def test_frontend_overlay_attaches_only_the_frontend_to_wren_edge() -> None:
-    text = _without_comments(_text(FRONTEND_OVERLAY))
-    assert "services:\n  frontend:\n    networks:\n      - default\n      - wren_edge\n" in text
-    top = text.split("\nnetworks:\n", 1)[1].splitlines()
-    assert top[:3] == [
+def test_demo_config_has_exactly_frontend_and_sidecar_on_wren_edge() -> None:
+    merged: dict[str, list[str]] = {}
+    for path in (FRONTEND_OVERLAY, COMPOSE):
+        for service, networks in _service_networks(path).items():
+            merged.setdefault(service, []).extend(networks)
+    assert merged == {"frontend": ["default", "wren_edge"], "wren-demo": ["wren_edge"]}
+
+
+def test_frontend_overlay_creates_wren_edge() -> None:
+    assert _top_networks(FRONTEND_OVERLAY) == [
         "  wren_edge:",
-        "    name: ${WREN_DEMO_EDGE_NETWORK:-acc_wren_demo_edge}",
+        f"    name: {EDGE_NAME}",
         "    driver: bridge",
-    ], top
+    ]
+    text = _without_comments(_text(FRONTEND_OVERLAY))
     assert "internal" not in text
     assert "external" not in text
-    assert "wren-demo" not in text
+
+
+def test_wren_edge_network_name_has_no_default() -> None:
+    for path in (FRONTEND_OVERLAY, COMPOSE, ENV_EXAMPLE):
+        text = _text(path)
+        assert "WREN_DEMO_EDGE_NETWORK:-" not in text, path.name
+        assert "acc_wren_demo_edge" not in text, path.name
+    assert "WREN_DEMO_EDGE_NETWORK=CHANGE_ME_UNIQUE_NETWORK_NAME" in _text(ENV_EXAMPLE)

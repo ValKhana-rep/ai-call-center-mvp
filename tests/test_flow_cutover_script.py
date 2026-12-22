@@ -38,8 +38,6 @@ S="$STATE"
 echo "dc $*" >> "$STUB_LOG"
 daemon_up() { grep -qs "flow server running" "$S"/status-*; }
 url_loopback() { case "$(cat "$S/url")" in *127.0.0.1*|*localhost*) return 0 ;; esac; return 1; }
-# Skip overlay pairs (-f <file>) that the script puts before the subcommand.
-while [ "${1:-}" = "-f" ]; do shift 2; done
 cmd="$1"; shift
 case "$cmd" in
   config)
@@ -525,11 +523,10 @@ def test_the_rollback_text_stops_the_container_before_the_layer_is_removed() -> 
     assert "plain" in text and "up -d" in text
 
 
-def test_the_frontend_recreate_wrapper_carries_the_wren_edge_overlay() -> None:
-    # flow_recreate_app_services recreates the frontend through dc_run (HDR_OVERLAY_ARGS).
-    # The Wren edge overlay must be in that list, or the recreated frontend drops off wren_edge.
-    text = SCRIPT.read_text(encoding="utf-8")
-    overlay = text.index('WREN_EDGE_OVERLAY="$SCRIPT_DIR/compose/compose.wren-frontend.yaml"')
-    dc_run = text.index("dc_run() {")
-    assert text.index("# END hub-https header overlay") < overlay < dc_run
-    assert 'HDR_OVERLAY_ARGS+=(-f "$WREN_EDGE_OVERLAY")' in text[overlay:dc_run]
+def test_a_preview_cutover_adds_nothing_about_wren(stack: Stack) -> None:
+    # The Wren overlay is tracked, so it always exists. Only the Demo's own dc.sh may carry it.
+    result = stack.run("--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stack.calls()
+    assert all("wren" not in call.lower() for call in stack.calls())
+    assert "wren" not in result.stdout.lower()
