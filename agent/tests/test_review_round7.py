@@ -17,8 +17,8 @@ from receptionist.session_runtime import HANDOFF_DIVERGENCE_TEXT, HANDOFF_UNCONF
 from tests.contract_fake import GRANT_TTL, FakeSite
 from tests.handoff_support import (
     COMPLETE,
-    HOLD,
     END_LOG,
+    HOLD,
     OTHER_STAFF,
     STAFF_USER,
     Harness,

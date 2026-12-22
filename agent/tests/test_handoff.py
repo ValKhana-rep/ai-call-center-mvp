@@ -55,8 +55,8 @@ from tests.handoff_support import (
     OTHER_STAFF,
     REQUEST_GRANT,
     ROOM_NAME,
-    START_LOG,
     STAFF_USER,
+    START_LOG,
     VALIDATE,
     FakeMinter,
     FakePublication,
@@ -655,7 +655,7 @@ def test_the_instructions_never_let_the_model_claim_a_handoff() -> None:
         assert "has joined" not in status.replace("anyone has joined", "")
 
 
-# --- cleanup: call log end then end_session, exactly once, on every termination path ---------------
+# --- cleanup: call log end then end_session, exactly once, on every termination path ----------
 
 
 @pytest.mark.parametrize("path", ["normal", "disconnect", "handoff", "handoff-then-disconnect"])

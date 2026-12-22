@@ -192,7 +192,8 @@ class CallLogWriter:
         frozen = self._runtime.freeze_outcome(disconnected=disconnected)
         reason = self._end_reason()
         connected = self._connected_at
-        assert connected is not None  # _may_end checked it
+        if connected is None:  # _may_end checked it; a build before connect is a bug
+            raise CallLogNotConfirmed()
         ended = max(self._clock(), connected)
         params: dict[str, Any] = {
             "started_at": connected.isoformat(),

@@ -168,6 +168,7 @@ def _worker_effects(
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
         transcript=None,
+        call_log=None,  # the call log is not part of this lane
         trusted=trusted,
         escalations=escalations,
         tasks=tasks,

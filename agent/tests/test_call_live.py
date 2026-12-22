@@ -48,6 +48,8 @@ class _NoCallLog:
 
     async def end(self, *, disconnected: bool) -> None:
         return None
+
+
 SET_HEAD = "frappe.call_live_set"
 CLEAR_HEAD = "frappe.call_live_clear"
 TICKET = "ticket-live-0001"
