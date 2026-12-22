@@ -73,7 +73,7 @@ without the `hub-snapshot` schema marker. That is a format check, not proof of w
 
 Snapshots: `pre-run` (before the call reserves a slot; **required** in live mode, and the run aborts before
 reservation and token minting if it does not pass) and `post-hangup` (after teardown, once the worker process has
-exited, so its shutdown write is committed, and the site is quiet). Call 1 keeps its own label (`after-step2`). **Calls 2 and 3 take no mid-call
+exited, so its call end records (calls.end_call_log and session.end_session) are committed, and the site is quiet). Call 1 keeps its own label (`after-step2`). **Calls 2 and 3 take no mid-call
 snapshot**: their rules read only `pre-run` and `post-hangup`.
 
 | Call | Rule (from → to, metric, expected delta) |

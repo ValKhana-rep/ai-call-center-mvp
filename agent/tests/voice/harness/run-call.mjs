@@ -722,7 +722,7 @@ async function main(args) {
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
       console.log(callLogMsg);
-      // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
+      // End clock sample (X-10): the second offset, after the worker's call end records (calls.end_call_log and session.end_session) have landed.
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
       verdict.pending_hub_steps = [
