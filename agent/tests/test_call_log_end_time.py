@@ -41,19 +41,18 @@ class OutagePorts(FakePorts):
 
 
 class OutageTrusted:
-    """The writer's client: every call fails until the outage is over (the fake clock)."""
+    """The writer's client: the log itself is reachable and commits on the first send. The outage
+    is in the finalizer effects that run before the log end (OutagePorts.frappe_down_until)."""
 
     def __init__(self, ports: OutagePorts) -> None:
         self._ports = ports
-        self.sent: list[tuple[str, dict[str, Any], str | None]] = []
+        self.sent: list[tuple[str, dict[str, Any], str | None]] = []  # every send, in order
         self.session = SimpleNamespace(ended=False)
 
     async def call(
         self, method: str, params: dict[str, Any], *, idempotency_key: str, max_attempts: int
     ) -> CallOutcome:
         self.sent.append((method, dict(params), idempotency_key))
-        if False:  # the log itself is reachable; the outage is in the effects before it
-            raise RuntimeError("synthetic: frappe unreachable")
         return CallOutcome(method=method, status="committed", data={"call_log_id": "x"})
 
 

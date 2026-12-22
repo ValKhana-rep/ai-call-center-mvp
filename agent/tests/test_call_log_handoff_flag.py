@@ -120,9 +120,7 @@ async def test_a_completion_that_commits_during_the_transcript_write_is_not_flag
 ) -> None:
     # S1-4c PR C review R2-2: the flag is set right before the summary is frozen, so a completion
     # that commits while the shutdown is still writing the transcript is reported as transferred.
-    async with handoff_call(
-        site, credential, trusted_credential, close_on_transfer=False
-    ) as h:
+    async with handoff_call(site, credential, trusted_credential, close_on_transfer=False) as h:
         gated, _pub = await paused_completion(h, site)
 
         class SlowTranscript:
@@ -140,9 +138,7 @@ async def test_a_completion_that_commits_during_the_transcript_write_is_not_flag
 async def test_a_completion_still_uncertain_at_the_freeze_is_flagged(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
-    async with handoff_call(
-        site, credential, trusted_credential, close_on_transfer=False
-    ) as h:
+    async with handoff_call(site, credential, trusted_credential, close_on_transfer=False) as h:
         await paused_completion(h, site)
 
         class SlowTranscript:

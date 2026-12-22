@@ -672,14 +672,14 @@ async def _check_call_log_end(
         "summary": LOG_SUMMARY,
         "outcome": params["outcome"],
     }
-    _http_status, _status, code = await _post_as_trusted(
+    _http_status, status, code = await _post_as_trusted(
         http, creds[TRUSTED], session_token.reveal(), LOG_CALL_PATH, f"log-{ref}", body
     )
     ledger.check(
         "call_log.log_call_refused",
-        code == "policy_refused",
-        "policy_refused",
-        str(code),
+        status == "rejected" and code == "policy_refused",
+        "rejected policy_refused",
+        f"{status} {code}",
     )
 
 
