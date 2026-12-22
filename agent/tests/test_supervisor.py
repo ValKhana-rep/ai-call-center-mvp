@@ -464,6 +464,76 @@ async def test_stale_late_session_leaves_a_pending_retry_published() -> None:
     assert sup.machine.state == cc.STATE_AI_ACTIVE
 
 
+async def _escalated_and_claimed(sup: CallSupervisor, ports: GatedPorts) -> None:
+    """The retry has taken over from the hung first start; a second escalation hands the call to
+    STAFF, which closes the retry's session."""
+    await _recovering(sup, ports)
+    ports.now = 30 * SECOND + 10 * SECOND + 1  # T66: recovery_start expires, the retry starts
+    await sup.submit(None)
+    await settle()
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert sup.ai_session is ports.starts[1]
+    ports.now = 60 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 60 * SECOND, live=True, recipients=1))
+    ports.now = 63 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 63 * SECOND))
+    ports.now = 70 * SECOND
+    await _staff_joins(sup)
+    await settle()
+    ports.now = 72 * SECOND
+    await sup.submit(Event(cc.EVENT_ADMISSION_COMPLETED, 72 * SECOND))
+    await settle()
+    assert sup.machine.state == cc.STATE_TRANSFERRED
+    assert sup.ai_session is None
+
+
+async def test_stale_late_session_after_the_newer_one_was_closed_for_staff_is_unpublished() -> None:
+    ports = GatedPorts()
+    sup = _supervisor(ports)
+    await _escalated_and_claimed(sup, ports)
+    unpublished_before = ports.unpublished
+    ports.gate.set()  # the first start finishes while STAFF holds the call
+    await settle()
+    assert "recovery.late_session_closed" in ports.audits
+    # No newer AI owns the track: whatever the stale start published must come down.
+    assert ports.unpublished == unpublished_before + 1
+    assert sup.ai_session is None
+    assert not sup.machine.ended
+
+
+async def test_stale_late_session_leaves_a_start_pending_after_return_to_ai_published() -> None:
+    class ReturnGatedPorts(GatedPorts):
+        """The start made after the return to AI waits on its own gate."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.return_gate = asyncio.Event()
+
+        async def start_ai_session(self) -> FakeSession:
+            session = await super().start_ai_session()
+            if len(self.starts) == 3 and session is self.starts[2]:
+                await self.return_gate.wait()
+            return session
+
+    ports = ReturnGatedPorts()
+    sup = _supervisor(ports)
+    await _escalated_and_claimed(sup, ports)
+    ports.now = 80 * SECOND
+    await sup.capability(cc.EVENT_CAP_RETURN_TO_AI, epoch=sup.machine.ctx.epoch)
+    await settle()
+    assert sup.machine.state == "returned_to_ai"
+    assert len(ports.starts) == 3 and sup.ai_session is None  # the new start is pending
+    unpublished_before = ports.unpublished
+    ports.gate.set()  # the first start finishes while the new one is still pending
+    await settle()
+    assert "recovery.late_session_closed" in ports.audits
+    assert ports.unpublished == unpublished_before
+    ports.return_gate.set()
+    await settle()
+    assert sup.ai_session is ports.starts[2]
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+
+
 async def test_recovery_session_after_end_closed() -> None:
     ports = GatedPorts()
     sup = _supervisor(ports)
