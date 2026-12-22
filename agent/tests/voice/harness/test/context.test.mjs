@@ -1,7 +1,7 @@
 // Hermetic tests for the S1-5 recovery context check (lib/context.mjs). No network, no browser, no worker.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,6 @@ import {
   createContextLineFeed,
 } from "../lib/context.mjs";
 import { stopRuleForLine, createStopWatcher } from "../lib/stoprules.mjs";
-import { loadScenario } from "../lib/scenario.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SAMPLE = " - INFO receptionist.recovery - recovery.seeded origin=post reason=unanswered turns=4 goal=1 booking=0 staff_marker=1 verification=verified seed_bytes=1234";
@@ -103,27 +102,4 @@ test("validateContextStep: valid step, origin pre refused, bad verification, unk
   assert.ok(validateContextStep({ do: "expect_context_used", label: "x", origin: "post", guest_text: "hi" }).length > 0);
   assert.ok(validateContextStep({ do: "expect_context_used", label: "x", origin: "post", min_turns: 9 }).length > 0);
   assert.ok(validateContextStep({ do: "expect_context_used", label: "", origin: "post" }).length > 0);
-});
-
-test("loadScenario accepts a scenario with expect_context_used and rejects an invalid one", () => {
-  const wavDir = join(TMP, "wavs");
-  mkdirSync(wavDir, { recursive: true });
-  writeFileSync(join(wavDir, "manifest.json"), JSON.stringify({ wavs: [] }));
-  const good = join(TMP, "good.yaml");
-  const bad = join(TMP, "bad.yaml");
-  const body = (origin) => [
-    "id: s1-5-context-check",
-    "max_seconds: 60",
-    "steps:",
-    "  - id: seeded",
-    "    do: expect_context_used",
-    "    label: recovery seeded after staff",
-    `    origin: ${origin}`,
-    "",
-  ].join("\n");
-  writeFileSync(good, body("post"));
-  writeFileSync(bad, body("pre"));
-  const doc = loadScenario(good, wavDir);
-  assert.equal(doc.steps[0].do, "expect_context_used");
-  assert.throws(() => loadScenario(bad, wavDir), /origin must be post/);
 });

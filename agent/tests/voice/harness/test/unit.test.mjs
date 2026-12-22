@@ -636,7 +636,7 @@ test("log tail: an unreadable worker log is refused before any reservation (miss
 test("log tail: the run's stop watcher starts at the end of the file recorded before the gate", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   const tailAt = src.indexOf("createLogTail(workerLogFile");
-  const reserveAt = src.indexOf("reserveCallRecord(ledgerPath");
+  const reserveAt = src.indexOf("reserveAhCall(ledgerPath");
   assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
   assert.match(src, /if \(stopWatch\) logComplete = stopWatch\.drain\(\)\.complete;/, "the drain sets log coverage");
   assert.ok(
