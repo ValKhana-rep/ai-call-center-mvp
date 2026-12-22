@@ -479,23 +479,19 @@ describe('wren route, slot accounting and origin check', () => {
     }
   });
 
-  it('an Origin listed in WREN_ALLOWED_ORIGINS passes; others do not', async () => {
-    const app = await makeApp({
-      upstream: answerUpstream('Yes.'),
-      env: { WREN_ALLOWED_ORIGINS: 'https://site.example' },
-    });
+  it('a foreign Origin is refused even with Sec-Fetch-Site absent and no other site configured', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
     try {
-      const allowed = await postWren(app.url, { question: 'Listed' }, { Origin: 'https://site.example' });
-      assert.equal(allowed.status, 200);
       const other = await postWren(app.url, { question: 'Other' }, { Origin: 'https://other.example' });
       assert.equal(other.status, 403);
-      assert.equal(app.stub.requests.length, 1);
+      assert.deepEqual(await other.json(), { error: 'origin_refused' });
+      assert.equal(app.stub.requests.length, 0);
     } finally {
       await app.close();
     }
   });
 
-  it('same-origin browser posts pass without an allowlist entry', async () => {
+  it('same-origin browser posts pass', async () => {
     const app = await makeApp({ upstream: answerUpstream('Yes.') });
     try {
       const res = await postWren(
@@ -557,10 +553,9 @@ const SITE_HOST = 'wren.example.test:8787';
 const SITE_ORIGIN = 'http://wren.example.test:8787';
 
 describe('wren route, same-host Origin on plain HTTP (Hub)', () => {
-  it('plain-HTTP same host:port Origin passes with no Sec-Fetch-Site and an empty allow-list', async () => {
+  it('plain-HTTP same host:port Origin passes with no Sec-Fetch-Site', async () => {
     const app = await makeApp({ upstream: answerUpstream('Yes.') });
     try {
-      assert.equal(app.config.allowedOrigins.length, 0);
       const res = await postRaw(app.url, { Host: SITE_HOST, Origin: SITE_ORIGIN });
       assert.equal(res.status, 200, res.text);
       assert.equal(app.stub.requests.length, 1);
@@ -667,7 +662,7 @@ describe('wren route, same-host Origin on plain HTTP (Hub)', () => {
     }
   });
 
-  it('HTTPS header case: Sec-Fetch-Site same-origin passes with an https Origin and no allow-list entry', async () => {
+  it('HTTPS header case: Sec-Fetch-Site same-origin passes with an https Origin', async () => {
     const app = await makeApp({ upstream: answerUpstream('Yes.') });
     try {
       const res = await postRaw(app.url, {

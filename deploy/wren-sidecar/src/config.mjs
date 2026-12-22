@@ -48,27 +48,6 @@ function integerWithDefault(env, name, fallback, min, max) {
   return number;
 }
 
-// Optional comma-separated list of exact origins (scheme://host[:port]) that may call the route.
-// 'null' is refused: a sandboxed or opaque origin is never a site this service serves.
-function allowedOrigins(env) {
-  const name = 'WREN_ALLOWED_ORIGINS';
-  const text = rawValue(env, name);
-  if (text === '') return Object.freeze([]);
-  const list = text.split(',').map((entry) => entry.trim());
-  for (const origin of list) {
-    let parsed;
-    try {
-      parsed = new URL(origin);
-    } catch {
-      throw new ConfigError(name, 'has an entry that is not an origin');
-    }
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.origin !== origin) {
-      throw new ConfigError(name, 'has an entry that is not an origin');
-    }
-  }
-  return Object.freeze(list);
-}
-
 function readConfigFile(name, path, readFileSync) {
   try {
     return readFileSync(path, 'utf8');
@@ -100,7 +79,6 @@ export function loadConfig(env, readFileSync) {
   const perDay = integerWithDefault(env, 'WREN_RATE_PER_DAY', 1000, 1, 1000);
   const maxOutputTokens = integerWithDefault(env, 'WREN_MAX_OUTPUT_TOKENS', 1024, 256, 2048);
   const upstreamTimeoutMs = integerWithDefault(env, 'WREN_UPSTREAM_TIMEOUT_MS', 6500, 1000, 7000);
-  const origins = allowedOrigins(env);
   const apiKey = loadApiKey(env, readFileSync);
   const knowledgePath = requiredString(env, 'WREN_KNOWLEDGE_FILE');
   const knowledgeText = loadKnowledge(
@@ -117,7 +95,6 @@ export function loadConfig(env, readFileSync) {
     perDay,
     maxOutputTokens,
     upstreamTimeoutMs,
-    allowedOrigins: origins,
     apiKey,
     knowledgeText,
     stateDir,

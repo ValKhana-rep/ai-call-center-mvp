@@ -79,16 +79,16 @@ function originIsOwnHost(origin, hostHeader) {
 // is Origin 'null'. Browsers send Sec-Fetch-Site only to trustworthy origins (HTTPS or localhost), so a Hub
 // page on plain HTTP sends an Origin and no Sec-Fetch-Site. Its own POST is accepted when the Origin's host
 // and port equal the Host header (the ingress passes the client's Host through). Any other Origin is refused
-// unless it is in WREN_ALLOWED_ORIGINS or Sec-Fetch-Site says same-origin. A request with neither header
-// (curl, server-side callers, older clients) is allowed here; the rate limits still apply to it.
-function originRefused(headers, allowedOrigins) {
+// unless Sec-Fetch-Site says same-origin. This is same-origin only: there is no allow-list of other sites.
+// A request with neither header (curl, server-side callers, older clients) is allowed here; the rate limits
+// still apply to it.
+function originRefused(headers) {
   const site = headers['sec-fetch-site'];
   if (site !== undefined && site !== 'same-origin') return true;
   const origin = headers.origin;
   if (origin === undefined) return false;
   if (typeof origin !== 'string' || origin === 'null') return true;
   if (site === 'same-origin') return false;
-  if (allowedOrigins.includes(origin)) return false;
   return !originIsOwnHost(origin, headers.host);
 }
 
@@ -120,7 +120,7 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
       });
     };
 
-    if (originRefused(req.headers, config.allowedOrigins)) {
+    if (originRefused(req.headers)) {
       return finish(403, 'origin_refused', { error: 'origin_refused' }, { Connection: 'close' });
     }
 

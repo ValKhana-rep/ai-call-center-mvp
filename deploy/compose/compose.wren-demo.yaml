@@ -31,7 +31,6 @@ services:
       - WREN_DAILY_CAP_USD=${WREN_DEMO_DAILY_CAP_USD:-1.00}
       - WREN_RATE_PER_MINUTE=30
       - WREN_RATE_PER_DAY=1000
-      - WREN_ALLOWED_ORIGINS=${WREN_ALLOWED_ORIGINS:-}
       - WREN_API_KEY_FILE=/run/secrets/wren_demo_anthropic_api_key
       - WREN_KNOWLEDGE_FILE=/srv/wren/wren-knowledge.json
       - WREN_STATE_DIR=/var/lib/wren
