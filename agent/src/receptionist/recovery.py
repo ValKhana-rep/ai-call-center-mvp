@@ -25,6 +25,7 @@ from typing import Final, Literal
 from livekit.agents import llm
 
 from receptionist import guest_context
+from receptionist.call_wiring import FIRST_SEED_PREAMBLE
 from receptionist.frappe_client import FrappeClient
 from receptionist.model_session import ModelSession, ModelSessionFactory
 
@@ -105,8 +106,8 @@ def format_mmss(ms: int) -> str:
 def turns_from_history(history: llm.ChatContext) -> list[Turn]:
     """The guest and receptionist turns of a session's history, oldest first.
 
-    Skips the recovery seed (a user message that starts with :data:`RECOVERY_PREAMBLE`), function
-    calls and outputs, and system or developer items.
+    Skips the seeds (a user message that starts with :data:`RECOVERY_PREAMBLE` or the first
+    session's ``FIRST_SEED_PREAMBLE``), function calls and outputs, and system or developer items.
     """
     turns: list[Turn] = []
     for item in history.items:
@@ -116,7 +117,7 @@ def turns_from_history(history: llm.ChatContext) -> list[Turn]:
         if not text:
             continue
         if item.role == "user":
-            if text.startswith(RECOVERY_PREAMBLE):
+            if text.startswith((RECOVERY_PREAMBLE, FIRST_SEED_PREAMBLE)):
                 continue
             turns.append(Turn(role="guest", text=text))
         elif item.role == "assistant":

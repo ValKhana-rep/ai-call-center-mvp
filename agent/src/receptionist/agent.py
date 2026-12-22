@@ -143,6 +143,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Then call escalate at once with request_type warm_transfer, even if the caller has not
       asked for a person. Say you are alerting the front desk urgently, and report the escalate
       result as its handoff_status says.
+      The escalate summary names the emergency in the caller's own words.
     - Give no medical, first-aid or safety advice. Do not discuss bookings, prices or anything
       else until the emergency has been handed on.
 
@@ -295,12 +296,14 @@ _EMERGENCY_ESCALATE_ENABLED: Final = (
     "- Then call escalate at once with request_type warm_transfer, even if the caller has not\n"
     "  asked for a person. Say you are alerting the front desk urgently, and report the escalate\n"
     "  result as its handoff_status says.\n"
+    "  The escalate summary names the emergency in the caller's own words.\n"
 )
 _EMERGENCY_ESCALATE_DISABLED: Final = (
     "- Then call escalate at once with request_type message, even if the caller has not asked\n"
     "  for a person, so the front desk is alerted urgently. Say you are alerting the front desk\n"
     "  urgently and that a person cannot join this call right now. Report the escalate result\n"
     "  as its handoff_status says.\n"
+    "  The escalate summary names the emergency in the caller's own words.\n"
 )
 
 

@@ -6,6 +6,7 @@ from typing import Any, cast
 
 from livekit.agents import llm
 
+from receptionist.call_wiring import FIRST_SEED_PREAMBLE
 from receptionist.recovery import (
     CALL_BLOCK_CAP_BYTES,
     CALL_FOOTER,
@@ -164,6 +165,7 @@ def test_turns_from_history_skips_seed_tools_and_system() -> None:
     history = llm.ChatContext.empty()
     history.add_message(role="system", content="system rules")
     history.add_message(role="user", content=RECOVERY_PREAMBLE + "\nearlier seed")
+    history.add_message(role="user", content=FIRST_SEED_PREAMBLE + "\nprior chat")
     history.add_message(role="user", content="hello there")
     history.add_message(role="assistant", content="hi")
     history.add_message(role="assistant", content="   ")
