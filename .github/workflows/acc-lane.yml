@@ -309,12 +309,20 @@ jobs:
           issue_keys "Administrator"
           adm_key="${ISSUED_KEY}"; adm_secret="${ISSUED_SECRET}"
 
+          # A person for the simulated test inbox (BL-01), on this job's disposable site only. Inserted
+          # through the normal document path, so the User guards run.
+          inbox_user="lane.inbox@example.test"
+          bench --site "${TEST_SITE}" execute frappe.client.insert --kwargs "{\"doc\": {\"doctype\": \"User\", \"email\": \"${inbox_user}\", \"first_name\": \"Lane Inbox\", \"send_welcome_email\": 0, \"roles\": [{\"role\": \"AI Test Inbox\"}]}}" > /dev/null
+          issue_keys "${inbox_user}"
+          inbox_key="${ISSUED_KEY}"; inbox_secret="${ISSUED_SECRET}"
+
           creds="${RUNNER_TEMP}/acc-lane-creds.json"
           jq -n \
             --arg rk "${rec_key}" --arg rs "${rec_secret}" \
             --arg tk "${tr_key}" --arg ts "${tr_secret}" \
             --arg ak "${adm_key}" --arg as "${adm_secret}" \
-            '{receptionist: {api_key: $rk, api_secret: $rs}, trusted_runtime: {api_key: $tk, api_secret: $ts}, administrator: {api_key: $ak, api_secret: $as}}' > "${creds}"
+            --arg iu "${inbox_user}" --arg ik "${inbox_key}" --arg is "${inbox_secret}" \
+            '{receptionist: {api_key: $rk, api_secret: $rs}, trusted_runtime: {api_key: $tk, api_secret: $ts}, administrator: {api_key: $ak, api_secret: $as}, test_inbox: {user: $iu, api_key: $ik, api_secret: $is}}' > "${creds}"
           chmod 600 "${creds}"
 
           echo "ACC_LANE_FRAPPE_URL=http://${TEST_SITE}:8000" >> "${GITHUB_ENV}"
