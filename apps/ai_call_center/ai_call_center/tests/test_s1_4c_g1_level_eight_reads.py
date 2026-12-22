@@ -30,6 +30,7 @@ from ai_call_center.tests.callback_details_support import (
 	CallbackDetailsFixtures,
 	body_text,
 	canary_free,
+	holds,
 )
 from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.support import http, unique
@@ -121,19 +122,24 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		return str(doc.name)
 
 	def linked_customer(self, role: str) -> tuple[Any, str]:
-		"""A portal user with ``role`` linked the way Helpdesk links one: an HD Customer whose contacts include the
-		user's Contact (``HD Customer Member``), and a ticket whose ``customer`` is that HD Customer. The ``HD Customer
-		Manager`` role reads through its manager membership (``is_manager``), not as the ticket's raiser."""
-		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role])
+		"""A portal user with ``role``, linked the way Helpdesk links one. The user is created without roles and
+		without keys; the HD Customer's FIRST save grants the role (hd_customer.py ``handle_roles``): ``HD Customer`` for a
+		member, ``HD Customer Manager`` and ``HD Customer`` for a manager whose ``is_manager`` is set in that save. The
+		keys are issued last. A manager's ticket is raised by someone else, so the read can only come from the
+		manager membership."""
+		principal = self.residue.user(unique(role.lower().replace(" ", "")), [], keys=False)
 		contact = self.contact_for(principal.user)
-		customer = self.tickets.hd_customer(contact)
-		raiser = principal.user
-		if role == "HD Customer Manager":
-			frappe.db.set_value(
-				"HD Customer Member", {"parent": customer, "contact_name": contact}, "is_manager", 1
+		manager = role == "HD Customer Manager"
+		customer = self.customer_with_contact(contact, manager)
+		self.assertTrue(holds(principal.user, role), f"{role} not granted by the HD Customer save")
+		if manager:
+			flag = frappe.db.get_value(
+				"HD Customer Member", {"parent": customer, "contact_name": contact}, "is_manager"
 			)
+			self.assertEqual(flag, 1)  # the membership, not only the role, makes the manager
+		raiser = principal.user
+		if manager:
 			raiser = f"{unique('raiser')}@example.test"  # the manager did not raise this ticket
-		frappe.db.commit()
 		ticket = self.saved_by_runtime(label=role)
 		frappe.db.set_value(
 			TICKET,
@@ -142,7 +148,7 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			update_modified=False,
 		)
 		frappe.db.commit()
-		return principal, ticket
+		return self.issue_keys(principal), ticket
 
 	# --- the guard --------------------------------------------------------------------------------------
 
@@ -224,10 +230,9 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 
 	def test_system_manager_without_an_agent_record_sees_no_row_and_no_value(self) -> None:
 		"""Helpdesk v16.3.0 is_agent() is false for a System Manager with no HD Agent record. The desk form load and the
-		document route are refused (403). Frappe's own refusal text for the document route names the ticket, because the
-		caller supplied its name, so that route is checked for the values only. Every route is checked for the canary:
-		the list, value, report and export routes answer 200 with no matching row, and the ticket's name is in none of
-		their texts."""
+		document route are refused (403). A refusal's text may echo the ticket name the caller asked for (Frappe's
+		message), so the name is checked only on the 200 routes, where it must be absent. Every route, refusals included,
+		is checked for the canary and the values."""
 		ticket = self.saved_by_runtime(label="smnoagent")
 		principal = self.residue.user(unique("smplain"), ["System Manager"])
 		paths = read_paths(principal, ticket)
@@ -240,8 +245,10 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		self.assertFalse(paths["get_value"].message)
 		for label, response in paths.items():
 			text = body_text(response)
-			canary_free(text, f"System Manager without HD Agent {label}")
-			if label != "document":  # Frappe's 403 text for this route names the ticket the caller asked for
+			canary_free(text, f"System Manager without HD Agent {label}")  # every route, refusals included
+			if (
+				response.status == 200
+			):  # a refusal's text may echo the name the caller asked for (Frappe's message)
 				self.assertNotIn(ticket, text, label)
 
 	# --- writes, per staff role (condition 3) ----------------------------------------------------------

@@ -8,10 +8,11 @@ import json
 from typing import Any
 
 import frappe
+from frappe.core.doctype.user.user import generate_keys
 
 from ai_call_center import callback_details, sessions
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
-from ai_call_center.tests.support import http, unique
+from ai_call_center.tests.support import Principal, http, unique
 
 TICKET = "HD Ticket"
 HEADER = sessions.SESSION_HEADER
@@ -54,6 +55,12 @@ def canary_free(text: str, label: str) -> None:
 	for needle in (CANARY_NAME, "Quillfeather", "15550100777", "0100777"):
 		if needle in text:
 			raise AssertionError(f"{needle!r} found in {label}")
+
+
+def holds(user: str, role: str) -> bool:
+	"""Whether ``user`` holds ``role`` in the database (not a cached role list)."""
+	frappe.db.rollback()
+	return bool(frappe.db.exists("Has Role", {"parent": user, "parenttype": "User", "role": role}))
 
 
 def body_text(response: Any) -> str:
@@ -116,49 +123,42 @@ class CallbackDetailsFixtures:
 			on_worker=on_worker,
 		)
 
-	def staff_with_agent(self, role: str) -> Any:
-		"""A staff user with ``role`` AND an active HD Agent record. Helpdesk v16.3.0 ``is_agent`` (utils.py) is true
-		only for Administrator, for an HD Agent record, or for the Agent and Agent Manager roles, so a System Manager
-		without the record is no agent and cannot open tickets that are not its own."""
-		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role])
+	def issue_keys(self, principal: Principal) -> Principal:
+		"""Issues the API key and secret LAST, after every role and link of the user is in place. A User save that
+		changes its role set or its user type revokes the keys (staff_sessions.on_user_change, a fail-closed
+		revocation that must not be bypassed): a key issued before the HD Agent or HD Customer write is revoked."""
+		principal.api_secret = generate_keys(principal.user)["api_secret"]
+		principal.api_key = frappe.db.get_value("User", principal.user, "api_key")
+		frappe.db.commit()
+		return principal
+
+	def staff_with_agent(self, role: str) -> Principal:
+		"""A staff user with ``role`` AND an active HD Agent record, keys issued last. Helpdesk v16.3.0 ``is_agent``
+		(utils.py) is true only for Administrator, for an HD Agent record, or for the Agent and Agent Manager roles, so a
+		System Manager without the record is no agent. The HD Agent insert adds the ``Agent`` role to the user
+		(hd_agent.py ``set_user_roles``), so it runs before the keys are issued."""
+		principal = self.residue.user(unique(role.lower().replace(" ", "")), [role], keys=False)
 		frappe.get_doc(
 			{"doctype": "HD Agent", "user": principal.user, "agent_name": role, "is_active": 1}
 		).insert(ignore_permissions=True)
 		frappe.db.commit()
 		self.tickets.agents.append(principal.user)
-		return principal
+		self.assertTrue(holds(principal.user, role), f"{role} not held before the keys are issued")
+		return self.issue_keys(principal)
 
-	def row(self, ticket: str):
-		frappe.db.rollback()  # fresh snapshot: the request committed in another connection
-		return frappe.db.get_value(
-			TICKET,
-			ticket,
-			[NAME, NUMBER, SAVED_AT, "ai_callback", "ai_handoff_type", "ai_handoff_status", "status"],
-			as_dict=True,
-		)
-
-	def empty(self, ticket: str) -> bool:
-		row = self.row(ticket)
-		return not (row[NAME] or row[NUMBER] or row[SAVED_AT])
-
-	def saved_by_runtime(self, *, label: str = "saved") -> str:
-		"""A callback ticket with the canary details saved through the method (the normal route)."""
-		session = self.new_session()
-		ticket = self.escalate(session)
-		response = self.set_details(session, ticket, key=unique(label))
-		self.assertEqual(response.status, 200, response.body)
-		return ticket
-
-	def canary_rows_since(self, doctype: str, since: Any) -> list[Any]:
-		frappe.db.rollback()
-		return frappe.get_all(doctype, filters={"creation": [">=", since]}, fields=["*"])
-
-	def assert_no_canary_since(self, since: Any) -> None:
-		for doctype in CANARY_DOCTYPES:
-			rows = self.canary_rows_since(doctype, since)
-			canary_free(
-				json.dumps([{k: str(v) for k, v in row.items()} for row in rows], default=str), doctype
-			)
+	def customer_with_contact(self, contact: str, manager: bool) -> str:
+		"""An HD Customer whose contact is a manager (``is_manager`` set in the FIRST save, which is what makes
+		hd_customer.py ``handle_roles`` grant ``HD Customer Manager``) or a member."""
+		doc = frappe.get_doc(
+			{
+				"doctype": "HD Customer",
+				"customer_name": unique("hdcust"),
+				"contacts": [{"contact_name": contact, "is_manager": 1 if manager else 0}],
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.tickets.hd_customers.append(doc.name)
+		return str(doc.name)
 
 	def drop_event_deliveries(self) -> None:
 		"""Removes the AI Event Delivery rows (and their audit rows) that staff actions on these tickets emit, as
