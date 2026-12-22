@@ -68,6 +68,7 @@ SERVER_FIELDS: dict[str, dict[str, tuple[str, Any]]] = {
                 "floor_unverifiable",
                 "no_show",
                 "ai_unavailable",
+                "provider_error",
             ),
         ),
         "by": ("enum", ("guest", "staff", "system")),
