@@ -736,3 +736,66 @@ async def test_an_end_with_the_session_already_gone_is_skipped_and_audited(
         assert writer.state == "skipped"
     assert requests_to(site, END_LOG) == []
     assert audits.count("call_log.end_skipped") == 1
+
+
+# --- the limitation L-58 in agent/README.md: what it claims, tested --------------------------
+
+
+async def test_a_lost_end_leaves_the_row_in_progress_and_is_audited_at_shutdown(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    audits: list[str] = []
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup", audit=audits.append)
+        writer.start()
+        await settle_tasks()
+        site.fail_before.extend([httpx2.ConnectError("down")] * 3)  # every end attempt is lost
+        with pytest.raises(CallLogNotConfirmed):
+            await writer.end(disconnected=False)  # the finalizer's attempt, not confirmed
+        await writer.end_at_shutdown(disconnected=False)  # the shutdown's one attempt
+        assert writer.state == "lost"
+    (log,) = site.call_logs.values()
+    assert log.status == "In Progress" and log.ended_at == log.started_at  # nothing repairs it
+    assert "call_log.end_retry" in audits and "call_log.end_lost" in audits
+
+
+async def test_a_lost_start_is_repaired_by_the_end(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    audits: list[str] = []
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = writer_for(call, site, reason="guest_hangup", audit=audits.append)
+        site.fail_before.extend([httpx2.ConnectError("down")] * 3)  # every start attempt is lost
+        writer.start()
+        await settle_tasks()
+        await asyncio.sleep(2.2)  # the start's own pauses between its three attempts (real time)
+        assert "call_log.start_lost" in audits
+        assert site.call_logs == {}  # no row yet: the start never reached the server
+        await writer.end(disconnected=False)
+    (log,) = site.call_logs.values()
+    assert log.status == "Completed"
+    (end,) = requests_to(site, END_LOG)
+    assert end.params["started_at"] == log.started_at.isoformat()  # the connect time, from the end
+
+
+async def test_an_end_clock_more_than_300_seconds_ahead_is_refused_and_the_row_stays_in_progress(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    ahead = {"seconds": 0}
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = CallLogWriter(
+            call.trusted,
+            call.runtime,
+            call_key=REF,
+            clock=lambda: site.now + timedelta(seconds=ahead["seconds"]),
+            end_reason=lambda: "guest_hangup",
+        )
+        writer.start()
+        await settle_tasks()
+        ahead["seconds"] = 301  # the worker's clock is ahead of the server's
+        await writer.end(disconnected=False)
+        assert writer.state == "refused"
+    (log,) = site.call_logs.values()
+    assert log.status == "In Progress"
+    (end,) = requests_to(site, END_LOG)
+    assert end.params["ended_at"] > site.now.isoformat()
