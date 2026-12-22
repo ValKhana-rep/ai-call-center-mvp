@@ -11,12 +11,14 @@ const URL_SPAN = /(?<![\/\\])\b(?:https?|wss?):\/\/[^\s"']*/gi;
 const URL_HINT = /(?:https?|wss?):\/\//i;
 // A file:// URL carries a local path, so it is a path, not a URL: everything after file:// is masked (to the closing quote or
 // the end of the line). The scheme stays visible: file://[PATH].
-// The span end follows the SURROUNDING quote. Only a double-quoted span ends at the next double quote (a URL never contains a
-// raw double quote). Single-quoted and unquoted spans run to the end of the line: an apostrophe in a file name (O'Connor,
-// Bob',Notes) makes a single quote unreliable as a closing quote, so over-masking is accepted.
-const FILE_URL_DQ = /(?<=")file:\/\/[^"\r\n]*(?=")/gi;
-// The unquoted rule must not match a span the quoted rules already masked (its own replacement starts with file://[PATH]).
-const FILE_URL_FREE = /file:\/\/(?!\[PATH\])[^\r\n]*/gi;
+// The span end follows the SURROUNDING quote. A double-quoted span ends at a double quote only when it is the last one on the
+// line (a file name may hold a raw double quote); otherwise it runs to the end of the line. Single-quoted and unquoted spans
+// run to the end of the line: an apostrophe in a file name (O'Connor, Bob',Notes) makes a single quote unreliable as a closing
+// quote, so over-masking is accepted.
+const FILE_URL_DQ = /(?<=")file:\/\/[^"\r\n]*(?="[^"\r\n]*(?:[\r\n]|$))/gi;
+// The unquoted rule must not match a span the quoted rule already masked. That mask is file://[PATH] directly followed by the
+// last double quote on the line, after an opening quote; a literal "[PATH]" anywhere else in the input is masked like any path.
+const FILE_URL_FREE = /file:\/\/(?!(?<="file:\/\/)\[PATH\]"[^"\r\n]*(?:[\r\n]|$))[^\r\n]*/gi;
 const PLACEHOLDER = /\u0000(\d+)\u0000/g;
 
 // Absolute paths never reach evidence: the operator's ledger, run root, env file, worker log, install folders and the

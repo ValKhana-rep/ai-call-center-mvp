@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -678,6 +679,226 @@ async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body
     for fragment in fragments:
         assert fragment not in body
     assert "[redacted:" in body
+
+
+async def _stored_texts(buffer: CallTranscript, clock: FakeClock, codes: IssuedCodes) -> list[str]:
+    """The text of every segment the server would store, in the sent order."""
+    body = await _stored_body(buffer, clock, codes)
+    return [segment["text"] for segment in json.loads(body)["segments"]]
+
+
+SIX = "[redacted:number]"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "stored"),
+    [
+        ("it is five six\u2026", "seven eight", [f"it is {SIX}\u2026", SIX]),
+        ("it is five six", "\u2013 seven eight", [f"it is {SIX}", f"\u2013 {SIX}"]),
+        ("it is five six \u2014", "seven eight", [f"it is {SIX} \u2014", SIX]),
+        ('it is "five six"', "seven eight", [f'it is "{SIX}"', SIX]),
+        ("it is five six", "'seven eight'", [f"it is {SIX}", f"'{SIX}'"]),
+        ("it is \u2018five six\u2019", "seven eight", [f"it is \u2018{SIX}\u2019", SIX]),
+        ("it is five six", "\u201cseven eight\u201d", [f"it is {SIX}", f"\u201c{SIX}\u201d"]),
+    ],
+)
+async def test_spoken_digits_split_at_edge_punctuation_are_not_stored(
+    first: str, second: str, stored: list[str]
+) -> None:
+    buffer, clock = _transcript_of([user(first, BASE), user(second, BASE + timedelta(seconds=1))])
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == stored
+
+
+# Each view (all speakers, guest only, receptionist only) is matched on the original texts, so a
+# mask from one view cannot hide a run from another.
+
+
+@pytest.mark.parametrize(("outer", "inner"), [(user, assistant), (assistant, user)])
+@pytest.mark.parametrize(
+    ("between", "stored_between"),
+    [
+        ("\u201c56 is the room number.\u201d", "\u201c[redacted:code] is the room number.\u201d"),
+        ("56 is the room number.", "[redacted:code] is the room number."),
+    ],
+)
+async def test_a_code_split_around_the_other_speaker_is_not_stored(
+    outer: Any, inner: Any, between: str, stored_between: str
+) -> None:
+    buffer, clock = _transcript_of(
+        [
+            outer("12", BASE),
+            inner(between, BASE + timedelta(seconds=1)),
+            outer("34", BASE + timedelta(seconds=2)),
+        ]
+    )
+    codes = issued("1234")
+    assert await _stored_texts(buffer, clock, codes) == [
+        "[redacted:code]",
+        stored_between,
+        "[redacted:code]",
+    ]
+    assert buffer.segments(codes)[1] == {"code": 1}
+
+
+async def test_a_card_split_around_a_receptionist_number_is_not_stored() -> None:
+    buffer, clock = _transcript_of(
+        [
+            user("4111 1111", BASE),
+            assistant("12 rooms are free", BASE + timedelta(seconds=1)),
+            user("1111 1111", BASE + timedelta(seconds=2)),
+        ]
+    )
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == [
+        "[redacted:card]",
+        "[redacted:card] rooms are free",
+        "[redacted:card]",
+    ]
+    assert buffer.segments(IssuedCodes())[1] == {"card": 1}
+
+
+@pytest.mark.parametrize(
+    ("turns", "stored"),
+    [
+        # A code match and a wider digit run overlap in the second turn.
+        (
+            [user("room 12", BASE), user("34 56 today", BASE + timedelta(seconds=1))],
+            ["room [redacted:code]", "[redacted:code] today"],
+        ),
+        # The runs of two views overlap in the first turn.
+        (
+            [
+                user("12", BASE),
+                assistant("56 noted", BASE + timedelta(seconds=1)),
+                user("34 78", BASE + timedelta(seconds=2)),
+            ],
+            ["[redacted:code]", "[redacted:code] noted", "[redacted:code]"],
+        ),
+    ],
+)
+async def test_overlapping_matches_in_one_turn_are_replaced_once(
+    turns: list[Any], stored: list[str]
+) -> None:
+    buffer, clock = _transcript_of(turns)
+    codes = issued("1234")
+    assert await _stored_texts(buffer, clock, codes) == stored
+    assert buffer.segments(codes)[1] == {"code": 1}
+
+
+# Per-turn matches and cross-turn ranges: a range that cuts into a match takes all of it.
+
+_PLACEHOLDERS = re.compile(r"\[redacted:[a-z]+\]")
+TURN_LISTS = [
+    ["it is blue-falcon-1234\u2026", "56"],
+    ["\u201ca9Bx7Qm21234\u201d", "5678"],
+    ["it is 12\u2026", "34@example.com"],
+    ["12", "34 is free", "56a9Bx7Qm2Lp"],
+    ["blue-falcon-1234", "56"],
+    ["12", "56a9Bx7Qm2Lp"],
+    ["call 555 123", "4567 today"],
+    ["mail jane.doe@example.com or 12", "34"],
+    ["a9Bx7Qm2Lp4Z 12", "34"],
+    ["APMT-00012", "34"],
+    ["ref 12", "34 for APMT-00012"],
+    ["password is hunter2x 12", "34"],
+    ["the password is ab-1234", "56"],
+    ["my pin is 12", "34!"],
+    ["4111 1111 1111 1111", "12"],
+    ["four eight one", "5 1 6 7 8"],
+    ["is it 12?", "- 34@example.com"],
+    # An issued code inside a secret value: SECRET runs over the placeholder the code rule left.
+    ["pin x-48 15 16-word"],
+    ["my pin is A-four eight one five one six-Z"],
+    ["pin x-48 15 16-word 12", "34"],
+    # Three turns: a short middle turn, a code split three ways, and a middle turn with
+    # ranges at both edges.
+    ["12", "3", "4a9Bx7Qm2Lp5"],
+    ["my code is 48", "15", "16, and my email 99x@a.io"],
+    ["my number is 55", "51 then bob@x.io and 02", "98a9Bx7Qm2Lp"],
+    # Dashes and quotes at the join that the per-turn match may include.
+    ["my account is 12\u2013", "\u20133456abcdefgh"],
+    ["card 4111\u2014", "\u20141111 1111 1111\u201d"],
+    ["it\u2019s 12\u2019", "\u201934@example.com"],
+]
+
+
+def _masked(original: str, redacted: str) -> set[int]:
+    """The positions of ``original`` that ``redacted`` replaced with a placeholder."""
+    pieces = [re.escape(piece) for piece in _PLACEHOLDERS.split(redacted)]
+    found = re.fullmatch("(.*?)".join(pieces), original, re.DOTALL)
+    assert found is not None, redacted
+    return {n for group in range(1, len(pieces)) for n in range(*found.span(group))}
+
+
+@pytest.mark.parametrize("speakers", [(user, user, user), (user, assistant, user)])
+@pytest.mark.parametrize("turns", TURN_LISTS)
+def test_what_is_masked_in_a_turn_alone_is_masked_in_the_transcript(
+    turns: list[str], speakers: tuple[Any, ...]
+) -> None:
+    buffer, _ = _transcript_of(
+        [speakers[n](text, BASE + timedelta(seconds=n)) for n, text in enumerate(turns)]
+    )
+    codes = issued()
+    segments, _ = buffer.segments(codes)
+    stored = [item["text"] for item in segments if item["kind"] in ("guest", "ai")]
+    for original, final in zip(turns, stored, strict=True):
+        alone = _masked(original, redact_text(original, codes)[0])
+        assert alone <= _masked(original, final), (original, final)
+
+
+@pytest.mark.parametrize(
+    ("turns", "stored", "kind"),
+    [
+        (
+            ["it is blue-falcon-1234\u2026", "56"],
+            ["it is [redacted:token]\u2026", "[redacted:token]"],
+            "token",
+        ),
+        (["blue-falcon-1234", "56"], ["[redacted:token]", "[redacted:token]"], "token"),
+        (
+            ["\u201ca9Bx7Qm21234\u201d", "5678"],
+            ["\u201c[redacted:token]\u201d", "[redacted:token]"],
+            "token",
+        ),
+        (
+            ["it is 12\u2026", "34@example.com"],
+            ["it is [redacted:email]\u2026", "[redacted:email]"],
+            "email",
+        ),
+        (["APMT-00012", "34"], ["[redacted:booking]", "[redacted:booking]"], "booking"),
+        (
+            ["the password is ab-1234", "56"],
+            ["the password is [redacted:secret]", "[redacted:secret]"],
+            "secret",
+        ),
+        (["four eight one", "5 1 6 7 8"], ["[redacted:code]", "[redacted:code]"], "code"),
+        (["pin x-48 15 16-word"], ["pin [redacted:code]"], "code"),
+        (["my pin is A-four eight one five one six-Z"], ["my pin is [redacted:code]"], "code"),
+    ],
+)
+async def test_a_cross_turn_range_takes_the_whole_match_it_cuts_into(
+    turns: list[str], stored: list[str], kind: str
+) -> None:
+    buffer, clock = _transcript_of(
+        [user(text, BASE + timedelta(seconds=n)) for n, text in enumerate(turns)]
+    )
+    assert await _stored_texts(buffer, clock, issued()) == stored
+    assert buffer.segments(issued())[1] == {kind: 1}
+
+
+async def test_a_token_after_a_receptionist_number_is_masked_whole() -> None:
+    buffer, clock = _transcript_of(
+        [
+            user("12", BASE),
+            assistant("34 is free", BASE + timedelta(seconds=1)),
+            user("56a9Bx7Qm2Lp", BASE + timedelta(seconds=2)),
+        ]
+    )
+    assert await _stored_texts(buffer, clock, IssuedCodes()) == [
+        "[redacted:token]",
+        "[redacted:token] is free",
+        "[redacted:token]",
+    ]
+    assert buffer.segments(IssuedCodes())[1] == {"token": 1}
 
 
 async def test_a_guest_split_with_an_ai_turn_between_the_halves_is_not_stored() -> None:

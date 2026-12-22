@@ -90,12 +90,20 @@ _SEPARATOR: Final = r"[\s,.\-]*"
 # ("4111 1111 1,", "is it 1234?") are not part of the joined speech: they are left out of the join
 # and kept in the stored text.
 _TURN_JOIN: Final = "\n"
-_TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-"
+_TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-\u2026\u2013\u2014\"'\u2018\u2019\u201c\u201d"
 _DIGIT: Final = re.compile(r"[0-9]")
 # The characters a card or a digit run may have between its digits.
 _RUN_GAP: Final = re.compile(r"[\s().-]*")
-# When matches overlap, the kind that ranks highest is kept.
-_KIND_RANK: Final[dict[str, int]] = {"code": 3, "card": 2, "number": 1}
+# When matches overlap, the kind that ranks highest is kept (the order ``redact_text`` runs in).
+_KIND_RANK: Final[dict[str, int]] = {
+    "code": 7,
+    "email": 6,
+    "secret": 5,
+    "token": 4,
+    "booking": 3,
+    "card": 2,
+    "number": 1,
+}
 # The rules of the cross-turn pass (the issued codes are matched in the joined text as well).
 _CROSS_RULES: Final = frozenset({"code", "card", "number"})
 
@@ -120,6 +128,11 @@ def luhn_valid(digits: str) -> bool:
                 value -= 9
         total += value
     return total % 10 == 0
+
+
+def _is_card(run: str) -> bool:
+    digits = re.sub(r"\D", "", run)
+    return 13 <= len(digits) <= 19 and luhn_valid(digits)
 
 
 def _code_pattern(value: str) -> re.Pattern[str]:
@@ -183,14 +196,19 @@ def _secret_replacement(match: re.Match[str]) -> str:
     return f"{match.group(1)}{match.group(2)}{PLACEHOLDER.format(kind='secret')}"
 
 
-def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
-    """Redact one piece of speech, in the transcripts.md section 5 order.
+def _redact(
+    text: str, codes: IssuedCodes
+) -> tuple[str, dict[str, int], list[tuple[int, int, str]]]:
+    """``redact_text``, plus what it masked as (start, end, kind) spans of the original ``text``.
 
-    The exact issued codes come first, then e-mail, secret, token, booking, card (Luhn checked),
-    digit runs and spoken digit runs. Returns the text and the non-zero count of each kind. Pure:
-    nothing is logged.
+    The rules run one after another, so a later match can run over an earlier placeholder (a
+    secret value that holds an issued code). The spans follow every replacement back to the
+    original positions; where they cover each other, the highest-ranking kind wins.
     """
     counts: dict[str, int] = {}
+    # For each character of the current text: the original range it stands for, and its kind
+    # when it is part of a placeholder.
+    origin: list[tuple[int, int, str | None]] = [(n, n + 1, None) for n in range(len(text))]
 
     def run(
         pattern: re.Pattern[str],
@@ -198,23 +216,26 @@ def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
         kind: str,
         repl: Callable[[re.Match[str]], str],
     ) -> str:
+        edits: list[tuple[int, int, int]] = []  # (start, end, new length) in ``value``
+
         def counted(match: re.Match[str]) -> str:
             result = repl(match)
             if result != match.group(0):  # only a real replacement is counted
                 counts[kind] = counts.get(kind, 0) + 1
+                start = match.start(3) if kind == "secret" else match.start()
+                edits.append((start, match.end(), len(result) - (start - match.start())))
             return result
 
-        return pattern.sub(counted, value)
+        replaced = pattern.sub(counted, value)
+        for start, end, length in reversed(edits):
+            covered = origin[start:end]
+            kinds = [kind, *(found for _, _, found in covered if found is not None)]
+            top = max(kinds, key=_KIND_RANK.__getitem__)
+            origin[start:end] = [(covered[0][0], covered[-1][1], top)] * length
+        return replaced
 
-    def card(value: str) -> str:
-        def replace(match: re.Match[str]) -> str:
-            digits = re.sub(r"\D", "", match.group(0))
-            if not 13 <= len(digits) <= 19 or not luhn_valid(digits):
-                return match.group(0)
-            counts["card"] = counts.get("card", 0) + 1
-            return PLACEHOLDER.format(kind="card")
-
-        return CARD_RUN.sub(replace, value)
+    def card(match: re.Match[str]) -> str:
+        return PLACEHOLDER.format(kind="card") if _is_card(match.group(0)) else match.group(0)
 
     s = text
     for pattern in codes.patterns():
@@ -223,10 +244,22 @@ def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
     s = run(SECRET, s, "secret", _secret_replacement)
     s = run(TOKEN, s, "token", _mask("token"))
     s = run(BOOKING_REF, s, "booking", _mask("booking"))
-    s = card(s)
+    s = run(CARD_RUN, s, "card", card)
     s = run(NUMBER, s, "number", _mask("number"))
     s = run(SPOKEN_RUN, s, "number", _mask("number"))
-    return s, counts
+    spans = sorted({(lo, hi, kind) for lo, hi, kind in origin if kind is not None})
+    return s, counts, spans
+
+
+def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
+    """Redact one piece of speech, in the transcripts.md section 5 order.
+
+    The exact issued codes come first, then e-mail, secret, token, booking, card (Luhn checked),
+    digit runs and spoken digit runs. Returns the text and the non-zero count of each kind. Pure:
+    nothing is logged.
+    """
+    redacted, counts, _ = _redact(text, codes)
+    return redacted, counts
 
 
 def _crosses(start: int, end: int, joins: list[int]) -> bool:
@@ -262,36 +295,20 @@ def _card_windows(joined: str, joins: list[int]) -> list[tuple[int, int]]:
     return windows
 
 
-def _merge_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
-    """Overlapping matches become one span, of the kind that ranks highest, in order."""
-    merged: list[tuple[int, int, str]] = []
-    for start, end, kind in sorted(spans):
-        if merged and start < merged[-1][1]:
-            last_start, last_end, last_kind = merged[-1]
-            if _KIND_RANK.get(kind, 0) > _KIND_RANK.get(last_kind, 0):
-                last_kind = kind
-            merged[-1] = (last_start, max(last_end, end), last_kind)
-        else:
-            merged.append((start, end, kind))
-    return merged
-
-
-def redact_across(
+def _view_matches(
     texts: list[str],
+    view: list[int],
     codes: IssuedCodes,
     rules: frozenset[str],
-) -> tuple[list[str], dict[str, int]]:
-    """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
+) -> list[tuple[str, list[tuple[int, int, int]]]]:
+    """The sensitive runs of one view (the turns ``view``, in order), matched on the joined turns.
 
-    Each turn is taken without its edge punctuation and whitespace (``_TURN_EDGE``); the bodies
-    are joined with a turn break and matched with the ``rules`` ("code", "card", "number": the
-    issued codes, the Luhn-valid cards, the digit and spoken digit runs). A card or number match
-    is kept only when it contains a turn break: a match inside one turn is left to ``redact_text``,
-    which sees the whole turn. Each kept match is replaced in the turn body it falls in, the edge
-    punctuation stays, and each match is counted once. Pure.
+    Each turn is taken without its edge punctuation and whitespace (``_TURN_EDGE``) and the bodies
+    are joined with a turn break. A card or number match is kept only when it contains a turn
+    break: a match inside one turn is left to ``redact_text``, which sees the whole turn. Returns
+    each match as its kind and its (turn, start, end) ranges in the original turn texts.
     """
-    bodies = [text.strip(_TURN_EDGE) for text in texts]
-    leads = [len(text) - len(text.lstrip(_TURN_EDGE)) for text in texts]
+    bodies = [texts[turn].strip(_TURN_EDGE) for turn in view]
     starts: list[int] = []
     position = 0
     for body in bodies:
@@ -311,27 +328,88 @@ def redact_across(
             for match in pattern.finditer(joined):
                 if _crosses(match.start(), match.end(), joins):
                     spans.append((match.start(), match.end(), "number"))
-    merged = _merge_spans(spans)
+    leads = [len(texts[turn]) - len(texts[turn].lstrip(_TURN_EDGE)) for turn in view]
+    matches: list[tuple[str, list[tuple[int, int, int]]]] = []
+    for span_start, span_end, kind in spans:
+        ranges: list[tuple[int, int, int]] = []
+        # The first body that can overlap the span, found by its start offset.
+        index = bisect.bisect_right(starts, span_start) - 1
+        while index < len(starts) and starts[index] < span_end:
+            body, lead, start = bodies[index], leads[index], starts[index]
+            lo, hi = max(span_start, start), min(span_end, start + len(body))
+            if lo < hi:
+                ranges.append((view[index], lead + lo - start, lead + hi - start))
+            index += 1
+        matches.append((kind, ranges))
+    return matches
+
+
+def redact_across(
+    texts: list[str],
+    views: list[list[int]],
+    codes: IssuedCodes,
+    rules: frozenset[str],
+) -> tuple[list[str], dict[str, int]]:
+    """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
+
+    Every view (a list of turn positions) is matched with the ``rules`` ("code", "card", "number":
+    the issued codes, the Luhn-valid cards, the digit and spoken digit runs) on the original texts,
+    before anything is masked. A turn that has such a range also takes everything ``redact_text``
+    masks in the original turn (``_redact``): replacing only the range could leave the rest of an
+    e-mail, secret or token unmatched and readable. In each turn the overlapping and adjacent
+    ranges of all matches are merged and replaced once. Matches that share a merged range are one
+    run: it is counted once, with the kind that ranks highest. Pure.
+    """
+    matches = [match for view in views for match in _view_matches(texts, view, codes, rules)]
+    ranges: list[list[tuple[int, int, int]]] = [[] for _ in texts]
+    for index, (_, parts) in enumerate(matches):
+        for turn, lo, hi in parts:
+            ranges[turn].append((lo, hi, index))
+    # A turn that is changed here takes all of its per-turn spans: what is left of it might no
+    # longer match the rule that would have masked it.
+    for turn, text in enumerate(texts):
+        if not ranges[turn]:
+            continue
+        for start, end, kind in _redact(text, codes)[2]:
+            ranges[turn].append((start, end, len(matches)))
+            matches.append((kind, []))
+    parent = list(range(len(matches)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    blocks: list[list[tuple[int, int, int]]] = []  # (start, end, a match) per turn
+    for found in ranges:
+        merged: list[tuple[int, int, int]] = []
+        for lo, hi, index in sorted(found):
+            if merged and lo <= merged[-1][1]:
+                start, end, first = merged[-1]
+                parent[root(index)] = root(first)
+                merged[-1] = (start, max(end, hi), first)
+            else:
+                merged.append((lo, hi, index))
+        blocks.append(merged)
+    kinds: dict[int, str] = {}
+    for index, (kind, _) in enumerate(matches):
+        run = root(index)
+        if run not in kinds or _KIND_RANK[kind] > _KIND_RANK[kinds[run]]:
+            kinds[run] = kind
     counts: dict[str, int] = {}
-    for _, _, kind in merged:
+    for kind in kinds.values():
         counts[kind] = counts.get(kind, 0) + 1
     redacted: list[str] = []
-    for text, body, lead, start in zip(texts, bodies, leads, starts, strict=True):
-        if not body:
-            redacted.append(text)
-            continue
-        end = start + len(body)
+    for text, turn_blocks in zip(texts, blocks, strict=True):
         pieces: list[str] = []
         cursor = 0
-        for span_start, span_end, kind in merged:
-            lo, hi = max(span_start, start), min(span_end, end)
-            if lo >= hi:
-                continue
-            pieces.append(body[cursor : lo - start])
-            pieces.append(PLACEHOLDER.format(kind=kind))
-            cursor = hi - start
-        pieces.append(body[cursor:])
-        redacted.append(text[:lead] + "".join(pieces) + text[lead + len(body) :])
+        for lo, hi, index in turn_blocks:
+            pieces.append(text[cursor:lo])
+            pieces.append(PLACEHOLDER.format(kind=kinds[root(index)]))
+            cursor = hi
+        pieces.append(text[cursor:])
+        redacted.append("".join(pieces))
     return redacted, counts
 
 
@@ -459,22 +537,19 @@ class CallTranscript:
             segments.append(segment)
         # The speech turns in call order (markers and staff intervals are not speech and do not
         # separate them). A sensitive run can be split across turns, so the issued codes, the
-        # cards and the digit runs that cross a turn break are matched over the joined turns
-        # first: all of them, then the guest's turns alone and the receptionist's turns alone (a
-        # turn of the other speaker between two halves does not stop the join). Then each turn is
-        # redacted on its own. Masking inside a turn only adds placeholders, which are not digits,
-        # so no digit run can newly cross a break.
+        # cards and the digit runs that cross a turn break are matched over the joined turns:
+        # all of them, the guest's turns alone and the receptionist's turns alone (a turn of the
+        # other speaker between two halves does not stop the join). A masked part is no longer
+        # visible to a later match, so all three views are matched on the original texts and
+        # replaced once. Then each turn is redacted on its own.
         texts = [segments[index]["text"] for index in speech]
-        kinds = [segments[index]["kind"] for index in speech]
-        texts, found = redact_across(texts, codes, _CROSS_RULES)
+        views = [list(range(len(speech)))]
+        views += [
+            [position for position, index in enumerate(speech) if segments[index]["kind"] == kind]
+            for kind in ("guest", "ai")
+        ]
+        texts, found = redact_across(texts, views, codes, _CROSS_RULES)
         _add_counts(counts, found)
-        for kind in ("guest", "ai"):
-            where = [position for position, name in enumerate(kinds) if name == kind]
-            speech_part = [texts[position] for position in where]
-            part, found = redact_across(speech_part, codes, _CROSS_RULES)
-            _add_counts(counts, found)
-            for position, text in zip(where, part, strict=True):
-                texts[position] = text
         for position, text in enumerate(texts):
             redacted, found = redact_text(text, codes)
             texts[position] = redacted

@@ -2159,6 +2159,21 @@ test("file:// URLs are masked as local paths, Windows and POSIX alike", () => {
   assert.equal(r.redact("fetch https://example.test/x and wss://example.test/y"), "fetch https://example.test/x and wss://example.test/y", "network URLs stay");
 });
 
+// P-32: a double quote inside a double-quoted file URL does not end the span: only the last double quote on the line does.
+test("a double-quoted file URL that holds a double quote is masked whole", () => {
+  const r = makeRedactor([]);
+  const inner = r.redact('open "file:///home/op/a"b/private.json" failed');
+  assert.equal(inner, 'open "file://[PATH]', "not the line's last double quote: masked to the end of the line");
+  assert.equal(r.redact('open "file:///home/op/a"b/private.json"\nnext'), 'open "file://[PATH]\nnext', "the next line stays");
+});
+
+// A literal "[PATH]" in the input is not our own mask: the file URL rule still masks the rest of its line.
+test("a literal [PATH] after file:// does not keep the rest of the line", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("see file://[PATH]/home/op/private.json"), "see file://[PATH]");
+  assert.equal(r.redact("see file://[PATH] private notes.txt\nnext"), "see file://[PATH]\nnext", "the next line stays");
+});
+
 // Round 8, item 3: a file URL with an apostrophe and a space, built by Node's own pathToFileURL, in each quoting context.
 test("file URL with an apostrophe and a space is masked whole in double quotes, single quotes and unquoted", async () => {
   const { pathToFileURL } = await import("node:url");
@@ -2168,7 +2183,7 @@ test("file URL with an apostrophe and a space is masked whole in double quotes, 
   const dq = r.redact(`open "${url}" failed`);
   const sq = r.redact(`open '${url}' failed`);
   const bare = r.redact(`open ${url} failed`);
-  assert.equal(dq, 'open "file://[PATH]" failed', "double-quoted: the span ends at the next double quote");
+  assert.equal(dq, 'open "file://[PATH]" failed', "double-quoted: closed by the last double quote on the line; any later double quote masks to the line end");
   assert.equal(sq, "open 'file://[PATH]", "single-quoted: masked to the end of the line (over-masking is accepted)");
   assert.equal(bare, "open file://[PATH]", "unquoted: the span runs to the end of the line");
   for (const out of [dq, sq, bare]) assert.equal(/Connor|Private|Report/.test(out), false, "no path segment survives: " + out);
