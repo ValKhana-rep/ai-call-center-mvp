@@ -92,12 +92,21 @@ COMMITTED = outcome("committed", changed=True, live=True, n=1)
 
 
 class StubSupervisor:
-    """The supervisor's read side for the activation: the epoch, the end and the metadata."""
+    """The supervisor's read side for the activation: the epoch, the end, the metadata and the
+    admission (closed once a recovery or a return to the AI has begun)."""
 
     def __init__(self, *, epoch: int = 5, ended: bool = False, written: bool = True) -> None:
         self.machine = SimpleNamespace(ctx=SimpleNamespace(epoch=epoch), ended=ended)
         self._written = written
+        self._admitting = True
         self.waited: list[tuple[int, int]] = []
+
+    def admitting(self) -> bool:
+        return self._admitting
+
+    def close_admissions(self) -> None:
+        """What a recovery does first (``worker.refuse_admissions``)."""
+        self._admitting = False
 
     async def metadata_written(self, epoch: int, timeout_ms: int) -> bool:
         self.waited.append((epoch, timeout_ms))
@@ -601,3 +610,74 @@ async def test_a_malformed_n_after_a_valid_one_forgets_the_first_entry() -> None
     assert ports.audits == ["call_live.no_escalation"]
     await ports.handlers[CLEAR_HEAD](CLEAR_HEAD)  # the first entry is still cleared
     assert trusted.calls[-1][2] == f"live-{CALL_KEY}-1-off"
+
+
+# --- P-156: the clear through the real supervisor finalizer --------------------------------------
+
+
+async def test_the_finalizer_retries_the_clear_same_key_and_ends_the_session_last() -> None:
+    escalations = EscalationMap()
+    _activated(escalations)
+    trusted = Scripted(outcome("pending"), outcome("committed", changed=True, live=False, n=1))
+    ports = Wired()
+    sup = _supervisor(ports)
+    effects = build(trusted=trusted, supervisor=sup, escalations=escalations, audit=ports.audit)
+    attempts: list[str] = []
+
+    async def clear_once_more(name: str) -> None:
+        attempts.append(name)
+        await effects[CLEAR_HEAD](name)
+
+    ports.handlers[CLEAR_HEAD] = clear_once_more
+    await _connected(sup, ports)
+    ports.now = 2 * 1000
+    await sup.guest_left("g1", "CLIENT_INITIATED")  # the call ends; the finalizer runs
+    await settle()
+    assert sup.machine.ended and sup.machine.ctx.finalized
+    # The clear failed once, then the same key was retried until it was confirmed.
+    assert attempts == [CLEAR_HEAD, CLEAR_HEAD]
+    assert [key for _m, _p, key in trusted.calls] == [f"live-{CALL_KEY}-1-off"] * 2
+    (entry,) = escalations.entries()
+    assert entry.live_off is True
+    # The end session is the last write, after the clear was confirmed.
+    assert ports.effects[-1] == "frappe.end_session"
+    assert "frappe.end_session" not in ports.effects[:-1]
+    assert "finalization.write_lost" not in ports.audits
+
+
+# --- P-154: no activation request once a recovery has begun ------------------------------------
+
+
+async def test_an_activation_sends_no_further_on_once_a_recovery_has_begun() -> None:
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1)
+    supervisor = StubSupervisor()
+
+    class RecoveryStartsAfterFirstSend(Scripted):
+        async def call(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            idempotency_key: str | None = None,
+            max_attempts: int | None = None,
+        ) -> CallOutcome:
+            answer = await super().call(
+                method, params, idempotency_key=idempotency_key, max_attempts=max_attempts
+            )
+            supervisor.close_admissions()  # T31 starts while the -on is still unanswered
+            return answer
+
+    trusted = RecoveryStartsAfterFirstSend(outcome("pending"))
+    ports = FakePorts()
+    effects = build(
+        trusted=trusted,
+        supervisor=supervisor,
+        escalations=escalations,
+        audit=ports.audit,
+        retry_ms=(1, 2),
+    )
+    await effects[SET_HEAD](SET_HEAD)
+    await asyncio.sleep(0.03)
+    assert len(trusted.calls) == 1
+    assert trusted.calls[0][2] == f"live-{CALL_KEY}-1-on"
