@@ -90,3 +90,50 @@ def test_harness_node_suite_passes() -> None:
         + "\noutput tail:\n"
         + _tail(result.stdout + result.stderr)
     )
+
+
+_TAP_SAMPLE = """TAP version 13
+# Subtest: refusal
+not ok 3 - checks the refusal
+  ---
+  error: 'expected 1 got 2'
+  ...
+ok 4 - another case
+"""
+
+
+def test_failures_quotes_each_tap_not_ok_line_with_its_yaml_block() -> None:
+    out = _failures(_TAP_SAMPLE)
+    assert "not ok 3 - checks the refusal" in out
+    assert "  error: 'expected 1 got 2'" in out
+    assert "  ..." in out
+    assert "ok 4 - another case" not in out
+
+
+def test_failures_reports_when_no_tap_not_ok_line_is_present() -> None:
+    assert _failures("ok 1 - a passing case\n# pass 1\n") == "(no `not ok` line found)"
+
+
+def test_npm_test_requests_the_tap_reporter_through_node_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run(
+        argv: list[str], timeout: int, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setenv("NODE_OPTIONS", "--no-warnings --test-reporter=spec")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setitem(globals(), "_run", fake_run)
+    test_harness_node_suite_passes()
+
+    npm_test = [env for argv, env in calls if argv == ["/bin/npm", "test"]]
+    assert len(npm_test) == 1
+    assert npm_test[0] is not None
+    tokens = npm_test[0]["NODE_OPTIONS"].split()
+    assert "--no-warnings" in tokens
+    assert "--test-reporter=tap" in tokens
+    assert "--test-reporter=spec" not in tokens
