@@ -372,12 +372,12 @@ def test_the_listener_is_put_back_and_never_switched_off_under_the_website_calls
     config = (ROOT / "agent/src/receptionist/config.py").read_text(encoding="utf-8")
     assert "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true" in config
     ops, off = _ops_block(), _turning_off_block()
-    assert "back to the value it had before this step" in ops
-    assert "`false`, unless `GUEST_TOKEN_ENABLED=true`" in ops
-    assert (
-        "`HANDOFF_ENDPOINT_ENABLED` to `false` there too, unless `GUEST_TOKEN_ENABLED=true`" in off
-    )
-    assert "then leave it `true`" in off
+    assert "Note the present value of `HANDOFF_ENDPOINT_ENABLED`" in ops
+    assert "back to the value noted in step 4" in ops
+    # Staff Join uses the same listener: turning the buttons off must not end staff handover.
+    assert "back to the value noted in operator step 4" in off
+    assert "Leave it `true` if staff Join or the website's calls" in off
+    assert "`HANDOFF_ENDPOINT_ENABLED` to `false`" not in off
 
 
 def test_restored_corrections_stay() -> None:
