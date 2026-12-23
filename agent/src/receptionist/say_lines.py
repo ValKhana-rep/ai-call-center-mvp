@@ -79,7 +79,9 @@ RECOVERY_TAIL: Final = (
 
 # The lines the machine asks for while the escalate tool call is still open (T10 and T11).
 TOOL_LINES: Final = frozenset({LINE_TRANSITION, LINE_NO_RECIPIENTS})
-TOOL_LINE_TAIL: Final = " Do not call any tool."
+# The tool result stays in the conversation, so the rule is for this one reply only.
+TOOL_LINE_TAIL: Final = " Do not call any tool in this reply; afterwards carry on as normal."
+ESCALATE_TOOL: Final = "escalate"  # the tool whose result carries the line
 
 AudioSource = Callable[[str], AsyncIterable[rtc.AudioFrame] | None]
 
@@ -106,6 +108,16 @@ def answers_tool_results(session: Any) -> bool:
         return bool(capabilities.auto_tool_reply_generation)
     except AttributeError, RuntimeError:
         return False
+
+
+def escalate_results(session: Any) -> int:
+    """How many ``escalate`` results the session's realtime model has been given. The SDK adds a
+    tool result to that context in the step that sends it, and not before: it waits until no speech
+    is current or queued (livekit-agents 1.8.12, agent_activity.py:5044, update_chat_ctx)."""
+    items = session.current_agent.realtime_llm_session.chat_ctx.items
+    return sum(
+        1 for item in items if item.type == "function_call_output" and item.name == ESCALATE_TOOL
+    )
 
 
 class LineSpeaker:
@@ -176,10 +188,11 @@ class LineSpeaker:
         it has the tool's result, and the SDK sends that result only when no speech is current or
         queued (livekit-agents 1.8.12, agent_activity.py:5044): the two wait for each other until
         the plugin gives up after 5 s (realtime_api.py:970). So a line asked for here (T10, T11) is
-        put in the tool result, and the model's own reply to that result is the line. The first
-        such reply is followed for ``transition``, whose end starts the hold; the machine's
-        ``transition_line`` timer stays the backstop. A model that does not answer tool results by
-        itself keeps the requested reply."""
+        put in the tool result, and the model's own reply to that result is the line. A recorded
+        line, once there is one, plays at once instead; if it cannot, the tool result takes over.
+        For ``transition`` the first reply after the result is followed and its end starts the hold;
+        the machine's ``transition_line`` timer stays the backstop. A model that does not answer
+        tool results by itself keeps the requested reply."""
         self._in_tool = True
         self._tool_line = None
         try:
@@ -191,7 +204,7 @@ class LineSpeaker:
 
     async def _tool_words(self) -> str | None:
         """The words for the tool result, chosen before the tool returns; ``None`` when no line
-        was asked for or it is no longer wanted."""
+        was asked for, it is no longer wanted, or a recorded line plays instead."""
         asked = self._tool_line
         if asked is None:
             return None
@@ -200,25 +213,39 @@ class LineSpeaker:
         if not self._still_wanted(generation):
             return None
         text = self._text_for(line, promised=promised)
-        if text is None:
+        session = agent_session_of(self._current_ai())
+        if text is None or session is None:
             return None
+        handle = self._say_recorded(line, session)
+        if handle is not None:
+            self._follow(line, handle)  # local audio: it needs neither the model nor the result
+            return None
+        if line == LINE_TRANSITION:
+            self._follow_next_reply(session)
         self._audit(f"say.in_tool_result:{line}")
         return text + TOOL_LINE_TAIL
 
     def _follow_next_reply(self, session: AgentSession[Any]) -> None:
-        """Take the next reply the model starts by itself in ``session`` as the transition line.
-        Armed before the tool returns, so before the model can have the result."""
+        """Take the first reply the model starts by itself AFTER it was sent the tool result as the
+        transition line. Armed before the tool returns. A reply that starts earlier (the caller
+        spoke while the tool call was open) is not the line and does not use up the listener; when
+        no later reply starts, the ``transition_line`` timer starts the hold."""
+        given = escalate_results(session)
 
         def on_speech(event: SpeechCreatedEvent) -> None:
             if event.user_initiated:
                 return  # a reply somebody asked for: not the answer to the tool result
-            self._disarm()
             if (
                 agent_session_of(self._current_ai()) is not session
                 or not self._floor_is_ai()
                 or (self._stopping is not None and self._stopping())
             ):
-                return  # another session, a hold, an end or a stop: the line is no longer wanted
+                self._disarm()  # another session, a hold, an end or a stop: no longer wanted
+                return
+            if escalate_results(session) <= given:
+                self._audit("say.reply_before_result")
+                return
+            self._disarm()
             self._cut = False
             self._handle = event.speech_handle
             self._audit(f"say.played:{LINE_TRANSITION}")
@@ -257,12 +284,10 @@ class LineSpeaker:
     async def _say(self, line: str) -> None:
         self._generation += 1
         self._disarm()
-        if self._in_tool and line in TOOL_LINES and self._audio_for(line) is None:
+        if self._in_tool and line in TOOL_LINES:
             session = agent_session_of(self._current_ai())
             if session is not None and answers_tool_results(session):
                 self._tool_line = (line, self._generation)
-                if line == LINE_TRANSITION:
-                    self._follow_next_reply(session)
                 return
         if self._promises_callback(line):
             # The choice waits for the callback record: it is made in the playout task, never here.
@@ -321,6 +346,23 @@ class LineSpeaker:
             return LINE_NO_RECIPIENTS_TWIN
         return LINE_INSTRUCTIONS.get(line) or None
 
+    def _say_recorded(self, line: str, session: AgentSession[Any]) -> SpeechHandle | None:
+        """The recorded audio of ``line``, asked for once; ``None`` without one or when it fails."""
+        frames = self._audio_for(line)
+        if frames is None:
+            return None
+        try:
+            return session.say("", audio=frames, add_to_chat_ctx=False, allow_interruptions=False)
+        except Exception as exc:
+            logger.warning("line audio failed (%s)", type(exc).__name__)
+            return None
+
+    def _follow(self, line: str, handle: SpeechHandle) -> None:
+        self._cut = False
+        self._handle = handle
+        self._audit(f"say.played:{line}")
+        self._spawn(self._after(line, handle))
+
     async def _play(self, line: str, text: str) -> None:
         session = agent_session_of(self._current_ai())
         if session is None:
@@ -329,16 +371,7 @@ class LineSpeaker:
                 # Nobody can play the line: the hold must not wait for it.
                 self._spawn(self._line_done())
             return
-        self._cut = False
-        handle: SpeechHandle | None = None
-        frames = self._audio_for(line)
-        if frames is not None:
-            try:
-                handle = session.say(
-                    "", audio=frames, add_to_chat_ctx=False, allow_interruptions=False
-                )
-            except Exception as exc:
-                logger.warning("line audio failed (%s)", type(exc).__name__)
+        handle = self._say_recorded(line, session)
         if handle is None:
             try:
                 handle = session.generate_reply(instructions=text, allow_interruptions=False)
@@ -349,9 +382,7 @@ class LineSpeaker:
                 if line == LINE_TRANSITION:
                     self._spawn(self._line_done())
                 return
-        self._handle = handle
-        self._audit(f"say.played:{line}")
-        self._spawn(self._after(line, handle))
+        self._follow(line, handle)
 
     async def _after(self, line: str, handle: SpeechHandle) -> None:
         try:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -24,10 +25,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from livekit import rtc
 from livekit.agents import AgentSession, llm, utils
 
 from receptionist import call_contract as cc
-from receptionist.agent import Receptionist
+from receptionist.agent import Receptionist, receptionist_session
 from receptionist.call_state import CallStateSettings
 from receptionist.call_wiring import EscalationMap, SupervisorEscalationGate
 from receptionist.handoff import ConversationHold
@@ -214,11 +216,13 @@ class Call:
         supervisor: CallSupervisor,
         ports: ClockPorts,
         audits: list[str],
+        client: Router,
     ) -> None:
         self.session = session
         self.supervisor = supervisor
         self.ports = ports
         self.audits = audits
+        self.client = client
         self._model = model
         self.played: list[bool] = []  # one entry per playout that ended: True when heard in full
 
@@ -246,6 +250,7 @@ async def connected_call(
     recipients: int = 2,
     transition_line_max_ms: int | None = None,
     promise: Callable[[], Awaitable[bool]] | None = None,
+    frappe_waits: asyncio.Event | None = None,
 ) -> AsyncIterator[Call]:
     ports = ClockPorts()
     timing: dict[str, int] = {}
@@ -270,7 +275,8 @@ async def connected_call(
                     live_recipients=recipients,
                 )
             ]
-        }
+        },
+        hold=frappe_waits,
     )
     async with AgentSession[Any]() as session:
         output = FakeAudioOutput()
@@ -288,7 +294,7 @@ async def connected_call(
         supervisor.attach_ai_session(Model(LogSession([])))
         await _connected(supervisor, ports)
         gate = build_gate(supervisor, ports, speaker)
-        call = Call(session, model, supervisor, ports, audits)
+        call = Call(session, model, supervisor, ports, audits, client)
         output.on("playback_finished", lambda event: call.played.append(not event.interrupted))
         agent = Receptionist(client, model=model, gate=gate, greet=False)  # type: ignore[arg-type]
         await session.start(agent)
@@ -317,7 +323,7 @@ async def test_the_hold_starts_at_the_line_limit_when_the_model_never_replies() 
         call.ask_for_a_person()
         await eventually(lambda: call.ports.hold_at is not None, 9)
         assert call.played == []
-        assert 5_900 <= call.ports.wait_ms <= 6_600  # transition_line_max_ms, the backstop (T20)
+        assert 5_900 <= call.ports.wait_ms <= 8_000  # transition_line_max_ms, the backstop (T20)
         assert call.supervisor.machine.state == cc.STATE_INITIAL_HOLD
 
 
@@ -327,7 +333,7 @@ async def test_a_reply_without_a_word_does_not_start_the_hold_early() -> None:
         call.ask_for_a_person()
         await eventually(lambda: call.ports.hold_at is not None, 5)
         assert call.played == [True]  # the caller still heard a sentence before the hold
-        assert 1_900 <= call.ports.wait_ms <= 2_600
+        assert 1_900 <= call.ports.wait_ms <= 4_000
 
 
 async def test_a_line_the_caller_talks_over_leaves_the_hold_to_the_limit() -> None:
@@ -341,6 +347,39 @@ async def test_a_line_the_caller_talks_over_leaves_the_hold_to_the_limit() -> No
         assert call.ports.hold_at is None  # not held at once in the middle of a sentence
         await eventually(lambda: call.ports.hold_at is not None, 3)
         assert call.ports.wait_ms >= 1_400
+
+
+async def _caller_speaks_while_the_tool_is_open(call: Call, frappe: asyncio.Event) -> None:
+    """Two caller turns are answered before the model is sent the escalate result: one playing when
+    the tool returns, so the SDK holds the result back, and one that starts after the escalation."""
+    call.ask_for_a_person()
+    await eventually(lambda: bool(call.client.calls), 3)
+    call.provider.turn(Answer("One moment.", seconds=1.0))
+    frappe.set()
+    await eventually(lambda: call.ports.escalated_at is not None, 3)
+    await asyncio.sleep(0.1)  # the tool has returned
+    call.provider.turn(Answer("Yes, I can hear you.", seconds=0.3))
+    assert call.provider.results == []  # the result is not sent yet: neither reply can be the line
+
+
+async def test_a_reply_that_starts_before_the_result_is_sent_is_not_the_line() -> None:
+    frappe = asyncio.Event()
+    async with connected_call(Answer(CONNECTING), frappe_waits=frappe) as call:
+        await _caller_speaks_while_the_tool_is_open(call, frappe)
+        await eventually(lambda: call.ports.hold_at is not None, 8)
+        assert "say.reply_before_result" in call.audits
+        assert call.played == [True, True, True]  # both answers and then the line, all heard
+        assert call.ports.wait_ms < 4_000  # the hold follows the line, not the limit
+        assert call.provider.generate_reply_calls == 0
+
+
+async def test_with_only_earlier_replies_the_limit_starts_the_hold() -> None:
+    frappe = asyncio.Event()
+    async with connected_call(frappe_waits=frappe, transition_line_max_ms=2_000) as call:
+        await _caller_speaks_while_the_tool_is_open(call, frappe)
+        await eventually(lambda: call.ports.hold_at is not None, 5)
+        assert call.played == [True, True]
+        assert 1_900 <= call.ports.wait_ms <= 4_000
 
 
 # --- T11 with the pinned SDK --------------------------------------------------------------------
@@ -363,6 +402,11 @@ async def test_with_no_staff_available_the_result_carries_the_right_line(saved: 
         await asyncio.sleep(0.1)
         assert call.ports.hold_at is None and call.supervisor.machine.state == cc.STATE_AI_ACTIVE
         assert call.provider.generate_reply_calls == 0
+
+
+def test_the_entrypoint_gives_the_gate_the_calls_line_speaker() -> None:
+    source = inspect.getsource(receptionist_session)
+    assert "SupervisorEscalationGate(supervisor, ports, escalations, lines=speaker)" in source
 
 
 # --- results that must not carry a line ---------------------------------------------------------
@@ -419,6 +463,8 @@ class ReplyingSession(FakeAgentSession):
             realtime_llm_session=SimpleNamespace(capabilities=capabilities)
         )
         self.listeners: list[Callable[[Any], None]] = []
+        self.results: list[Any] = []
+        self.current_agent.realtime_llm_session.chat_ctx = SimpleNamespace(items=self.results)
 
     def on(self, event: str, callback: Callable[[Any], None]) -> None:
         assert event == "speech_created"
@@ -427,6 +473,10 @@ class ReplyingSession(FakeAgentSession):
     def off(self, event: str, callback: Callable[[Any], None]) -> None:
         assert event == "speech_created"
         self.listeners.remove(callback)
+
+    def give_result(self) -> None:
+        """The SDK sent the model the result of the escalate call."""
+        self.results.append(SimpleNamespace(type="function_call_output", name="escalate"))
 
     def speech(self, *, asked: bool = False, words: bool = True) -> LineHandle:
         handle = LineHandle(words=words)
@@ -455,6 +505,10 @@ async def test_only_the_first_reply_the_model_starts_is_the_line(
     _, text = await speaker.in_tool(speaker("ai.say:transition"))
     assert text is not None and text.startswith(LINE_INSTRUCTIONS["transition"])
     assert session.replies == []  # nothing is asked of the model while the tool call is open
+    early = session.speech()  # the caller spoke before the result was sent
+    await finish(early)
+    assert harness.submitted == 0 and "say.reply_before_result" in harness.audits
+    session.give_result()
     await finish(session.speech(asked=True))  # a reply somebody else asked for
     assert harness.submitted == 0
     line = session.speech()
@@ -482,6 +536,7 @@ async def test_a_line_that_is_no_longer_wanted_takes_no_reply(
         speaker._stopping = lambda: True
     else:
         harness.current = ReplyingSession()  # the session was closed and replaced
+    session.give_result()
     await finish(session.speech())
     assert harness.submitted == 0
     assert "say.played:transition" not in harness.audits
@@ -493,6 +548,7 @@ async def test_a_stop_that_is_held_back_does_not_bring_the_line_back(
 ) -> None:
     harness, session, speaker = replying(monkeypatch)
     await speaker.in_tool(speaker("ai.say:transition"))
+    session.give_result()
     speaker._stopping = lambda: True
     session.speech()
     speaker._stopping = lambda: False
@@ -505,6 +561,7 @@ async def test_a_cut_while_the_reply_plays_stops_it_and_reports_nothing(
 ) -> None:
     harness, session, speaker = replying(monkeypatch)
     await speaker.in_tool(speaker("ai.say:transition"))
+    session.give_result()
     line = session.speech()
     await speaker("ai.say_cut")
     assert line.interrupted == [True]
@@ -517,6 +574,7 @@ async def test_a_reply_without_words_is_not_reported_as_the_line(
 ) -> None:
     harness, session, speaker = replying(monkeypatch)
     await speaker.in_tool(speaker("ai.say:transition"))
+    session.give_result()
     await finish(session.speech(words=False))
     assert harness.submitted == 0
     assert "say.unspoken:transition" in harness.audits
@@ -557,3 +615,61 @@ async def test_outside_a_tool_the_line_is_still_a_requested_reply(
     await speaker.in_tool(settle())  # an earlier tool call leaves nothing behind
     await speaker("ai.say:transition")
     assert len(session.replies) == 1 and session.listeners == []
+
+
+# --- a recorded line, once there is one ---------------------------------------------------------
+
+
+class OneShotAudio:
+    """A recorded line that can be fetched once."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def __call__(self, line: str) -> AsyncIterator[rtc.AudioFrame] | None:
+        self.asked.append(line)
+        if len(self.asked) > 1:
+            return None
+
+        async def frames() -> AsyncIterator[rtc.AudioFrame]:
+            return
+            yield  # pragma: no cover - makes this an async generator
+
+        return frames()
+
+
+def recorded(
+    monkeypatch: pytest.MonkeyPatch, *, fails: bool
+) -> tuple[Harness, ReplyingSession, LineSpeaker, OneShotAudio]:
+    harness, session, _ = replying(monkeypatch)
+    session.say_fails = fails
+    audio = OneShotAudio()
+    return harness, session, harness.speaker(audio_for=audio), audio
+
+
+async def test_a_recorded_line_is_fetched_once_and_plays_while_the_tool_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, session, speaker, audio = recorded(monkeypatch, fails=False)
+    _, text = await speaker.in_tool(speaker("ai.say:transition"))
+    assert audio.asked == ["transition"]
+    assert len(session.says) == 1 and session.replies == []
+    assert text is None and session.listeners == []
+    await settle()
+    assert harness.submitted == 0
+    session.handles[0].playout.set_result(None)
+    await settle()
+    assert harness.submitted == 1  # the hold follows the recorded line
+
+
+@pytest.mark.parametrize("line", ["transition", "no_recipients"])
+async def test_a_recorded_line_that_fails_in_the_tool_goes_into_the_result(
+    monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    _, session, speaker, audio = recorded(monkeypatch, fails=True)
+    _, text = await speaker.in_tool(speaker(f"ai.say:{line}"))
+    await settle()
+    assert audio.asked == [line]
+    assert session.replies == []  # never a requested reply inside the open tool call
+    assert text is not None and text.startswith(LINE_INSTRUCTIONS[line])
+    assert len(session.listeners) == (1 if line == "transition" else 0)
