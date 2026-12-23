@@ -96,7 +96,7 @@ class CallbackSite:
         if method == SET_METHOD:
             return await self._set(principal, key, body)
         if method == ESCALATE_METHOD:
-            return self._escalate(principal, body)
+            return await self._escalate(principal, body)
         return _envelope(404, "rejected", "not_found")
 
     async def _set(self, principal: str, key: str | None, body: dict[str, Any]) -> httpx2.Response:
@@ -138,10 +138,13 @@ class CallbackSite:
             self.replays[key] = (dict(body), data)
         return _committed(data)
 
-    def _escalate(self, principal: str, body: dict[str, Any]) -> httpx2.Response:
+    async def _escalate(self, principal: str, body: dict[str, Any]) -> httpx2.Response:
         behaviour = self.escalate_plan.pop(0) if self.escalate_plan else "commit"
         if principal != RECEPTIONIST_PRINCIPAL:
             return _envelope(403, "rejected", "policy_refused")
+        if behaviour == "hold":
+            await self.release.wait()
+            behaviour = "commit"
         if behaviour in ERROR_ANSWERS:
             status, envelope, code, retryable = ERROR_ANSWERS[behaviour]
             return _envelope(status, envelope, code, retryable=retryable)

@@ -93,10 +93,32 @@ LINE_7: Final = (
     "I'm sorry, I couldn't note that clearly. Your request is still with the team. Is there "
     "anything else I can help with?"
 )
-LINE_8: Final = (
+# Line 8 is split (S1-4c G2, after stage 2). 8a: the server refused, or nothing was sent.
+LINE_8A: Final = (
     "I'm sorry, I couldn't save the name and number. Your request is still with the team, but I "
     "can't promise a call back."
 )
+# 8b: sent, but no clear answer (a timeout, a lost answer, the time bound cut a send that has left).
+LINE_8B: Final = (
+    "I'm sorry, I can't be sure the name and number were saved. Your request is still with the "
+    "team, but I can't promise a call back."
+)
+# The refusals that say nothing was done. Any other outcome may have been done: 8b.
+DEFINITE_REFUSALS: Final = frozenset(
+    {
+        "policy_refused",
+        "invalid_request",
+        "idempotency_conflict",
+        "forbidden",
+        "unauthenticated",
+        "session_expired",
+        "not_found",
+        "method_not_allowed",
+        "route_not_supported",
+    }
+)
+# Retryable refusals: 8a only when no earlier attempt of this save may have landed, else 8b.
+RETRYABLE_REFUSALS: Final = frozenset({"rate_limited", "internal_error", "unavailable"})
 # Line 9: the caller corrects a value after a committed save. Once per call; never line 8.
 LINE_9: Final = (
     "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
@@ -104,10 +126,7 @@ LINE_9: Final = (
 )
 # The message lines (agreed in the build; the wording is new and goes to the owner with line 9).
 LINE_10: Final = "Thank you. I have left the team a message that the details need correcting."
-LINE_11: Final = (
-    "I'm sorry, I couldn't leave that message. Your request is still with the team, but I can't "
-    "promise a call back."
-)
+LINE_11: Final = "I'm sorry, I can't be sure that message reached the team."
 # Condition a: every result other than committed carries this instruction, never line 5.
 NO_PROMISE: Final = (
     "Do not promise a call back, and do not say when one will happen. "
@@ -337,7 +356,7 @@ class CallbackCollection:
             return self._after_save()
         if self._sent:
             if self._state is State.SENDING:
-                return Reply(line=LINE_8, refused="sent")
+                return Reply(line=LINE_8B, refused="sent")  # sent, no answer yet: not sure
             return Reply(refused="sent")
         if self._closed():
             return Reply(refused="closed")
@@ -363,7 +382,8 @@ class CallbackCollection:
         return Reply()
 
     def decline(self) -> Reply:
-        """The caller does not want to give the details (line 6). Closes without a save."""
+        """The caller does not want to give the details (line 6). Closes without a save and drops
+        the held values (they stay in ``masking_values`` for the mask until the call ends)."""
         if self._state is State.IDLE:
             return Reply(refused="not_offered")
         if self._sent or self._state is State.CONFIRMED:
@@ -372,6 +392,8 @@ class CallbackCollection:
             return Reply(refused="closed")
         self._result = Result.DECLINED
         self._state = State.CLOSED
+        self._name = None
+        self._number = None
         return Reply(line=LINE_6)
 
     def begin_send_refused(self) -> str | None:
@@ -389,10 +411,12 @@ class CallbackCollection:
         self._state = State.SENDING
         self._sent = True
 
-    def sent(self, outcome: str) -> Reply:
+    def sent(self, outcome: str, *, maybe_landed: bool = True) -> Reply:
         """The server's answer for the one key of this ticket. ``committed`` gives line 5 (and only
         that). ``operation_in_progress`` is retried with the same key, a bounded number of times.
-        Every other outcome, known or not, gives line 8 (condition 3)."""
+        A refusal that says nothing was done gives 8a; a retryable refusal gives 8a only when no
+        earlier attempt may have landed (``maybe_landed`` False); every other outcome, and an
+        exhausted retry, gives 8b. Nothing is given after either line 8 (no offer, no line 9)."""
         if self._state is not State.SENDING:
             return Reply(refused="closed" if self._closed() else "not_sending")
         if outcome == COMMITTED:
@@ -403,9 +427,13 @@ class CallbackCollection:
             self._retries += 1
             if self._retries <= MAX_RETRIES:
                 return Reply(retry=True)
+            outcome = "unknown"  # the retries are used up: an earlier attempt may have landed
+        definite = outcome in DEFINITE_REFUSALS or (
+            outcome in RETRYABLE_REFUSALS and not maybe_landed
+        )
         self._result = Result.NOT_SAVED
         self._state = State.CLOSED
-        return Reply(line=LINE_8)
+        return Reply(line=LINE_8A if definite else LINE_8B)
 
     def confirm_message(self) -> Reply:
         """The caller said yes to line 9 in a NEW caller turn: the one message may be sent now."""

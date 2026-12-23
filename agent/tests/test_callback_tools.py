@@ -62,6 +62,7 @@ def make(
     site: CallbackSite,
     *,
     budget_s: float = 8.0,
+    message_budget_s: float = 8.0,
     window_open: bool = True,
     verified: bool = False,
 ) -> ct.CallbackTools:
@@ -89,6 +90,7 @@ def make(
         window=window,
         may_collect=lambda: not verified,
         budget_s=budget_s,
+        message_budget_s=message_budget_s,
         sleep=_no_sleep,
         backoff_s=0.0,
     )
@@ -295,6 +297,16 @@ async def test_two_timeouts_before_the_commit_give_line_8b_with_the_same_key() -
     assert site.saved == {}
 
 
+async def test_a_retryable_refusal_after_a_timeout_may_have_landed_so_it_is_8b() -> None:
+    site = CallbackSite(plan=["timeout_before", "error"])  # the client's same-key retry is refused
+    tools = make(site)
+    await confirmed(tools)
+    reply = parsed(await tools.confirm_callback_details())
+    assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_8B))
+    attempts = site.methods(TRUSTED_PRINCIPAL, SET_METHOD)
+    assert len(attempts) == 2 and attempts[0].key == attempts[1].key
+
+
 async def test_operation_in_progress_is_retried_with_the_same_key_then_commits() -> None:
     site = CallbackSite(plan=["in_progress", "in_progress", "commit"])
     tools = make(site)
@@ -466,6 +478,19 @@ async def test_a_long_ticket_id_leaves_the_id_out_of_the_message() -> None:
     assert body["summary"] == ct.MESSAGE_TEXT
 
 
+async def test_a_message_past_its_bound_gives_line_11_and_no_second_message() -> None:
+    site = CallbackSite()
+    site.escalate_plan = ["hold"]
+    tools = make(site, message_budget_s=0.05)
+    await confirmed(tools)
+    assert parsed(await tools.confirm_callback_details())["status"] == "saved"
+    await tools.propose_callback_details("Ada Lovelace", None)
+    tools.caller_turn_ended()
+    reply = parsed(await tools.confirm_callback_details())
+    assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_11))
+    assert parsed(await tools.confirm_callback_details())["status"] == "refused"
+
+
 async def test_a_message_that_is_not_committed_gives_line_11_and_no_second_message() -> None:
     site = CallbackSite()
     site.escalate_plan = ["error"]
@@ -516,6 +541,18 @@ async def test_the_canary_is_in_no_result_no_log_record_and_no_repr(
     no_canary(repr(Secret("x")))
 
 
+async def test_the_bound_is_eight_seconds_and_a_cut_save_returns_within_its_bound() -> None:
+    assert ct.SAVE_BUDGET_S == 8.0
+    site = CallbackSite(plan=["hold"])
+    tools = make(site, budget_s=0.2)
+    await confirmed(tools)
+    started = time.monotonic()
+    reply = parsed(await tools.confirm_callback_details())
+    elapsed = time.monotonic() - started
+    assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_8B))
+    assert elapsed < 1.0  # the bound is 0.2 s; a bound five times longer would fail here
+
+
 async def test_a_late_answer_after_the_bound_changes_nothing_the_caller_was_told() -> None:
     site = CallbackSite(plan=["commit_hold"])  # the server stores the save; its answer is late
     tools = make(site, budget_s=0.05)
@@ -532,7 +569,7 @@ async def test_a_late_answer_after_the_bound_changes_nothing_the_caller_was_told
     assert len(site.saved) == 1  # the server did store it; the caller was not told "saved"
 
 
-# --- decline_callback_details: no arguments, no server call ------------------------------------------
+# --- decline_callback_details: no arguments, no server call ----------------------------------
 
 
 async def test_decline_after_line_1_closes_without_a_save_and_says_line_6() -> None:
@@ -540,7 +577,10 @@ async def test_decline_after_line_1_closes_without_a_save_and_says_line_6() -> N
     tools = make(site)
     await offered(tools)
     reply = parsed(tools.decline_callback_details())
-    assert reply == {"status": "declined", "instruction": cd.instruction_for(cd.Reply(line=cd.LINE_6))}
+    assert reply == {
+        "status": "declined",
+        "instruction": cd.instruction_for(cd.Reply(line=cd.LINE_6)),
+    }
     assert win(tools).is_open is False and win(tools).end is End.DECLINED
     assert site.attempts == []
     assert parsed(await tools.propose_callback_details(NAME, NUMBER))["status"] == "refused"
