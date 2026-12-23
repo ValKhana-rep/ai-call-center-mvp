@@ -30,7 +30,7 @@ from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import kb_approval, kb_tkt_setup
 from ai_call_center.boundary import AI_RECEPTIONIST, AI_TRUSTED_RUNTIME
-from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, set_enable_mcp, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 SEARCH = "/api/method/ai_call_center.api.kb.search_kb"
@@ -432,12 +432,10 @@ class TestApprovalProtection(KBTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		return {
 			"json_body": {
 				"jsonrpc": "2.0",

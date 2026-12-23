@@ -101,14 +101,12 @@ class NodMcpCase(ManagementTestCase):
 		super().setUp()
 		self.previous_mcp = frappe.db.get_single_value("System Settings", "enable_mcp")
 		self.addCleanup(self._restore_mcp)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		self.tokens: list[tuple[str, str]] = []
 
 	def _restore_mcp(self) -> None:
 		frappe.db.rollback()
-		frappe.db.set_single_value("System Settings", "enable_mcp", self.previous_mcp)
-		frappe.db.commit()
+		set_enable_mcp(self.previous_mcp)
 
 	def bearer(self, principal: Principal) -> dict[str, str]:
 		"""One OAuth bearer token for ``principal``: the only credential the Nod MCP gate accepts."""
@@ -350,8 +348,7 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
 
 	def disable_mcp(self) -> None:
-		frappe.db.set_single_value("System Settings", "enable_mcp", 0)
-		frappe.db.commit()
+		set_enable_mcp(0)
 
 	def test_disabled_mcp_answers_frappes_native_404_to_a_caller_without_a_nod_role(self) -> None:
 		"""Disabled mode (docs/12 §2.5, docs/15, ``acc_frappe_boundary.py --mcp-mode disabled``): with
@@ -391,8 +388,7 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		response, corr = self.mcp(headers, rpc("tools/list"))
 		self.assertEqual(response.status, 404, response.body)
 		self.no_rows(corr)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		response, corr = self.mcp(headers, rpc("tools/list"))
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")

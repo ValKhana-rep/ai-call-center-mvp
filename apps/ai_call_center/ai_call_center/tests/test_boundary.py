@@ -52,6 +52,7 @@ from ai_call_center.tests.support import (
 	in_new_connection,
 	operations_for,
 	reset_ai_request_state,
+	set_enable_mcp,
 	unique,
 )
 
@@ -478,8 +479,7 @@ class TestRouteAliases(BoundaryTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		def call(principal, method: str, corr: dict[str, str], path: str = "/api/v2/mcp", args=None):
 			return http(
@@ -501,8 +501,7 @@ class TestRouteAliases(BoundaryTestCase):
 			)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		# T4: Frappe's API url map has strict_slashes=False, so /api/v2/mcp/ reaches the same endpoint.
 		for method, path in ((SEARCH, "/api/v2/mcp"), (PING, "/api/v2/mcp"), (SEARCH, "/api/v2/mcp/")):
 			corr = self.residue.correlation("mcp")

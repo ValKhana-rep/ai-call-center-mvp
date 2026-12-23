@@ -23,6 +23,7 @@ from ai_call_center.tests.support import (
 	bind_csrf_token,
 	http,
 	operations_for,
+	set_enable_mcp,
 	unique,
 )
 from ai_call_center.tests.test_boundary import BoundaryTestCase
@@ -399,12 +400,10 @@ class TestGetOperationEntryPoints(GetOperationTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 
 		def call(principal, path: str):
 			corr = self.residue.correlation("mcp")

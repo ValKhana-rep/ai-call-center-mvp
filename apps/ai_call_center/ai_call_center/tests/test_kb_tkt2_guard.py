@@ -27,7 +27,7 @@ import frappe
 from ai_call_center import boundary, desk_guard, ticket_guard, ticket_rules, ticket_setup
 from ai_call_center.boundary import AI_RECEPTIONIST, ProtectedRecordError
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
-from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, set_enable_mcp, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 TICKET = "HD Ticket"
@@ -1051,12 +1051,10 @@ class TestAIFields(GuardTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		path = f"/api/resource/HD Ticket/{ticket}"
 		bulk = frappe.as_json([{"doctype": "HD Ticket", "docname": ticket, "ai_handoff_status": "forged"}])
 		mcp = {

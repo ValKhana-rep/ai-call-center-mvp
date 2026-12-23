@@ -30,6 +30,7 @@ from ai_call_center.tests.support import (
 	http,
 	in_new_connection,
 	operations_for,
+	set_enable_mcp,
 	unique,
 )
 from ai_call_center.tests.test_sec02b_session import HEADER, captured_logs, header, without_correlation
@@ -1186,12 +1187,10 @@ class TestProfileRoutes(ProfileTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		args = {GET: {}, UPDATE: {"field": "display_name", "value": "MCP", "expected_version": version}}
 		for method in (GET, UPDATE):
 			for path in ("/api/v2/mcp", "/api/v2/mcp/"):

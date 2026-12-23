@@ -49,6 +49,7 @@ from ai_call_center.tests.support import (
 	http,
 	in_new_connection,
 	reset_ai_request_state,
+	set_enable_mcp,
 	start_http,
 	unique,
 	website_assets_manifest,
@@ -1169,12 +1170,10 @@ class TestRoutes(CallbackTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		agent = self.residue.user("agent", ["Agent"])
 		calls = (
 			(CALLBACK, self.fields(row), "/api/v2/mcp"),

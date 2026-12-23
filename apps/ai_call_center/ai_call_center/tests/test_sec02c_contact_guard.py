@@ -27,7 +27,13 @@ from frappe.core.doctype.communication.communication import get_contacts
 from ai_call_center import boundary, contact_guard, seeding
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.contact_guard import ContactFieldProtected
-from ai_call_center.tests.support import assert_native_mcp_refused, http, in_new_connection, unique
+from ai_call_center.tests.support import (
+	assert_native_mcp_refused,
+	http,
+	in_new_connection,
+	set_enable_mcp,
+	unique,
+)
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 CONTACT = "Contact"
@@ -478,12 +484,10 @@ class TestNativeEntryPoints(ContactGuardTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		owned = self.make_contact(agent.user)
 		accept = {"Accept": "application/json"}
 		created_name = unique("mcp")  # one name for every create_document attempt: none may leave a Contact
