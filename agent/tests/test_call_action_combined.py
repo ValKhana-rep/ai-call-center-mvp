@@ -68,9 +68,11 @@ class _SlowSession:
         await asyncio.sleep(10)
 
 
-async def test_f1_a_staff_action_queued_behind_the_ai_close_is_answered_within_the_route_wait() -> None:
+async def test_f1_a_queued_staff_action_behind_the_ai_close_is_answered_within_the_route_wait() -> (
+    None
+):
     call = await _transferred_call()
-    call.sup.attach_ai_session(_SlowSession())  # type: ignore[arg-type]
+    call.sup.attach_ai_session(_SlowSession())
     router = HandoffRouter()
     _register(router, call)
     loop = asyncio.get_running_loop()
