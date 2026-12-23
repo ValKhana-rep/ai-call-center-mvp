@@ -22,6 +22,7 @@ HUB_RUNBOOK = HUB_DIR / "RUNBOOK.md"
 WORKER_SRC = ROOT / "agent" / "src" / "receptionist"
 WORKER_SETTING_FILES = (WORKER_SRC / "config.py", WORKER_SRC / "hold_capability.py")
 CONTRACT_PY = ROOT / "apps" / "ai_call_center" / "ai_call_center" / "hold_capability_contract.py"
+SCRIPTS_DIR = ROOT / "scripts"
 
 WORKER_ACTION_VARS = ("ACC_CALL_ACTION_KEY_FILE", "ACC_CALL_ACTION_ORIGIN")
 FRAPPE_VAR = "ACC_CALL_ACTION_FRAPPE_KEY_FILE"
@@ -33,6 +34,13 @@ WORKER_KEY_FILE = "/run/secrets/ACC_CALL_ACTION_KEY"
 ALLOWED_IPV4 = {"127.0.0.1"}
 IPV4_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 SECRET_LIKE_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])")
+# A hex key has no upper case letters, so the mixed-class rule below misses it. A SHA-1 (40 hex
+# characters) is not a key; a 48-character hex run is.
+HEX_KEY_RE = re.compile(r"[0-9a-fA-F]{48,}")
+# A long-form or short-form volume entry under a `volumes:` list, at the given indentation.
+VOLUME_ITEM_RE = re.compile(r"^      - (.*)$", re.M)
+# The `docker compose up` recreate arguments on one line, from `force-recreate` to the line end.
+RECREATE_RE = re.compile(r"force-recreate([^\n`]*)")
 HTTPS_HOST_RE = re.compile(r"https://([^/\s'\"`,)<>]+)")
 PLACEHOLDER_OR_RESERVED_RE = re.compile(
     r"^(localhost|127\.0\.0\.1|CHANGE_ME.*|HUB_TAILNET_NAME.*|[a-z0-9.-]+\.(invalid|test|example))"
@@ -68,6 +76,12 @@ def _section_16() -> str:
     return parts[1]
 
 
+def _section_3() -> str:
+    parts = _text(README).split("\n## 3. ", 1)[1].split("\n## 4. ", 1)
+    assert len(parts) == 2, "README section 3 not found"
+    return parts[0]
+
+
 def test_worker_action_variables_default_to_empty() -> None:
     block = _worker_environment()
     for name in WORKER_ACTION_VARS:
@@ -79,6 +93,11 @@ def test_worker_gets_no_new_mount() -> None:
     assert text.count("- type: bind") == 1
     assert text.count("target: /run/secrets\n") == 1
     assert "ACC_CALL_ACTION" not in _between(text, "\nvolumes:\n", "\nnetworks:\n")
+    # The service's own volume list: exactly the two long-form entries, no short form added.
+    block = _between(text, "\n    volumes:\n", "\n    networks:\n")
+    entries = VOLUME_ITEM_RE.findall(block)
+    assert len(entries) == 2, entries
+    assert all(entry.startswith("type: ") for entry in entries), entries
 
 
 def test_entrypoint_loop_does_not_load_the_call_action_key() -> None:
@@ -94,6 +113,8 @@ def test_overlay_defines_only_backend_with_one_read_only_bind() -> None:
     assert re.findall(r"^  ([a-z][a-z0-9_-]*):\s*$", text, re.M) == ["backend"]
     assert text.count("- type: bind") == 1
     assert text.count("read_only: true") == 1
+    entries = VOLUME_ITEM_RE.findall(text)
+    assert entries == ["type: bind"], entries
     assert "create_host_path: false" in text
     assert f"target: {OVERLAY_TARGET}" in text
     assert f"${{{FRAPPE_VAR}:?" in text, "the host path must be required"
@@ -102,7 +123,7 @@ def test_overlay_defines_only_backend_with_one_read_only_bind() -> None:
 def test_overlay_is_in_no_default_list() -> None:
     searched = [
         path
-        for root in (ROOT / "deploy", ROOT / ".github")
+        for root in (ROOT / "deploy", ROOT / ".github", SCRIPTS_DIR)
         for path in root.rglob("*")
         if path.is_file() and path.suffix != ".md" and path != OVERLAY
     ]
@@ -113,6 +134,8 @@ def test_overlay_is_in_no_default_list() -> None:
 
 
 def _looks_like_key(token: str) -> bool:
+    if HEX_KEY_RE.fullmatch(token):
+        return True
     has = [re.search(pattern, token) for pattern in (r"[a-z]", r"[A-Z]", r"\d")]
     return all(has)
 
@@ -133,7 +156,7 @@ def test_touched_text_holds_no_key_value_and_no_real_address() -> None:
             assert match.group(0) in ALLOWED_IPV4, f"{path.name}: an address is written out"
         for match in SECRET_LIKE_RE.finditer(text):
             assert not _looks_like_key(match.group(0)), f"{path.name}: a key-like value"
-    for path in (OVERLAY, README):
+    for path in (OVERLAY, README, HUB_RUNBOOK, HUB_ENV_EXAMPLE):
         for match in HTTPS_HOST_RE.finditer(checked[path]):
             host = match.group(1)
             assert PLACEHOLDER_OR_RESERVED_RE.match(host), f"{path.name}: a real-looking host"
@@ -163,6 +186,25 @@ def test_section_16_names_match_the_files() -> None:
     assert "deploy/README.md section 16" in _text(WORKER_COMPOSE)
     assert "deploy/README.md section 16" in _text(OVERLAY)
     assert "deploy/README.md section 16" in _text(ENTRYPOINT)
+
+
+def test_section_3_array_has_no_overlay() -> None:
+    # The Frappe wrapper (section 14) is the place for the overlay. The section 3 array is not.
+    section = _section_3()
+    assert "FRAPPE_COMPOSE=(" in section
+    assert OVERLAY_NAME not in section
+
+
+def test_section_16_frontend_follows_every_backend_recreate() -> None:
+    # nginx resolves `backend` once when it starts, so each backend recreate is followed by a
+    # frontend recreate. Three backend recreates are in section 16: operator step 3, Turning off
+    # step 3 and New key step 3.
+    tails = [match.group(1) for match in RECREATE_RE.finditer(_section_16())]
+    backend = [i for i, tail in enumerate(tails) if re.search(r"\bbackend\b", tail)]
+    assert len(backend) == 3, tails
+    for i in backend:
+        follower = tails[i + 1] if i + 1 < len(tails) else ""
+        assert re.search(r"\bfrontend\b", follower), (i, tails[i : i + 2])
 
 
 def test_hub_https_has_no_hold_mount_left() -> None:
