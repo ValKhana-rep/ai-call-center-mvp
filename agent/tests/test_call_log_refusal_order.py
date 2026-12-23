@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
+import pytest
 
 from receptionist.call_log import CallLogWriter
 from receptionist.config import ApiCredential
@@ -36,17 +37,26 @@ STAFF = "robin.synthetic@example.test"
 class EndTransport(httpx2.AsyncBaseTransport):
     """Forwards to the fake site. The end request is answered ``code`` while ``refuse`` says so."""
 
-    def __init__(self, site: FakeSite, refuse: Callable[[dict[str, Any]], bool], code: str) -> None:
+    def __init__(
+        self,
+        site: FakeSite,
+        refuse: Callable[[dict[str, Any]], bool],
+        code: str,
+        uncertain: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> None:
         self._site = site
         self._inner = httpx2.MockTransport(site.handle)
         self._refuse = refuse
         self._code = code
+        self.uncertain = uncertain or (lambda _body: False)  # a body whose answer is lost
         self.sent: list[tuple[dict[str, Any], str]] = []
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.path == END_PATH:
             body = json.loads(request.content)
             self.sent.append((body, request.headers["idempotency-key"]))
+            if self.uncertain(body):
+                raise httpx2.ReadTimeout("synthetic timeout")
             if self._refuse(body):
                 self._site.method_errors[END_METHOD_KEY] = self._code
                 try:
@@ -178,3 +188,28 @@ async def test_a_permanent_refusal_keeps_its_present_result_and_is_not_retried_s
     assert audits.count("call_log.ticket_dropped") == 0
     assert audits.count("call_log.staff_dropped") == 0
     assert writer.state == "lost"  # the present result of a terminal refusal
+
+
+async def test_an_uncertain_send_on_a_fallback_body_is_retried_with_that_body_and_the_same_key(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    from receptionist.call_log import CallLogNotConfirmed
+
+    audits.clear()
+    spy = EndTransport(
+        site,
+        lambda body: "ticket_id" in body,
+        "policy_refused",
+        uncertain=lambda body: "ticket_id" not in body,
+    )
+    # A ticket and no receiver: the fallback body is the one without the ticket.
+    async with call_with(site, credential, trusted_credential, spy, staff=None) as (_call, writer):
+        with pytest.raises(CallLogNotConfirmed):
+            await writer.end(disconnected=False)  # the fallback body's answer is lost
+        spy.uncertain = lambda _body: False  # the finalizer's next call gets an answer
+        await writer.end(disconnected=False)
+    bodies = _bodies(spy)
+    assert len(bodies) == 3  # full (refused), the fallback (lost), the fallback again (answered)
+    assert bodies[2] == bodies[1] and "ticket_id" not in bodies[2]  # not the next body early
+    assert {key for _body, key in spy.sent} == {f"end-{REF}"}
+    assert writer.state == "ended"
