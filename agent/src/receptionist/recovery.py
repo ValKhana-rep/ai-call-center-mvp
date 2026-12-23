@@ -330,7 +330,10 @@ class RecoveryStarter:
             session = await self._start_counted(build_seed(wren_block, block))
         finally:
             self._pending = ""
-        self._on_started(session)
+        try:
+            self._on_started(session)
+        except Exception as exc:  # the started session still goes to the supervisor
+            logger.warning("recovery start step failed (%s)", type(exc).__name__)
         lines = block.split("\n")
         goal_present = int(lines[1] != _NOT_RECORDED)
         booking_present = int(lines[3] != _NO_BOOKING)
@@ -364,8 +367,8 @@ class RecoveryStarter:
 
         # A start that raises keeps its pending token: the factory's cleanup marks it missing.
         session = await self._factory.start(seed, before_start=starting)
-        # The session has its own token from here: adopted, or expected again as its late close
-        # starts (the supervisor, with no await in between).
+        # The session has its own token from here. While it waits to be adopted, every step that
+        # settles the call closes it first (the supervisor's close takes pending sessions too).
         for token in pending:
             ledger.withdraw(token)
         return session
