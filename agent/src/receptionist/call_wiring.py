@@ -516,6 +516,13 @@ class CallEndTrigger:
         # Waits at most the backstop window; it never cancels the submit (a running event finishes).
         await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
         if not submit.done():
+            # Review round 2, P1: the window passed under a held lock. A provider error is checked
+            # again first: when the staff have taken the call meanwhile, nothing is shut down (the
+            # queued submit re-checks inside the lock and drops it too).
+            if name != cc.EVENT_SPEND_STOP and when is not None and not when():
+                self._audit("end.ignored")
+                self._decided(name, applied=False)
+                return
             self._audit("end.backstop_queued")
             self._decided(name, applied=False)
             self._backstop(sup)

@@ -89,13 +89,14 @@ async def test_a_spend_stop_is_stamped_when_it_gets_the_lock_and_is_applied() ->
     ports.hang_effect = "frappe.call_live_set"
     ports.now = 10 * SECOND
     holder = asyncio.ensure_future(sup.escalate(live=True, recipients=2))
-    ports.now = 5 * SECOND  # the spend stop is requested before the holder's stamp
+    await settle()  # the holder starts at ten seconds and holds the lock (its effect hangs)
     shutdowns: list[str] = []
     audits: list[str] = []
     trigger = _trigger(sup, shutdowns, audits)
-    trigger.request(cc.EVENT_SPEND_STOP)  # stamped at five seconds, while queued behind the holder
-    ports.now = 10 * SECOND
-    await settle()  # the holder runs first, stamped at ten seconds, and holds the lock
+    ports.now = 5 * SECOND  # the spend stop is requested (and its task starts) at five seconds
+    trigger.request(cc.EVENT_SPEND_STOP)
+    await settle()  # queued behind the holder; a stamp taken here would be five seconds
+    ports.now = 10 * SECOND  # the clock moves on while the lock is still held
     ports.hang.set()  # the holder finishes: the spend stop gets the lock at ten seconds
     await holder
     await settle()
@@ -194,3 +195,43 @@ async def test_the_ai_speaks_again_after_a_session_lost_for_an_old_session_is_ig
     assert shutdowns == [] and trigger.stopping is False
     await ports.speak("ai.say:transition")
     assert speech == ["ai.say:transition"]
+
+
+async def test_a_provider_error_is_not_applied_after_the_window_when_staff_took_the_call() -> None:
+    # Review round 2, P1: the lock is held longer than the backstop window, and staff take the
+    # call during the hold (the predicate is false). The backstop must re-read the condition first.
+    ports = Ports()
+    sup = _supervisor(ports)
+    model = Model(LogSession(ports.log))
+    await reach(sup, ports, "ai_active", model)
+    shutdowns: list[str] = []
+    trigger = _trigger(sup, shutdowns, [])
+    applies = {"on": True}
+    async with sup._lock:  # a transition holds the lock past the backstop window (50 ms here)
+        trigger.request(
+            cc.EVENT_SESSION_LOST,
+            when=lambda: applies["on"] and _lost_when(sup, model)(),
+        )
+        applies["on"] = False  # the staff take the call while the lock is held
+        await _quiet(0.2)
+    await _quiet(0.1)
+    assert shutdowns == []
+
+
+async def test_a_provider_error_still_ends_the_call_when_the_lock_is_held_and_it_still_applies() -> (
+    None
+):
+    ports = Ports()
+    sup = _supervisor(ports)
+    model = Model(LogSession(ports.log))
+    await reach(sup, ports, "ai_active", model)
+    shutdowns: list[str] = []
+    trigger = _trigger(sup, shutdowns, [])
+    async with sup._lock:
+        trigger.request(
+            cc.EVENT_SESSION_LOST,
+            when=lambda: _lost_when(sup, model)(),
+        )
+        await _quiet(0.2)  # still held past the window, the error still applies: the backstop
+    await _quiet(0.1)
+    assert len(shutdowns) == 1
