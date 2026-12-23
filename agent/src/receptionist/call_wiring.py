@@ -166,7 +166,10 @@ class CurrentSession:
 # S1-4c: the Frappe activation of a committed warm transfer (T10) and its clear (finalization).
 CALL_LIVE_METHOD: Final = "calls.set_call_live"
 # The T10 room-metadata epoch must be written within this window, or the call does not activate.
-METADATA_CONFIRM_MS: Final = 2_000
+# Long enough for one try of an older write still in flight, then every try of this one
+# (supervisor.METADATA_TRIES, each limited by the adapter): a shorter wait would give up while a
+# retry can still succeed (B4).
+METADATA_CONFIRM_MS: Final = 14_000
 # The activation retries with the same key: the first pause, doubling up to the cap.
 ACTIVATION_RETRY_MS: Final = (FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS)
 # S1-4c PR B: the AI promises a callback only when the callback record is confirmed in this time.
@@ -933,7 +936,8 @@ class LifecycleEvents:
             waited = 0 if row == "T11" else at - self._esc_started.get(n, at)
             return {"n": n, "reason": unanswered_reason, "waited_ms": _clamp(waited, 0, MAX_MS)}
         if name == "staff.left":
-            how = "left" if event.reason == cc.REASON_CLIENT_INITIATED else "lost"
+            left = event.reason == cc.REASON_CLIENT_INITIATED and not event.locked_out
+            how = "left" if left else "lost"
             return {"how": how}
         if name == "recovery.failed":
             return {"attempts": _clamp(ctx.recovery_attempt, 0, MAX_COUNT)}
@@ -1410,8 +1414,10 @@ class CallShutdown:
         silence: SilenceKeepalive,
         transcript: Any,
         call_log: Any,
+        ports: Any = None,
     ) -> None:
         self._supervisor = supervisor
+        self._ports = ports
         self._transcript = transcript
         self._call_log = call_log
         self._silence = silence
@@ -1464,6 +1470,8 @@ class CallShutdown:
         endpoint = self._endpoint()
         if endpoint is not None:
             await self._step("endpoint", endpoint.aclose())
+        if self._ports is not None:  # after the writes: the tries still running outside the lock
+            await self._step("room_calls", self._ports.settle_late_tries())
         await self._step("trusted", self._trusted.aclose())
         await self._step("frappe", self._frappe.aclose())
 

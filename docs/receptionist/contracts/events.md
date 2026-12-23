@@ -34,7 +34,7 @@ Sources: PACKET W10, SYNTHESIS §5 Q17 (internal only, no `AI Event Delivery` ro
 | `returned_to_ai` | T52, T71 | - |
 | `escalation.unanswered` | T11 (`no_recipients`), T31 and T47 (`unanswered`) | `n`, `reason`, `waited_ms` |
 | `call.ended` | every row into `ended` | `reason` (`guest_hangup`, `staff_hangup`, `max_duration`, `guest_lost`, `recovery_failed`, `floor_unverifiable`, `no_show`, `ai_unavailable`, `provider_error`; the server accepts `provider_error` before the worker sends it), `by`, `duration_ms` (connect to end, staff segment included), `ai_ms`, `staff_ms`, `hold_ms`, `escalations`, `recovered` (count), `model_sessions` (count of model sessions the call started, A-2) |
-| `staff.left` | T54, T57, T75, T78 | `how` (`left`, `lost`) |
+| `staff.left` | T54, T57, T75, T78 | `how` (`left`, `lost`; `lost` also on T54 when the worker locked the person out itself after a failed microphone grant) |
 | `escalation.capped` | T12 | - |
 | `hold.warned` | T73 | - |
 | `recovery.failed` | T65, T67 | `attempts` |

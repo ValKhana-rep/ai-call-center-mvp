@@ -373,8 +373,8 @@ class HandoffRouter:
         applied"). When the step has already started, the answer comes at its commit, which is
         before its effects, so the route answers 200 for an applied action.
 
-        There is no firm bound on how long the call takes to reach its commit: unpublish_track has
-        no limit of its own, LiveKit API calls take up to 10 s per attempt, and ledger.settle waits
+        There is no firm bound on how long the call takes to reach its commit: each LiveKit call
+        has its own limit (room_adapter.py), several can run in one step, and ledger.settle waits
         up to 2 s and then SQLite. That is why the claim exists; the wait limit is not a bound."""
         try:
             room = hc.verified_room(token, key)

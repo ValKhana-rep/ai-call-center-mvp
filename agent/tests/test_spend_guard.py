@@ -145,6 +145,7 @@ def make_unbound_guard() -> tuple[CallSpendGuard, FakeSession, list[str], Timers
     session = FakeSession()
     session.current_agent = SimpleNamespace(realtime_llm_session=None)
     guard.attach(session)
+    guard.call_connected()
     return guard, session, stops, timers
 
 
@@ -162,6 +163,7 @@ def make_guard(
     )
     session = FakeSession()
     guard.attach(session)
+    guard.call_connected()
     guard.bind_current()
     return guard, session, stops, timers
 
@@ -741,6 +743,7 @@ def make_timed_guard() -> tuple[CallSpendGuard, FakeSession, list[str], VirtualL
     )
     session = FakeSession()
     guard.attach(session)
+    guard.call_connected()
     guard.bind_current()
     return guard, session, stops, loop
 
@@ -1016,6 +1019,7 @@ def _guard_with_staff() -> tuple[CallSpendGuard, FakeSession, list[str]]:
     )
     session = FakeSession()
     guard.attach(session)
+    guard.call_connected()
     guard.bind_current()
     return guard, session, stops
 
@@ -1039,3 +1043,21 @@ def test_a_failed_input_switch_does_not_leave_the_output_on() -> None:
     guard.stop("spend-ceiling")
     assert session.output.switches == [False]  # type: ignore[attr-defined]
     assert stops == []
+
+
+def test_the_max_duration_counts_from_the_connected_call() -> None:
+    """Item 19: waiting for the guest costs none of the 630 s. Armed once, never after close."""
+    stops: list[str] = []
+    timers = Timers()
+    guard = CallSpendGuard(spend_settings(), "room-1", end_call=stops.append, schedule=timers)
+    guard.attach(FakeSession())
+    assert timers.delays() == []  # before the connect, the connect timeout rules
+    guard.call_connected()
+    guard.call_connected()
+    assert timers.delays() == [630.0]
+    timers.calls[0][1]()
+    assert stops == ["max-duration"]
+    closed = CallSpendGuard(spend_settings(), "room-2", end_call=stops.append, schedule=timers)
+    closed.close()
+    closed.call_connected()
+    assert timers.delays() == [630.0]

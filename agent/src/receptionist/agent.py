@@ -1088,6 +1088,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript.observe(event, result)
         lifecycle.observe(event, result)
         connected_once.observe(result)
+        if guard is not None and "call.connected" in result.audit:
+            guard.call_connected()
         escalations.observe(result.audit)
         if handoff is not None and (
             "ai.recovered" in result.audit or "returned_to_ai" in result.audit
@@ -1125,6 +1127,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         silence=silence,
         transcript=transcript_writer,
         call_log=call_log,
+        ports=ports,
     )
     # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
     ctx.add_shutdown_callback(shutdown.__call__)
@@ -1208,7 +1211,11 @@ async def receptionist_session(ctx: JobContext) -> None:
             caller_present=lambda: binding.guest_identity in ctx.room.remote_participants,
             admitting=supervisor.admitting,
             admit=supervisor.admit_staff,
-            may_complete=lambda: supervisor.machine.ctx.floor == cc.FLOOR_STAFF,
+            may_complete=supervisor.may_complete,
+            release_gate=supervisor.gate_release,
+        )
+        supervisor.watch_grants(
+            confirmed=handoff.grant_confirmed, failed=handoff.withdraw_ungranted
         )
         handoff.attach(ctx.room)
 

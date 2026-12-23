@@ -47,6 +47,7 @@ from tests.handoff_support import (
     Harness,
     handoff_call,
     live_mic,
+    release_grant,
     request_grant,
     staff_post,
 )
@@ -180,9 +181,10 @@ async def test_f2_a_replaced_admission_removes_the_older_person_from_the_room(
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         first = await request_grant(site, ticket, STAFF_USER)
-        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(first) is not None
         h.room.join(STAFF_USER)
+        release_grant(site, first)  # the server refuses a second person while it is pending
+        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(second) is not None
         assert h.removed == [STAFF_USER]
 

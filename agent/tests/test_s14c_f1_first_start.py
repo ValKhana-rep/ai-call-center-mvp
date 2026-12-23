@@ -262,6 +262,12 @@ class _Handoff:
     def finalize_evidence(self) -> None:
         return None
 
+    def grant_confirmed(self) -> None:
+        return None
+
+    def withdraw_ungranted(self) -> None:
+        return None
+
 
 def _ended_once(call: Entry, row: str, reason: str) -> None:
     assert call.ends == [row] and call.reason == reason

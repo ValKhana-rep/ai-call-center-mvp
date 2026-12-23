@@ -44,6 +44,7 @@ from tests.handoff_support import (
     Harness,
     handoff_call,
     live_mic,
+    release_grant,
     request_grant,
 )
 from tests.test_handoff import count, done
@@ -1020,6 +1021,7 @@ async def test_the_probe_timeout_never_cancels_a_call_that_has_admitted_the_staf
             removal_finished.append(identity)
 
         a.handoff._remove = slow_remove
+        release_grant(site, first)  # the server refuses a second person while it is pending
         second = await request_grant(site, ticket, OTHER_STAFF)
         grant = await router.present(second, ticket_id=ticket)  # replaces the first person
         assert grant is not None and grant.identity == OTHER_STAFF  # answered, not 403
