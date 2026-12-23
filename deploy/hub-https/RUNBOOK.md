@@ -5,7 +5,8 @@
 ## 0. What this changes and what it does not
 
 - **Adds:** tailnet-only HTTPS handlers on one separate port (`ACC_HTTPS_PORT`) for the Preview Desk, the connected Azure Haven path, and same-origin proxy paths to the voice worker's loopback endpoints (handoff, which also carries the call-action route, and call-token).
-  The worker handoff mount is `WORKER_HANDOFF_PATH=/acc-worker`. This one mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix and the loopback target has no path.
+  The worker handoff mount is `WORKER_HANDOFF_PATH=/acc-worker/handoff` with the target `http://127.0.0.1:PORT/handoff`. This one mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`. The website's call-token mount is `WORKER_TOKEN_PATH=/azure-haven/api/call-token` with the target `http://127.0.0.1:PORT/azure-haven/api/call-token`. Serve removes the mount path and then asks the target's own path, so the worker receives the full routes it knows.
+  **Do not widen the handoff mount to `/acc-worker`.** The worker serves the staff routes and the website's call-token route on one listener, so a wider mount, or a worker target without its path, would open a second way to the call-token route and to every route added later. `check.sh` refuses both, so the preflight does too. The Desk's own setting stays `/acc-worker` (`ai_call_center_worker_path`): it adds `/handoff/...` itself.
 - **Does not:** change the T3 Code HTTPS handler on 443; use Funnel; add port forwarding or public DNS; close the plain-HTTP tailnet ports (they stay until acceptance); rename the machine.
 - **Port 443 is pinned.** It belongs to T3 Code. `check.sh` hard-codes it, `ACC_HTTPS_PORT` may never be 443, and no command in this runbook adds, changes or removes anything on 443. Rollback removes only the ACC mounts this runbook recorded.
 - **Tailnet-wide settings:** MagicDNS and HTTPS certificates apply to every device on the tailnet, not just this change.
@@ -62,8 +63,15 @@ acc_path_ok() { # "/" (Preview Desk root) or /segment[/segment]*, no trailing sl
   [[ "$1" =~ ^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$ ]] || return 1
   [[ "$1/" != *"/./"* && "$1/" != *"/../"* ]]
 }
-acc_target_ok() { # loopback only
-  [[ "$1" =~ ^http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})/?$ ]] && (( 10#${BASH_REMATCH[2]} <= 65535 ))
+acc_target_ok() { # acc_target_ok <mount path> <target>: loopback only, bare or with exactly the worker route of the mount
+  local route="" origin="${2%/}"
+  if [[ "$1" == */handoff ]]; then route="/handoff"
+  elif [[ "$1" == */azure-haven/api/call-token || "$2" == */azure-haven/api/call-token ]]; then route="/azure-haven/api/call-token"; fi
+  if [[ -n "$route" ]]; then
+    [[ "$2" == *"$route" ]] || return 1
+    origin="${2%"$route"}"
+  fi
+  [[ "$origin" =~ ^http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})$ ]] && (( 10#${BASH_REMATCH[2]} <= 65535 ))
 }
 acc_mount_state() { # prints present, absent or unknown for <path> on ACC_HTTPS_PORT (any hostname); prints no status text
   # The path is passed without its leading slash: Git Bash rewrites a slash-led environment value into a Windows path.
@@ -85,7 +93,7 @@ acc_add_mount() { # acc_add_mount <path> <target>: validates first; records the 
   [[ "$PREFLIGHT_OK" = 1 ]] || { echo "refused: preflight did not pass" >&2; return 1; }
   acc_port_ok || { echo "refused: ACC_HTTPS_PORT is not a valid port other than 443" >&2; return 1; }
   acc_path_ok "$1" || { echo "refused: mount path is invalid (value not shown)" >&2; return 1; }
-  acc_target_ok "$2" || { echo "refused: target is not a loopback address (value not shown)" >&2; return 1; }
+  acc_target_ok "$1" "$2" || { echo "refused: target is not a loopback address, or its path does not fit the mount (value not shown)" >&2; return 1; }
   tailscale serve --bg --https="$ACC_HTTPS_PORT" --set-path "$1" "$2" || return 1
   # Serve accepted the mount. If the journal append fails, undo this exact mount at once; if the undo fails too, stop.
   if ! printf '%s\n' "$1" >> "$ACC_JOURNAL"; then
@@ -170,15 +178,17 @@ Certificates for tailnet names come from a public certificate authority, and **C
 Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwards tailnet identity headers, which are personal data. Every item below is required, in this order. Record the outcome of each in the change record. Record header **names** and yes/no results only, never header values.
 
 **(a) Capture the installed Serve version's forwarded headers.** This uses a scratch mount that is removed again before (b) starts:
-1. Start a header-echo listener bound to loopback on a free port. It returns, as plain text, the request header **names** and the request path it received, and never the values. Set `ECHO_TARGET=http://127.0.0.1:PORT` to its address.
-2. Add a scratch mount on the ACC port, then record it in the journal:
+1. Record the output of `tailscale version` on the Hub. The path rules below were read in the Tailscale source of 1.80.0 and 1.106.8, which are the same there. With an older version, a newer one, or one you cannot tell, stop unless step 5 shows exactly the paths it names.
+2. Start a header-echo listener bound to loopback on a free port. It returns, as plain text, the request header **names** and the request path it received, and never the values. Set `ECHO_TARGET=http://127.0.0.1:PORT` to its address.
+3. Add two scratch mounts on the ACC port, one with a bare target and one whose target carries a path as the worker targets do. The helper records them in the journal:
    ```bash
    SCRATCH="/acc-probe-$(openssl rand -hex 4)"
-   acc_add_mount "$SCRATCH" "$ECHO_TARGET"
+   acc_add_mount "$SCRATCH" "$ECHO_TARGET" &&
+     acc_add_mount "$SCRATCH-path" "$ECHO_TARGET/azure-haven/api/call-token"
    ```
-3. From an allowed tailnet device, send one request with a synthetic header: `curl -sS -H "X-Acc-Probe: synthetic-$(openssl rand -hex 4)" "$ACC_HTTPS_ORIGIN$SCRATCH/probe"`.
-4. Read the echo. It shows which `Tailscale-User-*` names Serve forwarded, and whether the mount prefix was removed from the path it received. Mount-prefix stripping decides how `SAME_ORIGIN_PATHS` and the worker targets must be written.
-5. Remove the scratch mount with the helper, then stop the listener: `acc_remove_mounts`. It removes only journal paths that Serve still has, so the scratch mount goes and nothing else is touched.
+4. Print the two values on the Hub with `echo "$ACC_HTTPS_ORIGIN" "$SCRATCH"` and set both variables in the shell of an allowed tailnet device. From that device, send one request with a synthetic header: `curl -sS -H "X-Acc-Probe: synthetic-$(openssl rand -hex 4)" "$ACC_HTTPS_ORIGIN$SCRATCH/probe"`. Then send `curl -sS "$ACC_HTTPS_ORIGIN$SCRATCH-path"` and the same with `/` and with `/x` added.
+5. Read the echo. It shows which `Tailscale-User-*` names Serve forwarded, and the path it received. The first request must arrive as `/probe`. The other three must arrive as `/azure-haven/api/call-token`, `/azure-haven/api/call-token/` and `/azure-haven/api/call-token/x`, so only the exact path reaches the worker's route. Anything else: remove the scratch mounts and stop, because the worker mounts of section 4 would not work.
+6. Remove the scratch mounts with the helper, then stop the listener: `acc_remove_mounts`. It removes only journal paths that Serve still has, so the scratch mounts go and nothing else is touched.
 
 **(b) Patch the nginx template (the source), then recreate the frontend.** The frontend renders its nginx config from `/templates/nginx/frappe.conf.template` at each start. That template is built into the image. Editing the rendered file under `/etc/nginx/conf.d/` is lost on the next restart, so do not do it. Instead, mount an edited copy of the template over the source path, outside the repository:
 
@@ -255,7 +265,7 @@ Each helper call adds one handler on `ACC_HTTPS_PORT`, validates it first, and r
 ```
 
 - If any `acc_add_mount` fails, stop and run `acc_remove_mounts` (section 7) for the mounts recorded so far.
-- Every `*_TARGET` must be a loopback address from the env file (`http://127.0.0.1:PORT`). None may be a public address. The worker targets must bind to loopback only (checked by `check.sh`).
+- Every `*_TARGET` must be a loopback address from the env file (`http://127.0.0.1:PORT`). Only the two worker targets carry a path, each exactly its own route (section 0). None may be a public address. The worker targets must bind to loopback only (checked by `check.sh`).
 - Do not add a root `/` handler on any port other than the ACC port, and do not run any command that names port 443.
 - Funnel must stay off. `tailscale funnel status` must not show an active funnel.
 
@@ -349,13 +359,13 @@ bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.rollbac
 **If the dump compare prints `differ`:** keep the rollback open and do not declare it complete. Before any recapture, preserve the first rollback dump under a separate name, and recapture only if that copy succeeded:
 
 ```bash
-[ ! -e "$SNAP_DIR/nginx-effective.rollback.first.conf" ] || { echo "first rollback dump already saved; not overwriting" >&2; false; } &&
+[ ! -e "$SNAP_DIR/nginx-effective.rollback.first.conf" ] &&
   cp -p "$SNAP_DIR/nginx-effective.rollback.conf" "$SNAP_DIR/nginx-effective.rollback.first.conf" &&
   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.rollback.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
   bash deploy/hub-https/check.sh --compare-dumps "$SNAP_DIR/nginx-effective.before.conf" "$SNAP_DIR/nginx-effective.rollback.conf"
 ```
 
-Keep `nginx-effective.before.conf`, `nginx-effective.rollback.first.conf` and the baseline env, and do not delete or overwrite them. If this block runs a second time, its guard refuses the copy and stops before the recapture, so the first dump is kept. The recapture uses the same invocation and environment (the same operator `HOME`, the same `FRAPPE_COMPOSE`, the same `SNAP_DIR`), with only the R3 capture line and the compare line that follows it. Inspect the protected dumps locally on the Hub, and never paste them into chat, an issue or a change record. If a recapture still prints `differ`, escalate the persistent mismatch to the owner. The byte-exact gate does not change: rollback is complete only when the dump compare prints `same`.
+Keep `nginx-effective.before.conf`, `nginx-effective.rollback.first.conf` and the baseline env, and do not delete or overwrite them. If the block stops and prints nothing, the first dump is already saved: its first line refuses a second copy. Recapture with the same invocation and environment (the same operator `HOME`, the same `FRAPPE_COMPOSE`, the same `SNAP_DIR`). When the recapture prints `same`, or when it fails or you need another one, run block R3 again from the top; the first dump is already safe. Only R3 also writes the rollback env and compares the reports. Inspect the protected dumps locally on the Hub, and never paste them into chat, an issue or a change record. If a recapture still prints `differ`, escalate the persistent mismatch to the owner. The byte-exact gate does not change: rollback is complete only when the dump compare prints `same`.
 
 The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
 

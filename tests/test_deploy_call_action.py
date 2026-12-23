@@ -253,8 +253,20 @@ def test_hub_https_has_no_hold_mount_left() -> None:
 
 
 def test_hub_https_names_the_shared_handoff_mount() -> None:
-    assert re.search(r"^WORKER_HANDOFF_PATH=/acc-worker$", _text(HUB_ENV_EXAMPLE), re.M)
-    assert "WORKER_HANDOFF_PATH=/acc-worker" in _text(HUB_RUNBOOK)
+    env_example = _text(HUB_ENV_EXAMPLE)
+    assert re.search(r"^WORKER_HANDOFF_PATH=/acc-worker/handoff$", env_example, re.M)
+    assert re.search(r"^WORKER_TOKEN_PATH=/azure-haven/api/call-token$", env_example, re.M)
+    assert "WORKER_HANDOFF_PATH=/acc-worker/handoff" in _text(HUB_RUNBOOK)
+
+
+def test_the_worker_mounts_match_the_worker_and_desk_routes() -> None:
+    # The Desk asks for DEFAULT_WORKER_PATH plus the /handoff suffixes; the website for GUEST_ROUTE.
+    panel = _text(ROOT / "apps/ai_call_center/ai_call_center/api/call_panel.py")
+    assert 'DEFAULT_WORKER_PATH = "/acc-worker"' in panel
+    assert 'ROOM_TOKEN_SUFFIX = "/handoff/room-token"' in panel
+    assert 'CALL_ACTION_SUFFIX = "/handoff/call-action"' in panel
+    guest = _text(ROOT / "agent/src/receptionist/guest_contract.py")
+    assert 'GUEST_ROUTE: Final = "/azure-haven/api/call-token"' in guest
 
 
 def _ops_block() -> str:
@@ -359,12 +371,18 @@ def test_mount_diff_sorts_both_sides() -> None:
     assert '"$(<dc.sh> ps -q backend)" | sort)' in body
 
 
-def test_step_5_warning_comes_first() -> None:
+def test_step_5_adds_the_narrow_mount_and_its_paths_are_checked() -> None:
     ops = _ops_block()
-    assert "5. **HTTPS mount.** Warning, read first:" in ops
-    assert ops.index("Solve this before you run this step.") < ops.index(
-        "Before adding the mount, check the HTTPS env file"
-    )
+    assert "5. **HTTPS mount.** Before adding the mount, check the HTTPS env file" in ops
+    assert "WORKER_HANDOFF_PATH=/acc-worker/handoff" in ops
+    assert "<WORKER_HANDOFF_PATH>/room-token|405,<WORKER_HANDOFF_PATH>/call-action|405" in ops
+    assert "<WORKER_TOKEN_PATH>|405" in ops
+    # check.sh accepts only 2xx and 405 as an expected status, so a 404 entry could never pass.
+    check = (ROOT / "deploy/hub-https/check.sh").read_text(encoding="utf-8")
+    assert "re_status='^(2[0-9]{2}|405)$'" in check
+    assert "only with `GUEST_TOKEN_ENABLED=true`. Otherwise leave it out" in ops
+    assert "otherwise `404`" not in ops
+    assert "does not work through Serve yet" not in ops
 
 
 def test_the_listener_is_put_back_and_never_switched_off_under_the_website_calls() -> None:
