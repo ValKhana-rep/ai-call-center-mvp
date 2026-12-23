@@ -33,6 +33,7 @@ STEPS = [
     "settle",
     "flush",
     "end_session",
+    "room_calls",  # R2b: the removals and the deletion still being tried outside the call's lock
     "trusted",
     "frappe",
 ]
