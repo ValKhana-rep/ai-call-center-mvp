@@ -20,9 +20,9 @@ from unittest import mock
 import pytest
 
 from receptionist import call_contract as cc
+from receptionist import handoff_endpoint
 from receptionist.call_state import CallStateSettings, Event
 from receptionist.call_wiring import CallShutdown
-from receptionist import handoff_endpoint
 from receptionist.handoff_endpoint import HandoffRouter
 from receptionist.supervisor import CallSupervisor, StepClaim
 from tests.test_call_action_route import WALL, _Call, _Stub, _transferred_call
@@ -649,7 +649,7 @@ async def test_c5_aclose_through_the_real_call_shutdown_ends_the_call_once() -> 
     assert len(call.ports.effects) == seen  # nothing runs after the shutdown
 
 
-# --- A: the route's wait after the claim is bounded -------------------------------------------------
+# --- A: the route's wait after the claim is bounded --------------------------------------------
 
 
 async def test_a_loop_that_stops_after_the_claim_answers_503_within_the_settle_limit(

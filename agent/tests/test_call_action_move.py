@@ -16,7 +16,7 @@ from receptionist import call_contract as cc
 from receptionist.handoff_endpoint import HandoffRouter
 from receptionist.supervisor import _reply_of
 from tests.test_call_action_route import WALL, _register, _transferred_call
-from tests.test_s14c_f1_round4 import Call, Sdk, _low, _until, sdk  # noqa: F401 - the fixture
+from tests.test_s14c_f1_round4 import Call, Sdk, _low, _until, sdk
 from tests.test_s14c_f1_round5 import (
     _ends_once_for_the_budget,
     _fire,
@@ -76,10 +76,11 @@ class _RaisingSession:
 
 
 async def test_a_raised_close_keeps_the_revocation_the_timer_and_the_answer() -> None:
-    """Hang up accepted while its AI close raises: the press is answered 200, and the shutdown that
-    follows still records the revocation and leaves no timer armed (a raised close skips nothing)."""
+    """Hang up accepted while its AI close raises: the press is answered 200, and the shutdown
+    that follows still records the revocation and leaves no timer armed (a raised close skips
+    nothing)."""
     call = await _transferred_call()
-    call.sup.attach_ai_session(_RaisingSession())  # type: ignore[arg-type]
+    call.sup.attach_ai_session(_RaisingSession())
     router = HandoffRouter()
     _register(router, call)
     answer = await router.call_action(

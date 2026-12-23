@@ -68,6 +68,7 @@ _START_SEQ: ContextVar[int] = ContextVar("acc_recovery_start_seq")
 class StartRefused(Exception):
     """The session starter found, right before the SDK start, that it is no longer wanted."""
 
+
 # The admitted states: leaving them (or ending) revokes every capability of the call (HC section 5).
 STATE_STAFF_HOLD = "staff_hold"
 ADMITTED_STATES = (cc.STATE_TRANSFERRED, STATE_STAFF_HOLD)
