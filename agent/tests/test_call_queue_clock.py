@@ -227,3 +227,24 @@ async def test_e_a_time_backwards_refusal_of_the_machine_is_audited_by_name() ->
     assert result == Refused("time_backwards")
     assert "event.time_backwards" in call.ports.audits
     await sup.aclose()
+
+
+async def test_f_a_press_that_arrived_before_a_deadline_wins_over_the_timer() -> None:
+    """A staff press that arrives before the call's maximum-duration deadline and takes the lock
+    after it is applied: the timer is judged at the press's arrival, as any input is. (A press
+    judged at the lock would find the timer run first and the call ended.)"""
+    call = await _transferred_call()
+    sup, ports = call.sup, call.ports
+    deadline = sup.machine.next_deadline()
+    assert deadline is not None
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    pressed = asyncio.ensure_future(call.cap(call.token(action="hold", epoch=call.epoch())))
+    await settle()
+    ports.now = deadline[0] + SECOND_MS  # taken after the deadline
+    gate.set()
+    await holder
+    assert await pressed == (200, None)  # applied: it arrived in time, so it is not call_ended
+    await settle()
+    await sup.aclose()
