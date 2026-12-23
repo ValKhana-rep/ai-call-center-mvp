@@ -86,3 +86,18 @@ async def test_a_shutdown_with_no_end_deletes_the_room(monkeypatch: pytest.Monke
     assert call.api.room.delete_room.await_count == 1
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_the_entrypoint_starts_the_hard_end_when_the_connection_goes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = Entry(monkeypatch, "started", present=True)
+    task = call.start()
+    await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None, timeout=5)
+    call.room.emit("connection_state_changed", rtc.ConnectionState.CONN_RECONNECTING)
+    assert len(call.sup._away) == 1
+    call.room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
+    assert not call.sup._away
+    await call.shut_down()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)

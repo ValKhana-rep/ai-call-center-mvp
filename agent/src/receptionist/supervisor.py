@@ -69,6 +69,8 @@ ADOPT_ROW = "T62"
 # Not a live measurement.
 AI_SILENCE_AFTER_MS = 3_000
 AI_CLOSE_LIMIT_MS = 8_000
+# P-363: the longest the worker's connection may be away before the call ends (T07, C17).
+ROOM_AWAY_LIMIT_MS = 60_000
 # The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
@@ -313,6 +315,8 @@ class CallSupervisor:
         self._tasks: set[asyncio.Task[Any]] = set()
         # The pauses before a next recovery try that are running now.
         self._pauses: set[asyncio.Task[Any]] = set()
+        # The hard end of the loss of the worker's connection that is running now, if any.
+        self._away: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
         self._admissions_closed_at: int | None = None
@@ -551,6 +555,8 @@ class CallSupervisor:
             self._granting = False
             if self._machine.ended or self._machine.state not in cc.RECOVERY_STATES:
                 self._cancel_pauses()
+            if self._machine.ended:
+                self.room_away(False)
 
     def _cancel_pauses(self) -> None:
         for pause in self._pauses:
@@ -1350,6 +1356,23 @@ class CallSupervisor:
         if not self._machine.ended:
             logger.warning("room.lost: the call ends")
         await self.submit(self._event(cc.EVENT_ROOM_LOST))
+
+    def room_away(self, away: bool) -> None:
+        """The worker's room connection is not up (``away``) or is back. One hard end per loss,
+        from its first notice; it is no table timer."""
+        if not away:
+            for task in list(self._away):
+                if task is not asyncio.current_task():  # the hard end itself is ending the call
+                    task.cancel()
+                self._away.discard(task)
+        elif not self._away and not self._closed and not self._machine.ended:
+            task = self._spawn(self._end_when_away_too_long())
+            self._away.add(task)
+            task.add_done_callback(self._away.discard)
+
+    async def _end_when_away_too_long(self) -> None:
+        await self._ports.sleep_ms(ROOM_AWAY_LIMIT_MS)
+        await self.room_lost()
 
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")

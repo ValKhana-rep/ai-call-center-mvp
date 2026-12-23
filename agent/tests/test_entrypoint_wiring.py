@@ -244,6 +244,7 @@ async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_mo
         "connect",
         "listen:participant_connected",
         "listen:participant_disconnected",
+        "listen:connection_state_changed",
         "listen:disconnected",
         "factory.start",
         "attach",

@@ -10,6 +10,8 @@ from livekit import rtc
 from livekit.protocol.models import DisconnectReason
 from livekit.rtc._proto import handle_pb2, participant_pb2, room_pb2, track_pb2
 
+from receptionist.call_wiring import route_joined, route_left, spawn_tracked
+
 UP = rtc.ConnectionState.CONN_CONNECTED
 DOWN = rtc.ConnectionState.CONN_RECONNECTING
 LOST = rtc.ConnectionState.CONN_DISCONNECTED
@@ -19,6 +21,24 @@ HUNG_UP = DisconnectReason.Value("CLIENT_INITIATED")
 
 def _handle() -> Any:
     return handle_pb2.FfiOwnedHandle(id=0)  # the invalid handle: nothing native is dropped
+
+
+def wire_room(presence: Any, supervisor: Any, ports: Any, guest: str, tasks: set[Any]) -> None:
+    """The room's notices to the supervisor, as ``agent.py`` registers them."""
+
+    def joined(participant: Any) -> None:
+        spawn_tracked(tasks, route_joined(supervisor, ports, guest, participant))
+
+    def left(participant: Any) -> None:
+        spawn_tracked(tasks, route_left(supervisor, ports, guest, participant))
+
+    presence.on("participant_connected", joined)
+    presence.on("participant_disconnected", left)
+    presence.on(
+        "connection_state_changed", lambda state: supervisor.room_away(state != UP)
+    )
+    for participant in list(presence.remote_participants.values()):
+        joined(participant)
 
 
 class RealRoom:
@@ -31,6 +51,7 @@ class RealRoom:
         )
         self.room._connection_state = UP
         self.people: dict[str, str] = {}  # identity -> sid, as the server sees them
+        self.muted: set[str] = set()
 
     def _send(self, **message: Any) -> None:
         self.room._on_room_event(room_pb2.RoomEvent(**message))
@@ -43,7 +64,7 @@ class RealRoom:
         owned = participant_pb2.OwnedParticipant(handle=_handle(), info=info)
         self._send(participant_connected=room_pb2.ParticipantConnected(info=owned))
         if mic:
-            self.publish(identity)
+            self.publish(identity, muted=identity in self.muted)
             self.subscribe(identity)
 
     def publish(self, identity: str, *, muted: bool = False) -> None:
@@ -71,6 +92,7 @@ class RealRoom:
         return f"TR_{self.people[identity]}"
 
     def mute(self, identity: str, muted: bool = True) -> None:
+        (self.muted.add if muted else self.muted.discard)(identity)
         event = room_pb2.TrackMuted if muted else room_pb2.TrackUnmuted
         message = event(participant_identity=identity, track_sid=self._track(identity))
         self._send(**{"track_muted" if muted else "track_unmuted": message})

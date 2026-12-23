@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from receptionist import call_contract as cc
-from receptionist.call_wiring import wire_room
 from receptionist.config import ApiCredential
 from receptionist.handoff import ConversationHold
 from receptionist.presence import RoomPresence
@@ -19,7 +18,7 @@ from tests.contract_fake import FakeSite
 from tests.grant_support import GUEST, Call, server, until
 from tests.handoff_support import STAFF_USER, Harness
 from tests.livekit_socket import SocketServer
-from tests.real_room import DOWN, HUNG_UP, LOST, UP, RealRoom
+from tests.real_room import DOWN, HUNG_UP, LOST, UP, RealRoom, wire_room
 from tests.test_grant_completion import _wired
 from tests.test_grant_withdraw import _Session
 
@@ -78,6 +77,7 @@ async def rig(
                 await until(lambda: h.handoff.transferred)
         if state == "staff_hold":
             await call.sup.capability(cc.EVENT_CAP_HOLD, call.sup.machine.ctx.epoch)
+            real.mute(STAFF_USER)  # as the staff client does on a hold
         await h.settle(0.2)
         assert r.state == state
         yield r
@@ -259,6 +259,7 @@ async def test_a_microphone_taken_down_is_seen_after_the_wait() -> None:
     real = RealRoom()
     real.join(STAFF_USER, "s1")
     presence = RoomPresence(real.room)
+    presence.on("track_unsubscribed", lambda *_: None)
     real.unpublish(STAFF_USER)
     assert presence.remote_participants[STAFF_USER].track_publications
     await asyncio.sleep(PAST_THE_WAIT)
@@ -269,6 +270,7 @@ async def test_the_old_microphone_stands_until_the_new_one_is_subscribed() -> No
     real = RealRoom()
     real.join(STAFF_USER, "s1")
     presence = RoomPresence(real.room)
+    presence.on("track_subscribed", lambda *_: None)
     there = real.lose_everybody(direct=False)
     real.join(STAFF_USER, there[STAFF_USER], mic=False)
     real.state(UP)
