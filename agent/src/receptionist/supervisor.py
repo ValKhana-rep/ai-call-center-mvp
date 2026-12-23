@@ -803,7 +803,10 @@ class CallSupervisor:
         if self._closed or self._machine.ended:
             self._ports.audit("ai.late_session_closed")
             self._silence_session(session)
-            self._spawn(self._close_late_first(session))
+            # A close only: nothing is started, so it is not one of the supervisor's tasks.
+            closing = asyncio.ensure_future(self._close_late_first(session))
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
             return
         self._ai = session
 

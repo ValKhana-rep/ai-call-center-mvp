@@ -347,3 +347,27 @@ async def test_a_start_effect_silences_a_session_that_still_waits(sdk: Sdk) -> N
     adopted = await retry_adopted(call, sdk)
     assert adopted is sdk.started[2]
     assert live(sdk) == [adopted]
+
+
+async def test_a_shutdown_during_a_timer_of_the_readys_own_submit(sdk: Sdk) -> None:
+    """Nothing is started or dispatched after the shutdown, and the pending session is closed,
+    silenced and counted once."""
+    call = await pending_start(sdk)
+    entered, release = hold_unpublish(call)
+    expire_start(call)  # T66 is due inside the ready's own submit
+    sdk.start_gate.set()
+    await entered.wait()
+    stop = asyncio.ensure_future(call.shutdown())
+    await settle()
+    release.set()
+    await stop
+    await settle()
+    old = sdk.started[1]
+    assert old.closed and old.silent
+    assert len(sdk.started) == 2  # the timeout's retry never starts
+    assert live(sdk) == [] and call.sup.ai_session is None
+    assert "ai.recovered" not in call.ports.audits
+    assert call.ports.audits.count(LATE) == 1
+    assert call.ledger.model_sessions == 2
+    assert call.aggregate().fields["llm_in"] == "2000"
+    assert call.charged == 0
