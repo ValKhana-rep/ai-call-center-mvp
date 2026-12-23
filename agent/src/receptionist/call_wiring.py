@@ -1304,6 +1304,8 @@ def build_effects(
         # HandoffRuntime.present validates the token and mints the staff token around
         # supervisor.admit_staff (A01), so these two rows have nothing left to do here.
         "frappe.handoff_validate": _as_handler(_noop),
+        # The staff call-action route reads its reply from this transition's effects (S1-4c PR D).
+        "worker.reply": _as_handler(_noop),
         "lk.mint_staff_token": _as_handler(_noop),
         "lk.mint_staff_rejoin_token": _as_handler(_noop),
     }

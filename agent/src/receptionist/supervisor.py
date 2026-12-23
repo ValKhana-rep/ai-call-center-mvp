@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import replace
@@ -29,7 +30,10 @@ from receptionist.call_state import (
     Refused,
     Transition,
 )
+from receptionist import hold_capability as hc
 from receptionist.floor import FloorController, FloorPorts
+from receptionist.hold_capability import CapabilityAdmission, CapabilityRefused, Claims, LiveBinding
+from receptionist.secrets import Secret
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +65,32 @@ _START_SEQ: ContextVar[int] = ContextVar("acc_recovery_start_seq")
 
 class StartRefused(Exception):
     """The session starter found, right before the SDK start, that it is no longer wanted."""
+
+# The admitted states: leaving them (or ending) revokes every capability of the call (HC section 5).
+STATE_STAFF_HOLD = "staff_hold"
+ADMITTED_STATES = (cc.STATE_TRANSFERRED, STATE_STAFF_HOLD)
+# How a consume-time refusal is answered: the table row that decides it (HC section 4, checks 0-5).
+CONSUME_CLAIMS: dict[str, str] = {
+    "expired": "expired",
+    "binding_mismatch": "stale",
+    "revoked": "stale",
+    "epoch_stale": "current",
+    "call_ended": "current",
+}
+# An arrival refusal and its constant reply (HC section 4, checks 1-5; the body is code only).
+ARRIVAL_REPLY: dict[str, tuple[int, str]] = {
+    "malformed": (401, "invalid_capability"),
+    "bad_signature": (401, "invalid_capability"),
+    "wrong_audience": (401, "invalid_capability"),
+    "not_yet_valid": (401, "invalid_capability"),
+    "expired": (401, "invalid_capability"),
+    "ttl_too_long": (401, "invalid_capability"),
+    "binding_mismatch": (403, "capability_mismatch"),
+    "revoked": (403, "capability_mismatch"),
+    "replayed": (409, "capability_replayed"),
+    "call_ended": (409, "call_ended"),
+}
+UNAVAILABLE: tuple[int, str] = (503, "unavailable")
 
 
 class AISession(Protocol):
@@ -123,8 +153,14 @@ class CallSupervisor:
         spend_blocked: Callable[[], bool] | None = None,
         close_limit_ms: int = AI_CLOSE_LIMIT_MS,
         silence_after_ms: int | None = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._ports = ports
+        # Capabilities are checked against wall-clock seconds (their iat and exp); the revocation
+        # instant is recorded in the same clock. One jti store per call (HC section 4, check 5).
+        self._wall = wall_clock
+        self._revoked_at: int | None = None
+        self._jti = hc.MemoryJtiStore(clock=wall_clock)
         # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
         self._before_finalize = before_finalize
         # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
@@ -341,10 +377,16 @@ class CallSupervisor:
     # -- transitions ---------------------------------------------------------------------------
 
     async def _dispatch(self, event: Event) -> Transition | Refused:
+        before = self._machine.state
         result = self._machine.step(event)
         if isinstance(result, Refused):
             self._ports.audit("event.refused")
             return result
+        # Hold and resume keep the same admission: only leaving the admitted states, or the end,
+        # revokes (hold-capability.md section 5). It is recorded before the transition's effects.
+        left = before in ADMITTED_STATES and self._machine.state not in ADMITTED_STATES
+        if left or self._machine.ended:
+            self._revoke()
         for name in result.audit:
             self._ports.audit(name)
         self._track_hold()
@@ -742,9 +784,12 @@ class CallSupervisor:
         """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
         Only a request the state machine takes as A01 records the identity, for the current
         escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
+        previous = self._admitted
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            if previous is not None and previous[1] != identity:
+                self._revoke()  # another person is admitted: the previous one's capabilities end
         return result
 
     async def staff_joined(self, identity: str, sid: str) -> None:
@@ -779,6 +824,105 @@ class CallSupervisor:
         """A staff capability (cap.*). Only the verifier calls this; RPC and data packets never
         reach it. The claims are the verifier's result: current, stale or expired."""
         return await self.submit(self._event(name, epoch=epoch, claims=claims))
+
+    @property
+    def revocation_instant(self) -> int | None:
+        """The wall-clock second of the call's last revocation (HC section 5), or None."""
+        return self._revoked_at
+
+    def _revoke(self) -> None:
+        """Every capability of the call issued at or before this second is refused from now on."""
+        instant = int(self._wall())
+        self._revoked_at = instant if self._revoked_at is None else max(self._revoked_at, instant)
+
+    def _live_binding(self, live_of: Callable[[], CapabilityAdmission | None]) -> LiveBinding:
+        """The binding a capability must match now. With no admission, a binding that matches
+        nothing (every check then refuses it as a mismatch)."""
+        admission = live_of()
+        epoch = self._machine.ctx.epoch
+        if admission is None:
+            return LiveBinding(
+                session_id="",
+                room=self._call_key,
+                ticket="",
+                staff_user="",
+                staff_identity=None,
+                generation="",
+                epoch=epoch,
+                allowed_actions=frozenset(),
+            )
+        return LiveBinding(
+            session_id=admission.session_id,
+            room=self._call_key,
+            ticket=admission.ticket,
+            staff_user=admission.staff_user,
+            staff_identity=admission.staff_identity,
+            generation=admission.generation,
+            epoch=epoch,
+            allowed_actions=frozenset(hc.ACTIONS),
+        )
+
+    async def capability_token(
+        self,
+        token: str,
+        *,
+        key: Secret,
+        now: float,
+        live_of: Callable[[], CapabilityAdmission | None],
+    ) -> tuple[int, str | None]:
+        """One staff call action, as the worker's route presents it (HC section 4).
+
+        The arrival checks run first and synchronously (no await before the jti is reserved), so
+        two identical presentations cannot both pass them. The verified claims are then queued
+        through :meth:`capability_input`. Returns ``(status, code)``; ``code`` is None on success.
+        A refusal here changes nothing in the call."""
+        try:
+            claims = hc.verify(
+                token,
+                key=key,
+                now=now,
+                live=self._live_binding(live_of),
+                revoked_generations=frozenset(),
+                revocation_instant=self._revoked_at,
+                call_ended=self._machine.ended,
+                jti_store=self._jti,
+            )
+        except CapabilityRefused as refusal:
+            return ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE)
+        return await self.capability_input(claims, live_of=live_of)
+
+    async def capability_input(
+        self,
+        claims: Claims,
+        *,
+        live_of: Callable[[], CapabilityAdmission | None],
+    ) -> tuple[int, str | None]:
+        """The queued step of a verified capability, under the same lock as every transition: the
+        consume-time recheck (HC section 4, checks 0-5), then the state table. The recheck reads the
+        wall clock when the step runs, not when the request arrived. The input is stamped inside the
+        lock. A refused input that the table does not own leaves no state behind."""
+        async with self._lock:
+            await self._advance_timers(self._ports.now_ms())
+            tag, epoch = "current", claims.epoch
+            try:
+                hc.consume(
+                    claims,
+                    now=self._wall(),
+                    live=self._live_binding(live_of),
+                    revoked_generations=frozenset(),
+                    revocation_instant=self._revoked_at,
+                    call_ended=self._machine.ended,
+                    jti_store=self._jti,
+                )
+            except CapabilityRefused as refusal:
+                if refusal.reason == "replayed":
+                    return ARRIVAL_REPLY["replayed"]
+                tag = CONSUME_CLAIMS.get(refusal.reason, "stale")
+            result = await self._dispatch(
+                self._event(f"cap.{claims.action}", epoch=epoch, claims=tag)
+            )
+            self._rearm()
+            return _reply_of(result)
 
     async def escalate(self, *, live: bool, recipients: int | None) -> Transition | Refused | None:
         """The AI asked for a person (ai.escalate); ``live`` and ``recipients`` come from the
@@ -910,3 +1054,14 @@ class CallSupervisor:
             self._meta_written = epoch
             moved, self._meta_moved = self._meta_moved, asyncio.Event()
             moved.set()
+
+
+def _reply_of(result: Transition | Refused | None) -> tuple[int, str | None]:
+    """The reply a capability transition carries (its ``worker.reply`` effect). A transition
+    without one, or a refused input, is unavailable: the call itself is not changed by it."""
+    if isinstance(result, Transition):
+        for effect in result.effects:
+            if effect.startswith("worker.reply:"):
+                status, _, code = effect[len("worker.reply:") :].partition(" ")
+                return int(status), code or None
+    return UNAVAILABLE

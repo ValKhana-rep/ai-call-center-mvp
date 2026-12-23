@@ -23,6 +23,7 @@ import logging
 import os
 import textwrap
 import time
+from dataclasses import replace
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
@@ -108,6 +109,7 @@ from receptionist.model_session import ModelSessionFactory
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
+from receptionist.hold_capability import load_call_action_key
 from receptionist.secrets import Secret
 from receptionist.session_policy import (
     CloseWatch,
@@ -1195,8 +1197,17 @@ async def receptionist_session(ctx: JobContext) -> None:
         )
         handoff.attach(ctx.room)
         # One listener per worker process serves every call; this call only registers with it.
+        async def call_action(token: str, now: float, key: Secret) -> tuple[int, str | None]:
+            return await supervisor.capability_token(
+                token, key=key, now=now, live_of=handoff.capability_admission
+            )
+
         endpoint = await acquire_handoff_endpoint(
-            handoff, settings.handoff, closed=lambda: shutdown.closing
+            handoff,
+            settings.handoff,
+            closed=lambda: shutdown.closing,
+            room=binding.call_key,
+            capability=call_action,
         )
         if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
@@ -1222,6 +1233,18 @@ def check_handoff_port(env: Mapping[str, str]) -> None:
     :class:`ConfigError`, which names variables only). Either way :func:`main` exits before the
     worker registers with LiveKit: a worker never runs with the endpoint enabled and not served."""
     settings = load_handoff_settings(env)  # raises ConfigError: never swallowed
+    if settings is not None:
+        # S1-4c PR D: the capability key is read once here. A missing or unusable key never stops
+        # the worker or a call: the route answers unavailable (the log names the variable only).
+        settings = replace(settings, call_action_key=load_call_action_key(env))
+        if env.get("ACC_CALL_ACTION_ORIGIN", "").strip() and settings.call_action_origin is None:
+            logger.error(
+                "ACC_CALL_ACTION_ORIGIN is not one exact origin: the route answers unavailable"
+            )
+        elif settings.call_action_origin is None:
+            logger.warning(
+                "ACC_CALL_ACTION_ORIGIN is not set: the call-action route answers unavailable"
+            )
     guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
         endpoint = build_guest_endpoint(guest, settings) if guest is not None else None

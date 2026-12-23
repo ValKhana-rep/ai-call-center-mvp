@@ -4,7 +4,8 @@ Frappe issues a one-use HS256 token (``ai_call_center.hold_capability``) for a h
 return-to-AI or hang-up action. The worker calls :func:`verify` inside the per-call lock, then
 applies the transition and writes the metadata epoch in the same critical section
 (call-state.md, S1-4).
-Nothing here reads the clock, the environment or a store: ``now``, the live call state, the revoked
+Nothing here reads the clock or a store; the only file read is :func:`read_call_action_key`, once
+at worker start: ``now``, the live call state, the revoked
 generations, the call's revocation instant and the ``jti`` store are injected, so the checks are
 deterministic under a fake clock.
 
@@ -42,10 +43,11 @@ values never appear in an exception, ``repr`` or log line.
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -55,6 +57,8 @@ from typing import Any, Final, Protocol, runtime_checkable
 import jwt
 
 from receptionist.secrets import Secret
+
+logger = logging.getLogger(__name__)
 
 # --- contract constants: must equal ai_call_center/hold_capability_contract.py (parity test) ------
 
@@ -343,6 +347,103 @@ def _same(a: str, b: str | None) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def _window(payload: dict[str, Any], now: float) -> tuple[int, int, int]:
+    """The time checks of arrival (401): not yet valid, expired past the leeway, TTL out of range.
+    """
+    iat = int(payload["iat"])
+    nbf = int(payload["nbf"])
+    exp = int(payload["exp"])
+    if iat > now + LEEWAY_S or nbf > now + LEEWAY_S:
+        raise _refuse("not_yet_valid")
+    if now > exp + LEEWAY_S:
+        raise _refuse("expired")
+    if exp - iat <= 0 or exp - iat > TTL_MAX_S:
+        raise _refuse("ttl_too_long")
+    return iat, nbf, exp
+
+
+def _action(payload: dict[str, Any]) -> str:
+    action = str(payload["action"])
+    # A name outside the contract enum is a malformed token, not a table decision.
+    if action not in ACTIONS:
+        raise _refuse("malformed")
+    return action
+
+
+def verified_room(token: str, key: Secret, *, now: float | None = None) -> str:
+    """The room a correctly signed capability names, for routing before the call is known.
+
+    Checks only what the signature and the claim shape decide (401): the key, the algorithm, the
+    audience and issuer, the claim set, ``kid`` and the action enum. Without ``now`` nothing else is
+    checked, so an ended call still answers its own refusal (E02). With ``now`` the time checks of
+    :func:`verify` run as well, for a token that names no registered call. The room is taken from
+    the verified claims only, never from anything else in the request."""
+    if not isinstance(token, str) or not token:
+        raise _refuse("malformed")
+    payload = _decode(token, _key_bytes(key))
+    _check_types(payload)
+    if payload["kid"] != KID:
+        raise _refuse("malformed")
+    _action(payload)
+    if now is not None:
+        _window(payload, now)
+    return str(payload["room"])
+
+
+@dataclass(frozen=True)
+class CapabilityAdmission:
+    """The admission a capability must match, as the call reports it right now: the AI session,
+    the ticket, the admitted staff user and the identity currently in the room (None if absent),
+    and the grant (``claim_gen``). The worker fills the room and the epoch from the call itself."""
+
+    session_id: str
+    ticket: str
+    staff_user: str
+    staff_identity: str | None
+    generation: str
+
+
+def read_call_action_key(path: str, *, forbidden: Iterable[bytes]) -> Secret:
+    """Read the capability key file once: its bytes, normalised as the issuer normalises them.
+
+    Raises :class:`CapabilityRefused` (``key_unavailable``) when the file cannot be read, when the
+    key is shorter than :data:`MIN_KEY_BYTES`, or when it equals any ``forbidden`` secret (the
+    admission key and the LiveKit secret must never be the capability key). The comparison is
+    constant time. The message never carries the path or the key."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        raise _refuse("key_unavailable") from None
+    key = key_from_bytes(raw)
+    material = _key_bytes(key)
+    for other in forbidden:
+        if hmac.compare_digest(material, normalise_key(other)):
+            raise _refuse("key_unavailable")
+    return key
+
+
+def load_call_action_key(env: Mapping[str, str]) -> Secret | None:
+    """The worker's capability key at start, from ``ACC_CALL_ACTION_KEY_FILE``. ``None`` (and one
+    log line naming the variable and the reason only) when it is missing or unusable. A missing key
+    never stops the worker: the route then answers 503 and the call runs without staff actions."""
+    path = env.get(KEY_FILE_ENV, "").strip()
+    if not path:
+        logger.error("%s is not set: the call-action route answers unavailable", KEY_FILE_ENV)
+        return None
+    forbidden = [
+        value.encode("utf-8")
+        for name in ("ACC_CALL_ADMISSION_KEY", "LIVEKIT_API_SECRET")
+        if (value := env.get(name, "").strip())
+    ]
+    try:
+        return read_call_action_key(path, forbidden=forbidden)
+    except CapabilityRefused as refusal:
+        logger.error("%s is not usable (%s): the call-action route answers unavailable",
+                     KEY_FILE_ENV, refusal.reason)
+        return None
+
+
 def verify(
     token: str,
     *,
@@ -378,20 +479,8 @@ def verify(
         raise _refuse("malformed")
     if call_ended:
         raise _refuse("call_ended")
-    iat = int(payload["iat"])
-    nbf = int(payload["nbf"])
-    exp = int(payload["exp"])
-    if iat > now + LEEWAY_S or nbf > now + LEEWAY_S:
-        raise _refuse("not_yet_valid")
-    if now > exp + LEEWAY_S:
-        raise _refuse("expired")
-    if exp - iat <= 0 or exp - iat > TTL_MAX_S:
-        raise _refuse("ttl_too_long")
-
-    action = str(payload["action"])
-    # A name outside the contract enum is a malformed token, not a table decision.
-    if action not in ACTIONS:
-        raise _refuse("malformed")
+    iat, nbf, exp = _window(payload, now)
+    action = _action(payload)
 
     if payload["aud"] != AUDIENCE:  # already enforced by PyJWT; kept explicit for the reader
         raise _refuse("wrong_audience")

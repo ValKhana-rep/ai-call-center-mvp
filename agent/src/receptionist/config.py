@@ -155,6 +155,11 @@ class HandoffSettings:
     staff_origins: tuple[str, ...]
     livekit_api_key: Secret
     livekit_api_secret: Secret
+    # The staff call-action route (S1-4c PR D): the Desk's one exact origin (None when missing or
+    # invalid: the route then answers unavailable) and the capability key, read at worker start by
+    # the entrypoint (None when missing or unusable: the route answers unavailable).
+    call_action_origin: str | None = None
+    call_action_key: Secret | None = None
 
     def __repr__(self) -> str:
         return (
@@ -336,6 +341,19 @@ def _staff_origin(value: str) -> str:
     return f"{parts.scheme}://{parts.netloc}".lower()
 
 
+def _call_action_origin(env: Mapping[str, str]) -> str | None:
+    """``ACC_CALL_ACTION_ORIGIN``: exactly one origin, the Desk's, and no default. Missing or
+    invalid
+    is ``None``; the route then answers 503 and never allows any origin."""
+    value = env.get("ACC_CALL_ACTION_ORIGIN", "").strip()
+    if not value:
+        return None
+    try:
+        return _staff_origin(value)
+    except ConfigError:
+        return None
+
+
 def _staff_origins(env: Mapping[str, str]) -> tuple[str, ...]:
     """The exact origins allowed to call the handoff endpoint, in configured order without
     duplicates. ``HANDOFF_STAFF_ORIGINS`` is a comma-separated list (the Desk origin and the
@@ -385,6 +403,7 @@ def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
         staff_origins=_staff_origins(env),
         livekit_api_key=Secret(_required(env, "LIVEKIT_API_KEY")),
         livekit_api_secret=Secret(_required(env, "LIVEKIT_API_SECRET")),
+        call_action_origin=_call_action_origin(env),
     )
 
 
