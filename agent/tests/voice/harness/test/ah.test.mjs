@@ -1,4 +1,4 @@
-// AH protocol (S2-8) hermetic tests. No browser, no network, no live key. Placeholder WAVs only.
+// AH protocol (S2-8) hermetic tests. No browser, no network beyond 127.0.0.1, no live key. Placeholder WAVs only.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
@@ -8,10 +8,15 @@ import { join } from "node:path";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { loadScenario, assertLiveWavs } from "../lib/scenario.mjs";
 import { checkAhBinding, hasMidClausePauseClip } from "../lib/ah-scenario.mjs";
-import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, parseTokenReply } from "../lib/call-token-route.mjs";
+import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, installTokenRoute, parseTokenReply } from "../lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey, RUN_RE } from "../lib/admission.mjs";
 import { WREN, DESK, WREN_LISTENING_COPY, agentStateOf, matchHistory, voiceActiveInWindow, wrongCode } from "../lib/panels.mjs";
 import { buildRoundManifest, writeManifestAtomic } from "../lib/round-manifest.mjs";
+import { createServer } from "node:http";
+import { request as playwrightRequest } from "playwright-core";
+import { openStaffContext } from "../lib/staff.mjs";
+import { openTestInbox } from "../lib/inbox.mjs";
+import { makeFrappeClient } from "../journeys/frappe.mjs";
 import {
   ALL_AH_CLIPS, AH_LINES, ANCHORS, assertAnchorText, assertClipShape, composeWithPause, makePlaceholderWav, pcmOf,
   renderAnchors, writePlaceholders,
@@ -267,6 +272,236 @@ describe("pure panel helpers", () => {
   });
 });
 
+
+// Credential requests refuse redirects: staff login, test inbox and the Frappe client. Server A answers with a 307 or
+// 308 whose Location points at server B, which records every request. The real Playwright request context runs with no
+// browser launched; the fake browser supplies only what the functions call before the login.
+describe("credential requests refuse redirects", () => {
+  const LOGIN = "/api/method/login";
+  const LIST = "/api/method/ai_call_center.api.verification.list_test_messages";
+  const NO_ADDRESS = /127\.0\.0\.1|localhost|https?:|:\d{2,5}\b/;
+  const listen = (handler) => new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve({ server, origin: `http://127.0.0.1:${server.address().port}` }));
+  });
+  const stop = (server) => new Promise((resolve) => { server.closeAllConnections(); server.close(() => resolve()); });
+  const ok200 = (res, body, headers = {}) => {
+    res.writeHead(200, { "content-type": "application/json", ...headers });
+    res.end(body);
+  };
+  const redirect = (res, status, location) => { res.writeHead(status, { location }); res.end(); };
+  const notFound = (res) => { res.writeHead(404); res.end(); };
+  const recorder = async () => {
+    const hits = [];
+    const srv = await listen((req, res) => {
+      hits.push(`${req.method} ${req.url}`);
+      ok200(res, '{"message":"Logged In"}');
+    });
+    return { ...srv, hits };
+  };
+  const logSink = () => {
+    const events = [];
+    return { events, event: (name, data) => { events.push({ name, data }); } };
+  };
+  const fakePage = () => {
+    let at = "about:blank";
+    return { setDefaultTimeout() {}, async goto(url) { at = url; }, url: () => at };
+  };
+  const fakeBrowser = (request) => ({
+    async newContext() {
+      return {
+        request,
+        grantPermissions: async () => {},
+        addInitScript: async () => {},
+        newPage: async () => fakePage(),
+        close: async () => {},
+      };
+    },
+  });
+
+  for (const status of [307, 308]) {
+    test(`staff login refuses a ${status} and never contacts the redirect target`, async () => {
+      const b = await recorder();
+      const a = await listen((req, res) => {
+        if (req.method === "POST" && req.url === LOGIN) return redirect(res, status, `${b.origin}${LOGIN}`);
+        return notFound(res);
+      });
+      const ctx = await playwrightRequest.newContext();
+      const log = logSink();
+      try {
+        await assert.rejects(
+          openStaffContext({
+            browser: fakeBrowser(ctx), deskOrigin: a.origin, user: "example-staff", password: "example-pass",
+            initScripts: [], applyPolicy: async () => {}, log,
+          }),
+          (err) => {
+            assert.equal(err.message, "staff login failed");
+            assert.doesNotMatch(err.message, NO_ADDRESS);
+            return true;
+          },
+        );
+        assert.deepEqual(b.hits, []);
+        assert.deepEqual(log.events, [{ name: "staff_login", data: { ok: false } }]);
+      } finally {
+        await ctx.dispose();
+        await stop(a.server);
+        await stop(b.server);
+      }
+    });
+  }
+
+  test("staff login with a 200 answer goes through and logs ok", async () => {
+    const a = await listen((req, res) => {
+      if (req.method === "POST" && req.url === LOGIN) {
+        return ok200(res, '{"message":"Logged In"}', { "set-cookie": "sid=example-session; Path=/; HttpOnly" });
+      }
+      return notFound(res);
+    });
+    const ctx = await playwrightRequest.newContext();
+    const log = logSink();
+    try {
+      const staff = await openStaffContext({
+        browser: fakeBrowser(ctx), deskOrigin: a.origin, user: "example-staff", password: "example-pass",
+        initScripts: [], applyPolicy: async () => {}, log,
+      });
+      assert.equal(staff.page.url(), `${a.origin}/app`);
+      assert.deepEqual(log.events, [{ name: "staff_login", data: { ok: true } }]);
+      await staff.context.close();
+    } finally {
+      await ctx.dispose();
+      await stop(a.server);
+    }
+  });
+
+  for (const status of [307, 308]) {
+    test(`test inbox login refuses a ${status} and never contacts the redirect target`, async () => {
+      const b = await recorder();
+      const a = await listen((req, res) => {
+        if (req.method === "POST" && req.url === LOGIN) return redirect(res, status, `${b.origin}${LOGIN}`);
+        return notFound(res);
+      });
+      const ctx = await playwrightRequest.newContext();
+      try {
+        await assert.rejects(
+          openTestInbox({
+            browser: fakeBrowser(ctx), deskOrigin: a.origin, user: "example-inbox", password: "example-pass",
+            log: logSink(),
+          }),
+          (err) => {
+            assert.equal(err.message, "test inbox login failed");
+            assert.doesNotMatch(err.message, NO_ADDRESS);
+            return true;
+          },
+        );
+        assert.deepEqual(b.hits, []);
+      } finally {
+        await ctx.dispose();
+        await stop(a.server);
+        await stop(b.server);
+      }
+    });
+  }
+
+  test("test inbox read refuses a 307 from the list path and never contacts the target", async () => {
+    const b = await recorder();
+    const a = await listen((req, res) => {
+      if (req.method === "POST" && req.url === LOGIN) {
+        return ok200(res, '{"message":"Logged In"}', { "set-cookie": "sid=example-inbox; Path=/; HttpOnly" });
+      }
+      if (req.method === "POST" && req.url === LIST) return redirect(res, 307, `${b.origin}${LIST}`);
+      return notFound(res);
+    });
+    const ctx = await playwrightRequest.newContext();
+    try {
+      const inbox = await openTestInbox({
+        browser: fakeBrowser(ctx), deskOrigin: a.origin, user: "example-inbox", password: "example-pass",
+        log: logSink(),
+      });
+      await assert.rejects(
+        inbox.newestCode(),
+        (err) => {
+          assert.equal(err.message, "test inbox refused: HTTP 307");
+          assert.doesNotMatch(err.message, NO_ADDRESS);
+          return true;
+        },
+      );
+      assert.deepEqual(b.hits, []);
+      await inbox.close();
+    } finally {
+      await ctx.dispose();
+      await stop(a.server);
+      await stop(b.server);
+    }
+  });
+
+  test("test inbox reads the newest code on a 200 answer", async () => {
+    const a = await listen((req, res) => {
+      if (req.method === "POST" && req.url === LOGIN) return ok200(res, '{"message":"Logged In"}');
+      if (req.method === "POST" && req.url === LIST) {
+        return ok200(res, '{"message":{"data":{"messages":[{"code":"481516"}]}}}');
+      }
+      return notFound(res);
+    });
+    const ctx = await playwrightRequest.newContext();
+    try {
+      const inbox = await openTestInbox({
+        browser: fakeBrowser(ctx), deskOrigin: a.origin, user: "example-inbox", password: "example-pass",
+        log: logSink(),
+      });
+      assert.equal(await inbox.newestCode(), "481516");
+      await inbox.close();
+    } finally {
+      await ctx.dispose();
+      await stop(a.server);
+    }
+  });
+
+  test("the Frappe client reports a login redirect as its status and does not follow it", async () => {
+    const b = await recorder();
+    const a = await listen((req, res) => {
+      if (req.method === "POST" && req.url === LOGIN) return redirect(res, 307, `${b.origin}${LOGIN}`);
+      return notFound(res);
+    });
+    const ctx = await playwrightRequest.newContext();
+    try {
+      const res = await makeFrappeClient(ctx, a.origin).login("example-user", "example-pass");
+      assert.equal(res.status, 307);
+      assert.deepEqual(b.hits, []);
+    } finally {
+      await ctx.dispose();
+      await stop(a.server);
+      await stop(b.server);
+    }
+  });
+
+  for (const status of [301, 302, 303, 307, 308]) {
+    test(`the call-token relay refuses a ${status}: nothing is followed, captured or handed to the page`, async () => {
+      let handler = null;
+      const fetches = [];
+      const outcomes = [];
+      const captured = [];
+      const relay = installTokenRoute(
+        { route: (_match, fn) => { handler = fn; } },
+        { expectedHost: "livekit.example.test", log: logSink(), onCapture: (key) => captured.push(key) },
+      );
+      relay.arm("example.admission.value");
+      await handler(
+        {
+          fetch: async (options) => { fetches.push(options); return { status: () => status, text: async () => "" }; },
+          abort: async (code) => { outcomes.push(["abort", code]); },
+          fulfill: async () => { outcomes.push(["fulfill"]); },
+          continue: async () => { outcomes.push(["continue"]); },
+        },
+        { method: () => "POST", postData: () => '{"v":1}' },
+      );
+      assert.equal(fetches.length, 1);
+      assert.equal(fetches[0].maxRedirects, 0);
+      assert.deepEqual(outcomes, [["abort", "blockedbyclient"]]);
+      assert.deepEqual(captured, []);
+      assert.deepEqual(await relay.result(1000), { ok: false, error: "call-token refused: redirect" });
+    });
+  }
+});
 
 // The live WAV gate (scenario.mjs assertLiveWavs) runs before any live call. Each refusal is asserted on the
 // function itself; the fixture is a real ui: wren scenario (AH-01) with a temp WAV folder and its manifest.json.
