@@ -127,11 +127,11 @@ class Entry:
     def _patch(self, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
         entry = self
 
-        class _Agent(Agent):  # type: ignore[misc]
+        class _Agent(Agent):
             def __init__(self, _frappe: Any, *, model: Any, **_kwargs: Any) -> None:
                 super().__init__(instructions="test", llm=model)
                 if stage == "room_io":  # refused after RoomIO has started, before any activity
-                    self._activity = SimpleNamespace()
+                    self._activity = SimpleNamespace()  # type: ignore[assignment]
 
             def caller_channel(self, *_args: Any, **_kwargs: Any) -> Any:
                 entry.channels.append(self)
@@ -180,6 +180,10 @@ class Entry:
         async def endpoint(*_args: Any, **_kwargs: Any) -> None:
             entry.handoffs.append("endpoint")
 
+        def handoff_runtime(*_args: Any, **_kwargs: Any) -> _Handoff:
+            entry.handoffs.append("runtime")
+            return _Handoff()
+
         real_close = RoomIO.aclose
 
         async def held_close(room_io: RoomIO) -> None:
@@ -221,7 +225,7 @@ class Entry:
             "Receptionist": _Agent,
             "build_effects": effects,
             "close_wiring": wiring,
-            "HandoffRuntime": lambda *a, **k: entry.handoffs.append("runtime") or _Handoff(),
+            "HandoffRuntime": handoff_runtime,
             "livekit_minter": lambda settings: None,
             "acquire_handoff_endpoint": endpoint,
         }.items():
@@ -390,4 +394,3 @@ def test_the_first_sessions_loss_holds_only_while_no_session_is_attached() -> No
     sup.machine.state = "ai_active"
     sup.ai_session = object()  # a later session: this failure is not its loss
     assert not lost()
-
