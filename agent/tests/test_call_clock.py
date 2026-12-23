@@ -46,7 +46,6 @@ def host(monkeypatch: pytest.MonkeyPatch) -> Uptime:
     return uptime
 
 
-
 async def _no_session() -> Any:
     raise AssertionError("no AI session is started here")
 
