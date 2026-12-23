@@ -23,12 +23,12 @@ NUMBER = "07700900123"  # the stored form of the caller's number (made up)
 
 def held(name: str | None = NAME, number: str | None = NUMBER) -> HeldValues:
     return HeldValues(
-        name=Secret(name) if name is not None else None,
-        number=Secret(number) if number is not None else None,
+        names=[Secret(name)] if name is not None else [],
+        numbers=[Secret(number)] if number is not None else [],
     )
 
 
-# --- names: whole words, case-insensitive (condition c) ---------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -77,7 +77,7 @@ def test_a_name_inside_an_id_is_not_masked() -> None:
     assert mask_text("ref TKT-GRACE-1 open", held()) == "ref TKT-GRACE-1 open"
 
 
-# --- the number in every grouping -------------------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 GROUPINGS = [
     "07700900123",
@@ -107,7 +107,7 @@ def test_the_stored_plus_form_matches_the_spoken_international_number() -> None:
 
 SPOKEN = [
     "zero seven seven oh oh nine zero oh one two three",
-    "zero seven double seven oh nine zero oh one two three",
+    "zero double seven oh oh nine zero oh one two three",
     "oh seven seven oh oh nine oh oh one two three",
     "zero-seven-seven-oh-oh-nine-zero-oh-one-two-three",
 ]
@@ -149,7 +149,7 @@ def test_a_number_inside_a_ticket_id_is_not_masked() -> None:
     assert mask_text("ticket HD-07700900123", held(None)) == "ticket HD-07700900123"
 
 
-# --- what a failure does -----------------------------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_a_number_that_cannot_be_matched_in_bounded_time_raises() -> None:
@@ -170,7 +170,7 @@ def test_held_values_show_nothing_in_any_surface() -> None:
         assert NAME not in surface and NUMBER not in surface and "7700" not in surface
 
 
-# --- property: seeded random shapes and orders ------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 SAFE = [
     "2027-01-05",
@@ -193,7 +193,7 @@ SAFE = [
 
 @pytest.mark.parametrize("seed", range(150))
 def test_safe_text_comes_back_unchanged(seed: int) -> None:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 (seeded, test data only)
     words = [rng.choice(SAFE) for _ in range(rng.randint(1, 8))]
     text = " ".join(words)
     h = held("May", None)  # a name that is also a month: the date rule must hold for every order
@@ -202,7 +202,7 @@ def test_safe_text_comes_back_unchanged(seed: int) -> None:
 
 @pytest.mark.parametrize("seed", range(150))
 def test_a_held_name_and_number_are_masked_wherever_they_sit(seed: int) -> None:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 (seeded, test data only)
     spoken_number = rng.choice(GROUPINGS + SPOKEN)
     pieces = [rng.choice(SAFE) for _ in range(rng.randint(0, 4))]
     pieces.insert(rng.randint(0, len(pieces)), rng.choice(["Grace", "GRACE", "grace"]))
@@ -218,5 +218,6 @@ def test_a_held_name_and_number_are_masked_wherever_they_sit(seed: int) -> None:
 
 
 def test_the_placeholder_is_one_of_the_stored_redaction_kinds() -> None:
-    assert cm.KIND in ("code",)
-    assert PLACE == f"[redacted:{cm.KIND}]"
+    kind = cm.KIND
+    assert kind == "code"
+    assert f"[redacted:{cm.KIND}]" == PLACE
