@@ -501,6 +501,28 @@ async def test_a_failed_start_on_a_running_call_is_missing_and_charged(sdk: Sdk)
     assert call.guard._open == []  # a failed start leaves no session open on the guard
 
 
+class _Mute:
+    """A session that cannot be silenced (and whose close is not this test's subject)."""
+
+    def silence(self) -> None:
+        raise RuntimeError("no audio switch")
+
+
+@pytest.mark.parametrize("held", ["revoke", "start"])
+async def test_a_block_that_appears_while_the_start_waits_stops_it(sdk: Sdk, held: str) -> None:
+    call = Call(sdk)
+    await call.reach("transferred")
+    (call.revoke_gate if held == "revoke" else sdk.start_gate).clear()
+    await call.staff_leave()
+    call.sup._silence_session(_Mute())  # type: ignore[arg-type]
+    (call.revoke_gate if held == "revoke" else sdk.start_gate).set()
+    await _until(lambda: call.sup.machine.ended)
+    assert len(sdk.started) == (1 if held == "revoke" else 2)
+    assert call.sup.ai_session is None and call.ends == ["T65"]
+    if held == "start":
+        assert sdk.sessions[1].closed and sdk.sessions[1].silent
+
+
 # --- finding 2: the charge and the spend ceiling ----------------------------------------------
 
 
