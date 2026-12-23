@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -63,6 +64,26 @@ async def _queued(call: _Call, press: str, leave: str) -> tuple[Any, Any, Any]:
     return await pressed, await queued_leave, holder
 
 
+# (leave, press) -> the row that applies the leave, and the state after it (the table's answer:
+# a refused transient staff leave starts the staff grace; the other leaves end the call).
+ROWS: dict[tuple[str, str], tuple[str, str]] = {
+    ("staff_left", "accepted"): ("T75", "ended"),
+    ("staff_left", "refused"): ("T54", "ended"),
+    ("staff_left", "stale"): ("T75", "ended"),
+    ("staff_lost", "accepted"): ("T76", "ended"),
+    ("staff_lost", "refused"): ("T55", "transferred"),
+    ("staff_lost", "stale"): ("T76", "ended"),
+    ("guest_left", "accepted"): ("C10", "ended"),
+    ("guest_left", "refused"): ("C10", "ended"),
+    ("guest_left", "stale"): ("C10", "ended"),
+}
+
+
+def _timers_match_the_machine(call: _Call) -> None:
+    """A timer is armed exactly when the machine has a next deadline (the call's own timers)."""
+    assert (call.sup._timer is None) == (call.sup.machine.next_deadline() is None)
+
+
 @pytest.mark.parametrize("press", ["accepted", "refused", "stale"])
 @pytest.mark.parametrize("leave", list(LEAVES))
 async def test_a_leave_queued_behind_a_press_is_applied_not_refused_as_time_backwards(
@@ -77,13 +98,13 @@ async def test_a_leave_queued_behind_a_press_is_applied_not_refused_as_time_back
     }[press]
     assert answer == expected
     assert isinstance(result, Transition), result  # applied, not refused
+    row, state = ROWS[(leave, press)]
+    assert result.row_id == row
     await settle()
-    if leave == "guest_left":
-        assert call.sup.machine.ended
+    assert call.sup.machine.state == state
+    _timers_match_the_machine(call)
+    if state == "ended":
         assert call.ports.effects.count("frappe.end_session") == 1
-    else:
-        assert call.sup.machine.state == "ai_active"  # the staff part ends, the AI goes on
-    assert call.sup._timer is not None or call.sup.machine.next_deadline() is None
     await call.sup.aclose()
 
 
@@ -164,7 +185,9 @@ async def test_d_a_guest_leave_queued_behind_a_timer_pass_that_ran_a_later_timer
     result = await guest
     assert not (isinstance(result, Refused) and result.reason == "time_backwards")
     assert sup.machine.ended  # the timer that ran first ended the call
-    assert sup._timer is None
+    assert sup.machine.ctx.end_reason == "max_duration"
+    assert isinstance(result, Transition) and result.row_id == "E05"  # late: ignored after the end
+    _timers_match_the_machine(call)
     await sup.aclose()
 
 
@@ -190,4 +213,17 @@ async def test_guard_an_event_that_arrived_before_a_deadline_wins_over_the_timer
     assert isinstance(result, Transition), result
     assert sup.machine.ended
     assert sup.machine.ctx.end_reason != "max_duration"  # the leave ended it, not the timer
+    await sup.aclose()
+
+
+async def test_e_a_time_backwards_refusal_of_the_machine_is_audited_by_name() -> None:
+    """The clamp makes time_backwards impossible for a supervisor input. If the machine still
+    refuses one, the refusal is audited by name and returned, never dropped in silence."""
+    call = await _transferred_call()
+    sup = call.sup
+    event = sup.event(cc.EVENT_GUEST_DISCONNECTED, sid="g1", reason="x")
+    with mock.patch.object(sup._machine, "step", return_value=Refused("time_backwards")):
+        result = await sup._dispatch(event)
+    assert result == Refused("time_backwards")
+    assert "event.time_backwards" in call.ports.audits
     await sup.aclose()
