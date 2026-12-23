@@ -85,9 +85,11 @@ async def test_a_commit_before_the_hold_is_back_ends_with_the_ai(
     trusted_credential: ApiCredential,
     when: str,
 ) -> None:
-    async with _reconnected_during_the_completion(
-        server, site, credential, trusted_credential
-    ) as (call, h, slow):
+    async with _reconnected_during_the_completion(server, site, credential, trusted_credential) as (
+        call,
+        _,
+        slow,
+    ):
         server.plan["RemoveParticipant"] = ["stall", "stall", "ok"]
         if when == "during_the_tries":
             await until(lambda: "floor.grant_failed" in call.audits)

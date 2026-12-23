@@ -661,12 +661,10 @@ class CallSupervisor:
         # P-356: the server committed the handoff before the hold was back (before the grant
         # failed or during the tries). The record says transferred, so the table is told first
         # (T41) and the loss below is T54: the guest is with the AI, not in a hold nobody ends.
-        if not committed and not self._closed and not self._machine.ended:
-            if self._grant_committed():
-                await self._dispatch(
-                    Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=self._machine.ctx.now)
-                )
-                committed = self._machine.state in STAFF_CALL_STATES
+        running = not self._closed and not self._machine.ended
+        if running and not committed and self._grant_committed():
+            await self._dispatch(Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=self._machine.ctx.now))
+            committed = self._machine.state in STAFF_CALL_STATES
         # A person who was never granted anything has nothing to be shown silent about.
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)

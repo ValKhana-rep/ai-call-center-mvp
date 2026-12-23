@@ -81,9 +81,10 @@ async def _case(
     """A live person, the AI held, and the admission about to end ``way``."""
     caller = [True]
     async with handoff_call(site, credential, trusted, caller_present=lambda: caller[0]) as h:
-        removal, unshown = _Removal(fails), []
+        removal = _Removal(fails)
+        unshown: list[str] = []
         h.handoff._remove = removal
-        h.handoff._on_unshown = unshown.append  # type: ignore[attr-defined]
+        h.handoff._on_unshown = unshown.append
         ticket = await h.escalate()
         token = await request_grant(site, ticket)
         assert await h.handoff.present(token) is not None
@@ -221,7 +222,7 @@ async def test_the_ai_is_released_after_a_removal_that_heals(
     credential: ApiCredential,
     trusted_credential: ApiCredential,
 ) -> None:
-    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, ses):
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
         server.plan["RemoveParticipant"] = ["stall", "stall", "ok"]
         _refuse(site)
         h.room.join(STAFF_USER, live_mic())
