@@ -397,6 +397,56 @@ async def test_4b_a_closed_call_runs_no_timer_step_before_refusing_a_queued_inpu
     advance.assert_not_called()
 
 
+async def test_4b_a_shutdown_flag_set_while_queued_runs_no_timer_step() -> None:
+    """The first closed check of the queued input, alone: the shutdown flag lands while the input
+    waits, before aclose cancels the step, so the step runs no timer advance (removing the check
+    runs one)."""
+    call = await _transferred_call()
+    router = HandoffRouter()
+    _register_route(router, call)
+    token = call.token(action="hold", epoch=call.epoch())
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold_lock(call.sup, gate))
+    await settle()
+    route = asyncio.ensure_future(
+        router.call_action(token, now=float(WALL), key=call.key, timeout=5)
+    )
+    await settle()
+    call.sup._closed = True  # the flag only; no cancel, so the queued step still runs
+    with mock.patch.object(call.sup, "_advance_timers", wraps=call.sup._advance_timers) as advance:
+        gate.set()
+        await holder
+        assert await route == (409, "call_ended")
+    advance.assert_not_called()
+    call.sup._closed = False
+    await call.sup.aclose()
+
+
+async def test_4b_a_declined_step_rearms_the_timer() -> None:
+    """The route abandons the claim while the lock is held; the step then declines. The decline
+    re-arms the timer before it returns (removing that re-arm leaves no timer)."""
+    call = await _transferred_call()
+    router = HandoffRouter()
+    _register_route(router, call)
+    token = call.token(action="hold", epoch=call.epoch())
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold_lock(call.sup, gate))
+    await settle()
+    assert await router.call_action(token, now=float(WALL), key=call.key, timeout=0.05) == (
+        503,
+        "unavailable",
+    )
+    assert call.sup.machine.next_deadline() is not None
+    if call.sup._timer is not None:
+        call.sup._timer.cancel()
+    call.sup._timer = None  # only the decline's re-arm can arm it now
+    gate.set()
+    await holder
+    await settle()
+    assert call.sup._timer is not None
+    await call.sup.aclose()
+
+
 async def test_4b_rearm_of_a_closed_call_arms_no_timer() -> None:
     """The _closed guard in _rearm: a shut-down call with a next deadline arms no timer."""
     call = await _transferred_call()
