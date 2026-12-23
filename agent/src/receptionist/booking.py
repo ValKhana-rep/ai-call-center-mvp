@@ -173,6 +173,12 @@ ChoiceResult = Literal[
 ]
 
 
+# What the recovery seed may say about this call's bookings (S1-4c F2): "made" when an action
+# committed, "unsettled" when one was sent and is not proven unexecuted (committed or not), else
+# "none".
+BookingRecord = Literal["none", "made", "unsettled"]
+
+
 class ProposalStore:
     """At most one outstanding proposal per session; a new proposal supersedes the previous one
     (a changed choice always needs a new proposal and a new confirmation)."""
@@ -180,6 +186,8 @@ class ProposalStore:
     def __init__(self) -> None:
         self._current: _Proposal | None = None
         self.generation = 0
+        # An action committed in this session. Kept after its proposal is discarded (S1-4c F2).
+        self._made = False
 
     def current(self) -> _Proposal | None:
         return self._current
@@ -196,11 +204,17 @@ class ProposalStore:
         if self._current is proposal:
             self._current = None
 
-    def unsettled(self) -> bool:
-        """An action was sent with this proposal and its outcome is not settled (S1-4c F2). Raises
-        if the store cannot be read: the caller treats that as unsettled."""
+    def mark_made(self) -> None:
+        """An action committed on the server (its answer carried the booking)."""
+        self._made = True
+
+    def record(self) -> BookingRecord:
+        """What this session's bookings may be (S1-4c F2). Raises if the store cannot be read: the
+        caller treats that as unsettled."""
         current = self.current()
-        return current is not None and current.in_flight
+        if current is not None and current.in_flight:
+            return "unsettled"
+        return "made" if self._made else "none"
 
     def __repr__(self) -> str:
         return f"ProposalStore(current={self._current!r})"
@@ -547,6 +561,8 @@ class BookingTools:
         data = _appointment_data(outcome.data) if outcome.succeeded else None
         if outcome.succeeded and data is None:
             outcome = _unconfirmed(outcome)
+        if data is not None:
+            self._store.mark_made()  # committed: its proposal is discarded below, the fact stays
         self._ledger.settle(method, params, outcome)
         if outcome.status in UNCERTAIN_STATUSES:
             # The write may have happened: keep the proposal so the retry reuses the same key

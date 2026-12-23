@@ -654,8 +654,15 @@ was run against LiveKit, a browser or a Frappe site.
 When the AI takes the call back after a staff segment, the supervisor starts a new model session
 seeded from the call so far. The seed is one fenced `user` item (never a system, developer or
 assistant item) made of: the preamble, the Wren chat block when one is set (empty until S1-3 sets
-it), and a `CALL_SO_FAR` block with the escalation goal, the escalation reason, the booking under
-discussion (not confirmed), the last eight turns and the staff segment length. The block is
+it), and a `CALL_SO_FAR` block with the escalation goal, the escalation reason, the booking line
+(see below), the last eight turns and the staff segment length. The preamble (S1-4c F2) says that an
+offer not confirmed is gone, that bookings already made still stand and are looked up with
+`get_my_appointments` (verified callers), and that availability is checked again before anything is
+proposed. The booking line is one of four fixed texts: none; the escalation's proposal, not confirmed
+(only when it was never sent); "made earlier in this call" when an action committed in an earlier
+session; "may already have been made" when an action was sent and its outcome is not settled, or
+when a session's store or close cannot be read. The store records a committed action for the session
+even after its proposal is discarded, so a committed booking is never described as not made. The block is
 sanitised and redacted, and capped at 8 KB. Verification is read from the server
 (`session.verification_state`) before the seed is built; anything but `verified` clears the
 runtime's local verification. The caller hears a fixed line before the hold (`ai.say:transition`)
@@ -668,12 +675,12 @@ summary or seed text is logged.
 Since S1-4c F2 the caller's RPC requests (state, code, choice) are answered by one registration for
 the whole call: each request looks up, once, the Receptionist of the AI session the supervisor has
 adopted (`caller_channel.CallerRoute`). Between sessions (staff on the call, a hold, a recovery
-starting, the end) the answer is "nothing pending" and no server call is made. Nothing is carried over
-from an earlier session: the seed says that availability must be checked again before a booking is
-proposed. When a booking action was sent and its outcome was not settled at the close, the booking line
-of the seed says that a booking, change or cancellation may already have been made and must be looked
-up first (`get_my_appointments`). That is read after the earlier sessions have closed; a store that
-cannot be read is treated the same way.
+starting, the end) the answer is "nothing pending" and no server call is made. No unconfirmed offer is
+carried over: the seed says that availability must be checked again before a booking is proposed.
+Bookings already made stand, and the seed says they are looked up with `get_my_appointments`. A
+booking action that was sent and committed, or whose outcome was not settled at the close, gets a
+booking line that says so and asks for a look-up first. That is read after the earlier sessions have
+closed; a store that cannot be read, or a close that raised or was cancelled, is treated the same way.
 
 ## Call wiring (S1-4b)
 
@@ -713,11 +720,22 @@ Stated limitations of this wiring (L-n):
 - **L-71** (S1-4c F1) A recovery session starts only while the call is live, in a recovery state and not stopping, but a stop or an end can arrive while the SDK start is running. That session is silenced (input and output off) and closed before it is adopted. If its close finishes before the call settles, its usage is measured like any other; if the call settles first, or the close raises or does not finish in time, the usage is missing (the full reservation settles and the guard charges it once). What is left: the SDK may hear the caller for the short time of its own start. A start that is cancelled by the job's shutdown, or raises, is handled as L-73 says.
 - **L-73** (S1-4c F1) A model session start that raises after the SDK began (the first start and every recovery start, also a start cancelled by the job's shutdown) is not "no session": its usage is missing for good, so the full reservation settles and the guard charges it once, also when the failure was harmless. livekit-agents 1.8.12 closes nothing in that case (`aclose()` returns at once on a session that did not finish starting), so the worker switches the session's input and output off and closes the RoomIO, our published track and the activity itself, within 3 s (`START_CLEANUP_LIMIT_S`). This reads private SDK names, in `model_session.close_failed_start` only; a test fails when they change. Our track is closed and unpublished if its publish had finished; a track whose publish was still in flight when the start raised can stay in the room, silent, until the job ends. A retry starts only if the failed attempt is silenced or gone; otherwise no second AI session starts in that call. A first start that raises ends the call: T03 while connecting, row C15 (`provider_error`) once the caller is connected, and no caller channel or handoff endpoint is registered for it. The cost of the rule: one failed start, charged at the worst case, can end a call that would have gone on only if the call had already used about 1.25 to 1.39 of its 1.54 dollars (default settings). A cleanup still running at the limit goes on by itself: the attempt is silent, but its room listeners or model connection may stay open until the job ends.
 - **L-72** (S1-4c F1) While staff have the call (`transferred`, `staff_hold`), no stop of the spend guard that comes from an AI session ends it (`spend-ceiling`, `max-turns`, `usage-missing`, `context-breach`): every AI session not yet closed is interrupted with input and output off, the usage is still counted, and the `call spend stop` line is written once at that moment. The stop is remembered: when the call would go back to an AI (staff leave, Return to AI, the hold limit), no session starts and the call ends once through `spend.stop` (`max_duration`). A call that ends during the staff part keeps its own end reason. The duration limits (the guard's `max-duration` and row C14) still end a staff call. So the cost can stay above the ceiling until the staff part ends, and a reader of the log (the campaign harness) sees the stop line while the call is still running.
-- **L-75** (S1-4c F2) Nothing is carried over from the earlier AI session: no proposal, confirmation token, code entry or
-  verification challenge. The recovered AI must check availability again and propose again; the seed says so.
+- **L-75** (S1-4c F2) No unconfirmed offer is carried over from the earlier AI session: no proposal, confirmation token,
+  code entry or verification challenge. Bookings already made stand; the recovered AI looks them up
+  (`get_my_appointments`) and checks availability again before it proposes anything. The seed says so.
 - **L-76** (S1-4c F2) After a recovery the caller's screen can show their "yes" as accepted (the server recorded it) when
   the answer arrives only after the close. The new AI is not told, holds no such proposal, and the caller may expect a
   booking it does not know about until the AI looks it up.
+- **L-78** (S1-4c F2, round 1) A "verified" from a code entered in the earlier session, answered after that session has
+  closed but before the recovered session is adopted, is told to no session: it reaches the call (the server holds the
+  verification) but not the new AI, which then reads verification from its own tools. The recovery seed's verification
+  sentence was read before that. The new AI must call `check_verification`.
+- **L-79** (S1-4c F2, round 1, found in the harness) The supervisor's connect deadline is an absolute value (130 s) on the
+  state machine's own clock, which starts at zero, while the room adapter's clock is monotonic uptime
+  (`LiveKitSupervisorPorts.now_ms`). On a worker that has been up for more than 130 s, the first event of a call
+  fires the connect timer and ends the call as `no_show`. Not fixed in F2 (outside its scope); the entrypoint tests
+  use a clock that starts at zero. Needs an owner decision on the fix (a call-start stamp in the adapter, or relative
+  timers).
 - **L-77** (S1-4c F2) No server rule refuses a second overlapping booking of the same customer (read from the contract
   fake and the API; families book two). A recovered AI that proposes again without looking up an unsettled action can
   book twice. A server-side refusal would be a new business rule, not in F2.
