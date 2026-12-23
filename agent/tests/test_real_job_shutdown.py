@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from livekit import rtc
 
-from receptionist import agent, call_wiring
+from receptionist import agent, call_wiring, room_adapter
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient
 from tests.conftest import BASE_URL
@@ -28,12 +28,12 @@ GUEST = "guest-1"
 STEPS = [
     "silence",
     "supervisor",
-    "room",  # R2b: the room is deleted when no step has done so
     "transcript",
     "call_log",
     "settle",
     "flush",
     "end_session",
+    "room",  # R2b: deleted when no step has done so, after every record is written
     "room_calls",  # R2b: the removals and the deletion still being tried outside the call's lock
     "trusted",
     "frappe",
@@ -249,3 +249,46 @@ async def test_a_lost_room_ends_the_call_with_one_reason(
     await call.job.finished()
     assert sup.machine.ctx.end_reason == "provider_error" == sup.end_reason
     _one_of_each(call)
+
+
+@pytest.mark.parametrize("how", ["planned_restart", "our_code_crashes"])
+async def test_the_records_are_written_before_the_room_is_deleted(
+    call: Call, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A deletion that never answers holds up none of them and loses none of them."""
+    monkeypatch.setattr(room_adapter, "DELETE_LIMIT_S", 1.0)
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    loop = asyncio.get_running_loop()
+    written: list[tuple[int, int, int]] = []  # end_log, end_session, transcript at the deletion
+    began: list[float] = []
+
+    async def stalled(*_args: Any, **_kwargs: Any) -> None:
+        began.append(loop.time())
+        written.append((call.count(END_LOG), call.count(END), call.count(STORE)))
+        await asyncio.sleep(3600)
+
+    call.job.api.room.delete_room.side_effect = stalled
+    crash = asyncio.Event()
+    if how == "our_code_crashes":
+
+        async def fail() -> None:
+            await crash.wait()
+            raise RuntimeError("synthetic crash in the middle of the call")
+
+        real = agent.CallSupervisor
+        monkeypatch.setattr(
+            real, "done", property(lambda _self: SimpleNamespace(wait=fail, set=lambda: None))
+        )
+    await call.up()
+    assert made[0].machine.state == "ai_active"
+    since = loop.time()
+    if how == "planned_restart":
+        call.job.ctx.shutdown(reason="parent process shutdown")
+    else:
+        crash.set()
+    await call.job.finished()
+    assert written[0] == (1, 1, 1) and began[0] - since < 0.8
+    error = None if how == "planned_restart" else "synthetic crash in the middle of the call"
+    call.assert_shut_down_once(entry_error=error)
+    assert call.count(STORE) == 1

@@ -101,3 +101,18 @@ async def test_the_entrypoint_starts_the_hard_end_when_the_connection_goes(
     await call.shut_down()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("own", ["CLIENT_INITIATED", "AGENT_ERROR"])
+async def test_the_sdks_own_disconnect_is_no_lost_room(
+    monkeypatch: pytest.MonkeyPatch, own: str
+) -> None:
+    call = Entry(monkeypatch, "started", present=True)
+    task = call.start()
+    await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None, timeout=5)
+    call.room.emit("disconnected", rtc.DisconnectReason.Value(own))
+    await asyncio.sleep(0.05)
+    assert not call.sup.machine.ended and call.sup.end_reason is None
+    await call.shut_down()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
