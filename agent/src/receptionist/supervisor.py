@@ -286,6 +286,8 @@ class CallSupervisor:
         self._grant_open = False
         # A step that asked for a grant is still running: it is not settled until the step ends.
         self._granting = False
+        # The newest joined connection of each identity (a replaced one may leave after it).
+        self._latest_sid: dict[str, str] = {}
         # The connection each staff join notice was about, by (identity, sid).
         self._joined_on: dict[tuple[str | None, str | None], int] = {}
         self._grant_confirmed: Callable[[], None] | None = None
@@ -1224,7 +1226,12 @@ class CallSupervisor:
 
     # -- participants --------------------------------------------------------------------------
 
+    def current_connection(self, identity: str, sid: str) -> bool:
+        """Whether a leave notice of ``sid`` is about the newest connection of ``identity``."""
+        return self._latest_sid.get(identity, sid) == sid
+
     async def guest_joined(self, identity: str, sid: str) -> None:
+        self._latest_sid[identity] = sid
         if identity != self._guest_identity:
             await self.unknown_participant(identity)
             return
@@ -1265,6 +1272,7 @@ class CallSupervisor:
 
     async def staff_joined(self, identity: str, sid: str) -> None:
         # Noted before any wait: a grant made for this notice is for this connection only.
+        self._latest_sid[identity] = sid
         self._joined_on[(identity, sid)] = self._connection(identity)
         admitted = self._admitted_identity()
         if not self.admitting() or admitted is None or identity != admitted:

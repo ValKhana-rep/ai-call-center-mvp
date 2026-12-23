@@ -50,6 +50,9 @@ class _Recorder:
     def __init__(self) -> None:
         self.log: list[str] = []
 
+    def current_connection(self, identity: str, sid: str) -> bool:
+        return True
+
     async def guest_joined(self, identity: str, sid: str) -> None:
         self.log.append(f"guest_joined:{identity}")
 
