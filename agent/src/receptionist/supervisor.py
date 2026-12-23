@@ -1102,7 +1102,8 @@ class CallSupervisor:
 
     async def flush_metadata(self, timeout_ms: int) -> bool:
         """Wait for the pending room-metadata write, at most ``timeout_ms``. True when nothing is
-        pending or the write finished; False on timeout (audited by name). Never raises."""
+        pending or the write finished; False on timeout (audited by name) or when the write itself
+        was cancelled first. A cancel of the caller propagates (P-324)."""
         task = self._meta_task
         if task is None or task.done():
             return True
