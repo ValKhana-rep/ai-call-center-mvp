@@ -17,7 +17,7 @@ import pytest
 from receptionist.config import ApiCredential
 from receptionist.handoff import COMPLETE_METHOD, MAX_COMPLETION_CYCLES
 from tests.contract_fake import FakeSite
-from tests.grant_support import server, short_limits, until
+from tests.grant_support import Call, server, short_limits, until
 from tests.handoff_support import (
     STAFF_USER,
     Harness,
@@ -77,6 +77,8 @@ async def _case(
     *,
     fails: bool = False,
     meanwhile: Any = None,
+    gate: Call | None = None,
+    granted: bool = False,
 ) -> AsyncIterator[_Case]:
     """A live person, the AI held, and the admission about to end ``way``."""
     caller = [True]
@@ -85,6 +87,10 @@ async def _case(
         unshown: list[str] = []
         h.handoff._remove = removal
         h.handoff._on_unshown = unshown.append
+        h.handoff._may_publish = lambda identity: granted  # type: ignore[attr-defined]
+        if gate is not None:  # the real release gate and unshown set of the supervisor
+            h.handoff._release_gate = gate.sup.gate_release
+            h.handoff._on_unshown = gate.sup.not_shown_silent
         ticket = await h.escalate()
         token = await request_grant(site, ticket)
         assert await h.handoff.present(token) is not None
@@ -145,7 +151,7 @@ def _mute(h: Harness) -> None:
 
 @pytest.mark.parametrize("gone", [_leave, _mute])
 @pytest.mark.parametrize("way", ["refused", "expired_in_the_hold"])
-async def test_a_person_who_has_left_or_muted_delays_nothing(
+async def test_a_person_who_has_left_or_muted_without_a_grant_delays_nothing(
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
@@ -159,13 +165,38 @@ async def test_a_person_who_has_left_or_muted_delays_nothing(
 
 @pytest.mark.parametrize("way", WAYS)
 async def test_a_removal_that_never_succeeds_frees_the_ai_only_when_the_person_is_gone(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    way: str,
+) -> None:
+    call = Call(server)
+    server.plan["RemoveParticipant"] = ["fail"]
+    await call.escalated()
+    async with _case(site, credential, trusted_credential, way, fails=True, gate=call) as c:
+        await until(lambda: call.sup._unshown == {STAFF_USER})
+        await asyncio.sleep(1.5)  # asked again and again, never answered
+        assert False not in c.h.holds and c.h.notes == []
+        assert server.methods().count("RemoveParticipant") >= 2
+        _leave(c.h)
+        await call.sup.staff_left(STAFF_USER, "s1", "CLIENT_INITIATED")
+        await until(lambda: c.h.holds[-1] is False)
+    await call.close()
+
+
+@pytest.mark.parametrize("way", ["refused", "expired_in_the_hold"])
+async def test_a_muted_person_whose_grant_may_be_live_is_removed_first(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential, way: str
 ) -> None:
-    async with _case(site, credential, trusted_credential, way, fails=True) as c:
-        await until(lambda: c.unshown == [STAFF_USER])
+    """Unknown is not silent: a mute can be undone at any moment."""
+    async with _case(
+        site, credential, trusted_credential, way, meanwhile=_mute, granted=True
+    ) as c:
+        await asyncio.wait_for(c.removal.asked.wait(), 5)
         await c.h.settle()
         assert False not in c.h.holds
-        _leave(c.h)
+        c.removal.answer.set()
         await until(lambda: c.h.holds[-1] is False)
 
 

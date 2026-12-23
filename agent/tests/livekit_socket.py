@@ -22,6 +22,7 @@ class SocketServer:
         self.requests: list[tuple[str, bytes]] = []
         self.cancelled: list[str] = []  # requests the client gave up before an answer
         self._down_until = 0.0
+        self._down_only: str | None = None
         self._server: asyncio.Server | None = None
         self.port = 0
         self._writers: set[asyncio.StreamWriter] = set()
@@ -29,8 +30,9 @@ class SocketServer:
     def methods(self) -> list[str]:
         return [method for method, _ in self.requests]
 
-    def down(self, seconds: float) -> None:
-        """Every request, of any method, is answered with an error for ``seconds``."""
+    def down(self, seconds: float, only: str | None = None) -> None:
+        """Every request (of ``only``, when given) is answered with an error for ``seconds``."""
+        self._down_only = only
         self._down_until = asyncio.get_running_loop().time() + seconds
 
     async def __aenter__(self) -> SocketServer:
@@ -69,7 +71,8 @@ class SocketServer:
                 self.requests.append((method, await reader.readexactly(length)))
                 plan = self.plan.get(method, [])
                 how = (plan.pop(0) if len(plan) > 1 else plan[0]) if plan else "ok"
-                if asyncio.get_running_loop().time() < self._down_until:
+                down = self._down_only in (None, method)
+                if down and asyncio.get_running_loop().time() < self._down_until:
                     how = "fail"
                 if how == "stall":
                     await reader.read()  # until the client gives up
