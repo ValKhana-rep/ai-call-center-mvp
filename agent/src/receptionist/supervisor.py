@@ -269,6 +269,9 @@ class CallSupervisor:
         self._recovery_seq = 0
         # A microphone grant that failed: the staff leave the call after the step that asked.
         self._grant_failed = False
+        # A staff member whose failed grant was never undone for certain (neither the revoke nor
+        # the removal got its answer): no AI audio until they are shown to be silent.
+        self._unshown: str | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
         self._release_token: int | None = None
@@ -545,17 +548,22 @@ class CallSupervisor:
             return
         self._ports.audit("floor.grant_failed")
         sid = self._machine.ctx.staff.sid
+        confirmed = False
         try:
             await self._floor.revoke(cc.ROLE_STAFF)
+            confirmed = True
         except Exception as exc:
             logger.warning("staff microphone not revoked (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
         if self._machine.state not in STAFF_CALL_STATES:  # T54 and T75 remove by their row
             try:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
+                confirmed = True
             except Exception as exc:
                 logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
                 self._ports.audit("effect.failed")
+        if not confirmed:
+            self._unshown = identity
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
@@ -569,6 +577,26 @@ class CallSupervisor:
                 reason=cc.REASON_CLIENT_INITIATED,
             )
         )
+
+    async def _staff_shown_silent(self) -> bool:
+        """Whether the AI may be heard again. Unknown is not silent: the room's list of tracks
+        says nothing about a grant that may still take effect. A removal that is answered (not
+        found counts) shows it; it is asked for again here."""
+        identity = self._unshown
+        if identity is None:
+            return True
+        try:
+            await self._ports.remove_participant(identity, self._ports.now_ms())
+        except Exception as exc:
+            logger.warning("staff not shown silent (%s)", type(exc).__name__)
+            self._ports.audit("floor.staff_unshown")
+            return False
+        self._shown_silent(identity)
+        return True
+
+    def _shown_silent(self, identity: str | None) -> None:
+        if identity is not None and identity == self._unshown:
+            self._unshown = None
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
         """The worker's observer of each accepted transition, before its effects. Its failure is
@@ -611,6 +639,8 @@ class CallSupervisor:
                 self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
             await self._floor.revoke(arg)
+            if arg == cc.ROLE_STAFF:
+                self._shown_silent(self._identity_for(arg))
         elif head == "lk.grant_publish":
             # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
             try:
@@ -624,6 +654,7 @@ class CallSupervisor:
             identity = self._identity_for(arg)
             if identity is not None:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
+                self._shown_silent(identity)
         elif head == "lk.remove_participants" and arg == "non_agent":
             # The flush removes the guest and any staff participant; the room stays (E01, E06).
             for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
@@ -876,6 +907,8 @@ class CallSupervisor:
         token = self._release_seq
         self._release_token = token
         try:
+            if not await self._staff_shown_silent():
+                raise FloorError("the staff member is not shown to be silent")
             await self._ports.effect(cc.EFFECT_AI_RELEASE_HOLD)
         except Exception as exc:
             logger.warning("hold release failed (%s)", type(exc).__name__)
@@ -912,6 +945,10 @@ class CallSupervisor:
             # P-309: an old session that could not be silenced may still speak. No second AI
             # session starts (it would be a second voice); the recovery fails as a failed release.
             await self._start_skipped()
+            return
+        if not await self._staff_shown_silent():  # no new voice either: the recovery fails
+            if self.start_current():
+                await self._submit_start_failed()
             return
         # Pending grants die before any session can speak again (invariant 5).
         try:
