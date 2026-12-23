@@ -14,3 +14,5 @@
   also during a staff call, and deletes the room, so the guest is not left alone in it.
 - The spend guard's maximum duration counts from the connected call, not from the first AI
   session, so waiting for the guest no longer shortens it.
+- A room-metadata write that fails is sent again (3 tries, always the newest state), so one API
+  error no longer keeps a transfer from going live.
