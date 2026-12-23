@@ -1,0 +1,492 @@
+"""S1-4c G2 stage 1: the caller's name and callback number, the shape rules and the collection.
+
+Pure: no LiveKit, no Frappe, no clock. The shape vectors are shared with the server test
+(docs/receptionist/contracts/callback-details.vectors.json). The lines are pinned word for word
+(PR-G2-LINES.md, accepted 2026-12-23).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import pickle
+import random
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from receptionist import callback_details as cd
+from receptionist.secrets import Secret
+
+VECTORS = (
+    Path(__file__).resolve().parents[2] / "docs/receptionist/contracts/callback-details.vectors.json"
+)
+NAME = "Grace Hopper"
+NUMBER = "+44 7700 900123"
+NUMBER_STORED = "+447700900123"
+
+
+def vectors() -> dict[str, Any]:
+    return json.loads(VECTORS.read_text(encoding="utf-8"))
+
+
+# --- A. shape: one table for the worker and the server ----------------------------------------------
+
+
+@pytest.mark.parametrize("case", vectors()["name"], ids=lambda c: repr(c["input"])[:40])
+def test_name_shape_matches_the_shared_vectors(case: dict[str, Any]) -> None:
+    value = cd.check_name(case["input"])
+    assert (value is not None) is case["ok"]
+    if case["ok"]:
+        assert value == case["value"]
+
+
+@pytest.mark.parametrize("case", vectors()["number"], ids=lambda c: repr(c["input"])[:40])
+def test_number_shape_matches_the_shared_vectors(case: dict[str, Any]) -> None:
+    value = cd.check_number(case["input"])
+    assert (value is not None) is case["ok"]
+    if case["ok"]:
+        assert value == case["value"]
+
+
+def test_shape_checks_take_only_text() -> None:
+    assert cd.check_name(None) is None  # type: ignore[arg-type]
+    assert cd.check_number(12345678) is None  # type: ignore[arg-type]
+
+
+# --- the lines, word for word (pinned) ---------------------------------------------------------------
+
+
+def test_the_lines_are_pinned_word_for_word() -> None:
+    assert cd.LINE_1 == (
+        "Your callback request is with the front desk team. If you like, I can note a name and a "
+        "phone number for them. I can't check these, and they are only used to call you back. What "
+        "name should I note?"
+    )
+    assert cd.LINE_1B == (
+        "Nobody from the front desk can join right now. If you like, I can note a name and a phone "
+        "number so that they can call you. What name should I note?"
+    )
+    assert cd.LINE_2 == "Thank you. And the phone number, please?"
+    assert cd.LINE_3 == "I have {name}, and the number {digits}. Is that right?"
+    assert cd.LINE_4 == "Of course. What should it be?"
+    assert cd.LINE_5 == "Thank you, that is noted. The front desk team will call you back."
+    assert cd.LINE_6 == (
+        "That's fine. Your request is with the team. Is there anything else I can help with?"
+    )
+    assert cd.LINE_7 == (
+        "I'm sorry, I couldn't note that clearly. Your request is still with the team. Is there "
+        "anything else I can help with?"
+    )
+    assert cd.LINE_8 == (
+        "I'm sorry, I couldn't save the name and number. Your request is still with the team, but "
+        "I can't promise a call back."
+    )
+
+
+def test_read_back_line_speaks_the_values_in_small_groups() -> None:
+    text = cd.read_back_line(Secret(NAME), Secret(NUMBER_STORED))
+    assert text == "I have Grace Hopper, and the number +447 700 900 123. Is that right?"
+    assert "[" not in text
+
+
+def test_the_no_promise_instruction_is_not_a_promise() -> None:
+    assert "promise" in cd.NO_PROMISE.lower()
+    assert "will call" not in cd.NO_PROMISE.lower()
+
+
+# --- B. the collection: offers, values, read-backs --------------------------------------------------
+
+
+def test_a_fresh_collection_has_nothing_held_and_no_result() -> None:
+    c = cd.CallbackCollection()
+    assert c.state is cd.State.IDLE
+    assert c.result is cd.Result.NONE
+    assert c.held() == (None, None)
+
+
+def test_offer_gives_line_1_and_line_1b_after_nobody_joined() -> None:
+    assert cd.CallbackCollection().offer(unanswered=False).line == cd.LINE_1
+    assert cd.CallbackCollection().offer(unanswered=True).line == cd.LINE_1B
+
+
+def test_only_one_offer_per_call() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    again = c.offer(unanswered=False)
+    assert again.line is None and again.refused == "offer_used"
+
+
+def test_after_a_no_there_is_no_offer_again() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    assert c.decline().line == cd.LINE_6
+    assert c.offer(unanswered=False).refused == "closed"
+
+
+def test_decline_before_any_offer_is_refused() -> None:
+    assert cd.CallbackCollection().decline().refused == "not_offered"
+
+
+def test_name_then_number_then_read_back_then_confirm_in_a_new_turn() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    assert c.propose(name=NAME).line == cd.LINE_2
+    assert c.state is cd.State.NAME_HELD
+    reply = c.propose(number=NUMBER)
+    assert reply.line is None and reply.refused is None  # the read-back is spoken by the runtime
+    assert c.state is cd.State.READ_BACK
+    c.caller_turn_ended()  # the caller says "yes"
+    assert c.confirm().refused is None
+    assert c.state is cd.State.CONFIRMED
+
+
+def test_confirm_in_the_same_turn_as_the_read_back_is_refused() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    reply = c.confirm()
+    assert reply.refused == "same_turn"
+    assert c.state is cd.State.READ_BACK
+
+
+def test_confirm_without_a_read_back_is_refused() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME)
+    c.caller_turn_ended()
+    assert c.confirm().refused == "no_readback"
+
+
+def test_a_second_wrong_value_gives_line_7() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    first = c.propose(name="1234")
+    assert first.line is None and first.ask_again is True and first.refused == "shape"
+    second = c.propose(name="ayla@example.com")
+    assert second.line == cd.LINE_7
+    assert c.result is cd.Result.GIVEN_UP
+
+
+def test_a_wrong_number_counts_with_a_wrong_name() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME)
+    assert c.propose(number="123").ask_again is True
+    assert c.propose(number="+44 abc").line == cd.LINE_7
+
+
+def test_a_third_read_back_gives_line_7_not_a_third_read_back() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_ended()
+    assert c.correction().line == cd.LINE_4
+    assert c.propose(number="+44 7700 900124").line is None  # 2nd read-back
+    c.caller_turn_ended()
+    assert c.correction().line == cd.LINE_4
+    third = c.propose(number="+44 7700 900125")
+    assert third.line == cd.LINE_7
+    assert c.result is cd.Result.GIVEN_UP
+    assert c.readbacks == 2
+
+
+def test_a_correction_replaces_the_value_and_needs_a_new_read_back() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_ended()
+    assert c.correction().line == cd.LINE_4
+    assert c.state is cd.State.CORRECTING
+    assert c.confirm().refused == "no_readback"  # no confirm until the new read-back
+    c.propose(name="Ada Lovelace")
+    assert c.state is cd.State.READ_BACK
+    assert c.held()[0] is not None and c.held()[0].reveal() == "Ada Lovelace"
+    c.caller_turn_ended()
+    assert c.confirm().refused is None
+
+
+def test_a_confirm_after_a_correction_in_the_same_turn_is_refused() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_ended()
+    c.correction()
+    c.propose(name="Ada Lovelace")
+    assert c.confirm().refused == "same_turn"
+
+
+def test_decline_gives_line_6_and_closes_without_a_save() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME)
+    assert c.decline().line == cd.LINE_6
+    assert c.result is cd.Result.DECLINED
+    assert c.begin_send_refused() == "closed"
+
+
+# --- C. the send: line 5 only from committed, one key, no correction after the request leaves -------
+
+
+def _confirmed() -> cd.CallbackCollection:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_ended()
+    assert c.confirm().refused is None
+    return c
+
+
+def test_line_5_is_given_only_after_committed() -> None:
+    c = _confirmed()
+    c.begin_send()
+    reply = c.sent("committed")
+    assert reply.line == cd.LINE_5
+    assert reply.promise is True
+    assert c.result is cd.Result.SAVED
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "idempotency_conflict",
+        "policy_refused",
+        "invalid_request",
+        "timeout",
+        "server_error",
+        "unknown",
+        "something_new",
+    ],
+)
+def test_every_other_final_outcome_gives_line_8_and_no_promise(outcome: str) -> None:
+    c = _confirmed()
+    c.begin_send()
+    reply = c.sent(outcome)
+    assert reply.line == cd.LINE_8
+    assert reply.promise is False
+    assert c.result is cd.Result.NOT_SAVED
+
+
+def test_operation_in_progress_is_retried_with_the_same_key_then_bounded() -> None:
+    c = _confirmed()
+    c.begin_send()
+    for _ in range(cd.MAX_RETRIES):
+        reply = c.sent("operation_in_progress")
+        assert reply.retry is True and reply.line is None
+        assert c.state is cd.State.SENDING
+    last = c.sent("operation_in_progress")
+    assert last.line == cd.LINE_8 and last.promise is False
+    assert c.result is cd.Result.NOT_SAVED
+
+
+def test_a_correction_after_the_request_left_gets_line_8() -> None:
+    c = _confirmed()
+    c.begin_send()
+    reply = c.correction()
+    assert reply.line == cd.LINE_8
+    assert reply.promise is False
+    assert c.propose(name="Ada Lovelace").refused == "sent"
+
+
+def test_a_save_after_a_saved_result_is_refused_not_repeated() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    assert c.begin_send_refused() == "closed"
+    assert c.propose(name="Ada Lovelace").refused == "sent"
+    # After line 5 a correction gets no line at all: line 5 already promised the team's call.
+    late = c.correction()
+    assert late.line is None and late.refused == "sent"
+
+
+def test_begin_send_needs_a_confirmed_collection() -> None:
+    c = cd.CallbackCollection()
+    with pytest.raises(cd.CollectionError):
+        c.begin_send()
+
+
+def test_the_result_of_a_send_never_comes_twice() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    assert c.sent("committed").line is None  # a late second answer says nothing
+
+
+# --- D. stop (emergency or transfer) wins in every state, nothing is saved --------------------------
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: cd.CallbackCollection(),
+        lambda: _offered(),
+        lambda: _name_held(),
+        lambda: _read_back(),
+        lambda: _correcting(),
+        lambda: _confirmed(),
+    ],
+    ids=["idle", "offered", "name", "read_back", "correcting", "confirmed"],
+)
+def test_stop_wins_in_every_state_and_no_line_is_given(build: Any) -> None:
+    c = build()
+    reply = c.stop()
+    assert reply.line is None
+    assert c.state is cd.State.CLOSED
+    assert c.result is cd.Result.STOPPED
+    assert c.propose(name=NAME, number=NUMBER).refused == "closed"
+    assert c.confirm().refused is not None
+    with pytest.raises(cd.CollectionError):
+        c.begin_send()
+
+
+def test_stop_during_a_send_stops_the_retries_and_speaks_nothing() -> None:
+    c = _confirmed()
+    c.begin_send()
+    assert c.stop().line is None
+    late = c.sent("operation_in_progress")
+    assert late.retry is False and late.line is None
+
+
+# --- E. recovery: the held values are not carried, one more offer only if nothing was sent ----------
+
+
+def test_recovery_before_a_send_allows_one_more_offer_and_carries_no_values() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME)
+    c.recovered()
+    assert c.state is cd.State.IDLE
+    assert c.carried() == (None, None)
+    assert c.offer(unanswered=True).line == cd.LINE_1B
+    assert c.offer(unanswered=True).refused == "offer_used"
+
+
+def test_recovery_after_a_send_allows_no_offer() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.recovered()
+    assert c.offer(unanswered=False).refused == "closed"
+
+
+def test_recovery_after_a_decline_allows_no_offer() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.decline()
+    c.recovered()
+    assert c.offer(unanswered=False).refused == "closed"
+    assert c.state is cd.State.CLOSED
+
+
+def _offered() -> cd.CallbackCollection:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    return c
+
+
+def _name_held() -> cd.CallbackCollection:
+    c = _offered()
+    c.propose(name=NAME)
+    return c
+
+
+def _read_back() -> cd.CallbackCollection:
+    c = _offered()
+    c.propose(name=NAME, number=NUMBER)
+    return c
+
+
+def _correcting() -> cd.CallbackCollection:
+    c = _read_back()
+    c.caller_turn_ended()
+    c.correction()
+    return c
+
+
+# --- F. values stay Secret: no repr, str, format, dataclass, pickle or exception shows them ----------
+
+
+def test_the_held_values_are_secret_and_show_nothing() -> None:
+    c = _read_back()
+    name, number = c.held()
+    assert isinstance(name, Secret) and isinstance(number, Secret)
+    for surface in (repr(c), str(c), f"{c}", repr(name), str(number), f"{number}"):
+        assert "Grace" not in surface and "Hopper" not in surface
+        assert "7700" not in surface and "900123" not in surface
+
+
+def test_values_do_not_pickle() -> None:
+    c = _read_back()
+    name, _ = c.held()
+    with pytest.raises(TypeError):
+        pickle.dumps(name)
+    with pytest.raises(TypeError):
+        pickle.dumps(c)
+
+
+def test_refusals_and_errors_never_show_a_value() -> None:
+    c = _read_back()
+    reply = c.confirm()  # same turn: refused
+    assert reply.refused == "same_turn"
+    assert NAME not in repr(reply) and NUMBER not in repr(reply)
+    bad = cd.CallbackCollection()
+    bad.offer(unanswered=False)
+    shown = bad.propose(name="ayla@example.com")
+    assert "ayla" not in repr(shown) and "example" not in repr(shown)
+    with pytest.raises(cd.CollectionError) as caught:
+        cd.CallbackCollection().begin_send()
+    assert NAME not in str(caught.value) and "Grace" not in repr(caught.value)
+
+
+def test_replies_are_plain_data_and_hold_no_value() -> None:
+    reply = cd.Reply(line=cd.LINE_5, promise=True)
+    assert "Grace" not in repr(reply) and "7700" not in repr(reply)
+    assert dataclasses.asdict(reply) == {
+        "line": cd.LINE_5,
+        "promise": True,
+        "ask_again": False,
+        "retry": False,
+        "refused": None,
+    }
+
+
+# --- G. property: many seeded random sequences keep the rules ---------------------------------------
+
+ACTIONS = ("offer", "propose_good", "propose_bad", "turn", "correction", "confirm", "decline", "stop")
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_random_sequences_keep_the_rules(seed: int) -> None:
+    rng = random.Random(seed)
+    c = cd.CallbackCollection()
+    sends = 0
+    for _ in range(rng.randint(1, 25)):
+        action = rng.choice(ACTIONS)
+        if action == "offer":
+            c.offer(unanswered=rng.random() < 0.5)
+        elif action == "propose_good":
+            c.propose(name=rng.choice([NAME, "Ada Lovelace"]), number=rng.choice([NUMBER, None]))
+        elif action == "propose_bad":
+            c.propose(name=rng.choice(["1234", "a@b.co"]))
+        elif action == "turn":
+            c.caller_turn_ended()
+        elif action == "correction":
+            c.correction()
+        elif action == "confirm":
+            if c.confirm().refused is None:
+                c.begin_send()
+                sends += 1
+                c.sent(rng.choice(["committed", "timeout", "policy_refused"]))
+        elif action == "decline":
+            c.decline()
+        else:
+            c.stop()
+        # one offer at most, ever (the recovery allowance is not used in this sequence)
+        assert c.offers_made <= 1
+        # line 5 is only ever a result of a committed send, and at most one send is made
+        assert sends <= 1
+        if c.result is cd.Result.SAVED:
+            assert sends == 1
+        # once no, a give-up or a not-saved result is reached, no offer is ever made again
+        if c.result in (cd.Result.DECLINED, cd.Result.GIVEN_UP, cd.Result.NOT_SAVED):
+            assert c.offer(unanswered=False).refused == "closed"
