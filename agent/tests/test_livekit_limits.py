@@ -145,6 +145,25 @@ async def test_no_second_grant_after_a_newer_step(server: SocketServer) -> None:
     assert server.methods() == ["UpdateParticipant", "RemoveParticipant"]
 
 
+@pytest.mark.parametrize("publishing", [True, False])
+async def test_a_late_answer_for_the_old_connection_is_not_remembered(
+    server: SocketServer, publishing: bool
+) -> None:
+    """A new connection joined (``forget``) while an update for the old one was on its way: the
+    answer says nothing about the new one, so the same permission is sent again."""
+    server.plan["UpdateParticipant"] = [0.2, "ok"]
+    ports = _ports(server)
+    permission = permission_for("staff", publishing=publishing)
+    old = asyncio.ensure_future(ports.floor.set_permission(STAFF, permission))
+    await _until(lambda: server.requests)
+    ports.floor.forget(STAFF)
+    await old
+    await ports.floor.set_permission(STAFF, permission)
+    assert _permissions(server) == [publishing, publishing]
+    await ports.floor.set_permission(STAFF, permission)  # confirmed now: not sent again
+    assert len(server.requests) == 2
+
+
 @pytest.mark.usefixtures("short_limits")
 async def test_a_stalled_removal_is_tried_again_outside_the_caller(server: SocketServer) -> None:
     server.plan["RemoveParticipant"] = ["stall", "fail", "ok"]

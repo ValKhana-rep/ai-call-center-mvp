@@ -116,11 +116,15 @@ class LiveKitFloorPorts:
         # it. A newer step cancels them: a late try never undoes what came after it.
         self._steps: dict[str, int] = {}
         self._late: dict[str, asyncio.Task[None]] = {}
+        # How often each identity's memory was dropped: an answer to a request sent before that
+        # is about an earlier connection, and is not remembered.
+        self._forgotten: dict[str, int] = {}
 
     def forget(self, identity: str) -> None:
         """Drop the cached permission for an identity that has left. A rejoining participant
         starts from the server's default permission, so the next update must be sent."""
         self._sent.pop(identity, None)
+        self._forgotten[identity] = self._forgotten.get(identity, 0) + 1
 
     def supersede(self, identity: str) -> int:
         """A newer step about ``identity`` begins: older late tries are cancelled. Returns the
@@ -147,6 +151,7 @@ class LiveKitFloorPorts:
         # Unknown until confirmed: a request that was cut off may still have been applied, so the
         # next update is sent even when it equals the last confirmed one.
         self._sent.pop(identity, None)
+        connection = self._forgotten.get(identity, 0)
         grant = permission.can_publish
         limit, tries = (GRANT_LIMIT_S, GRANT_TRIES) if grant else (REVOKE_LIMIT_S, 1)
         for attempt in range(1, tries + 1):
@@ -158,7 +163,7 @@ class LiveKitFloorPorts:
                 if attempt == tries or not self.is_current(identity, step):
                     raise
                 logger.warning("permission update not confirmed (%s)", type(exc).__name__)
-        if self.is_current(identity, step):
+        if self.is_current(identity, step) and self._forgotten.get(identity, 0) == connection:
             self._sent[identity] = permission
 
     async def mute(self, identity: str) -> None:
