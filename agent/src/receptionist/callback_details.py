@@ -147,7 +147,7 @@ def instruction_for(reply: Reply) -> str:
     """What the model is given for a reply: line 5 exactly after committed, else the line (if any)
     followed by the no-promise instruction (condition a)."""
     if reply.promise:
-        return LINE_5
+        return LINE_5 if reply.line in (None, LINE_5) else f"{LINE_5} {reply.line}"
     if reply.line is None:
         return NO_PROMISE
     return f"{reply.line} {NO_PROMISE}"
@@ -205,6 +205,35 @@ def _once(values: list[Secret]) -> list[Secret]:
     return list(seen.values())
 
 
+_SPOKEN: Final = {
+    "zero": 0, "oh": 0, "o": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9,
+}  # fmt: skip
+_REPEAT_OF: Final = {"double": 2, "triple": 3, "treble": 3}
+MIN_REFUSED_DIGITS: Final = 7  # a refused number keeps its digits only from this count (B4)
+
+
+def digits_of(text: str) -> str:
+    """The digits of a value that is not a number, spoken words included ("five one", "oh"); a
+    repeat word doubles the digit after it. Used only for the mask (B4)."""
+    out: list[str] = []
+    times = 1
+    for token in re.findall(r"[0-9]|[A-Za-z]+", text):
+        lowered = token.lower()
+        if lowered in _REPEAT_OF:
+            times = _REPEAT_OF[lowered]
+            continue
+        if token.isdigit():
+            digit = token
+        elif lowered in _SPOKEN:
+            digit = str(_SPOKEN[lowered])
+        else:
+            continue
+        out.append(digit * times)
+        times = 1
+    return "".join(out)
+
+
 class CallbackCollection:
     """One per call. The values are held only as :class:`Secret`; they are not carried into a new
     AI session (:meth:`recovered` clears them). Counts are per call."""
@@ -230,6 +259,7 @@ class CallbackCollection:
         # (the message), "done"
         self._post = "none"
         self._offer_start = -1
+        self._late_correction = False  # a value was said while the save was on its way
 
     def __repr__(self) -> str:
         return f"CallbackCollection(state={self._state.name}, result={self._result.name})"
@@ -273,11 +303,28 @@ class CallbackCollection:
 
     def remember(self, name: str | None = None, number: str | None = None) -> None:
         """Keep a value the caller said, for the mask only, whatever happens to it next (a refused
-        step, a window already closed). It is not held and not checked."""
+        step, a window already closed). Only what passes the shape check is kept as it is. A refused
+        number is kept as its digits, and only with at least seven. A refused name is not kept. One
+        unusable value does not affect the others (B4)."""
         if name:
-            self._seen_names.append(Secret(check_name(name) or name))
+            checked = check_name(name)
+            if checked is not None:
+                self._seen_names.append(Secret(checked))
         if number:
-            self._seen_numbers.append(Secret(check_number(number) or number))
+            checked_number = check_number(number)
+            if checked_number is None:
+                digits = digits_of(number)
+                checked_number = digits if len(digits) >= MIN_REFUSED_DIGITS else None
+            if checked_number is not None:
+                self._seen_numbers.append(Secret(checked_number))
+
+    def invalidate_readback(self) -> None:
+        """Any new value during a read-back drops both held values, before anything is checked (B1).
+        The caller must give both again, and the old read-back cannot be confirmed."""
+        if self._state is State.READ_BACK:
+            self._name = None
+            self._number = None
+            self._state = State.CORRECTING
 
     def offer(self, *, unanswered: bool) -> Reply:
         """Line 1, or line 1b after nobody could join. Once per call; after a recovery that cut the
@@ -295,6 +342,7 @@ class CallbackCollection:
     def recovered(self) -> None:
         """The AI session was replaced (end 7). The held values are not carried over. A request that
         already left is not touched here: its answer still decides the line."""
+        self._end_offer()
         if self._result is not Result.NONE or self._state in (State.SENDING, State.CLOSED):
             return
         self._name = None
@@ -310,15 +358,14 @@ class CallbackCollection:
         if self._result is Result.SAVED:
             return self._after_save()
         if self._sent or self._result is Result.NOT_SAVED:
+            if self._state is State.SENDING and (name is not None or number is not None):
+                self._late_correction = True
             return Reply(refused="sent")
         if self._closed():
             return Reply(refused="closed")
         if self._state is State.IDLE:
             return Reply(refused="not_offered")
-        if self._state is State.READ_BACK:
-            self._name = None
-            self._number = None
-            self._state = State.CORRECTING
+        self.invalidate_readback()
         if name is None and number is None:
             return Reply(refused="no_values")
         new_name, new_number = self._name, self._number
@@ -440,6 +487,11 @@ class CallbackCollection:
         if outcome == COMMITTED:
             self._result = Result.SAVED
             self._state = State.CLOSED
+            if self._late_correction:
+                # corrected during the save: line 9 comes with the saved result (polish 9)
+                self._post = "offered"
+                self._offer_start = self._starts
+                return Reply(line=LINE_9, promise=True)
             return Reply(line=LINE_5, promise=True)
         if outcome == RETRYABLE:
             self._retries += 1
@@ -474,10 +526,16 @@ class CallbackCollection:
         self._post = "done"
         return Reply(line=LINE_10 if left else LINE_11)
 
+    def _end_offer(self) -> None:
+        """A stop or a replaced session ends an open line 9 offer: no message can follow it (B2)."""
+        if self._post == "offered":
+            self._post = "closed"
+
     def stop(self) -> Reply:
         """An emergency, a transfer, a hold or the end of the call (ends 4, 5, 8): nothing is saved
         from here and no line is given. A request that already left is not recalled; its answer is
-        then not spoken."""
+        then not spoken. An open line 9 offer ends too."""
+        self._end_offer()
         if self._closed():
             return Reply()
         if self._result is Result.NONE:

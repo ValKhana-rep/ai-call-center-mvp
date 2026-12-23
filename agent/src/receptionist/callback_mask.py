@@ -4,7 +4,12 @@ The held values are masked in every kept turn, also the earlier ones, in the too
 ticket text and the summaries (the caller of this module decides where). The rules:
 
 - A name is masked as a WHOLE word, case-insensitively. "Grace" does not break "graceful",
-  "disgrace" or "Gracey". Its letters may be split by spaces, dots or hyphens.
+  "disgrace" or "Gracey". Its letters may be spelled out with one to three separator characters
+  (spaces, dots, commas or hyphens) between two letters, and nothing else.
+- The parts of a name of up to four words are masked as whole words too (three letters or more).
+  Limitation L-GX (written, the number is the owner's): a part that is also a common word is not
+  masked as a part, so "Will" of "Will Smith" stays readable, while for "May Jones" every "may" is
+  masked (a date reading of "May" next to a digit is still kept).
 - A month name ("May") next to a digit is a date ("May 3", "3 May 2027") and is left alone. A name
   next to a currency sign, or joined to an id by a hyphen, slash or at-sign ("HD-00123",
   "TKT-GRACE-1"), is left alone too. A plain word that equals a name ("you may call") is masked:
@@ -37,10 +42,9 @@ from receptionist.transcript import IssuedCodes, _view_matches
 
 KIND: Final = "code"
 # Separators are bounded: no run of separators can make the matcher backtrack (the mask runs on the
-# call's event loop). A spelled name has exactly one separator between two letters; a number has at
-# most
-# four characters of separator between two digit tokens.
-_SPELL_SEP: Final = r"[ .\-]"
+# call's event loop). A spelled name has one to three separator characters between two letters; a
+# number has at most four characters of separator between two digit tokens.
+_SPELL_SEP: Final = r"[ .,\-]{1,3}"
 _GAP: Final = r"[\s,.\-()+/]{0,4}"
 _PARTS_SPLIT: Final = re.compile(r"[\s'\u2019\u2018\u02bc.\-]+")
 # Parts of a name that are also very common words are NOT masked as parts (a written limitation: a
@@ -254,6 +258,8 @@ def name_pattern(name: str) -> re.Pattern[str]:
 def name_parts(name: str) -> list[str]:
     """The parts of a name that are masked on their own: three letters or more, not a common
     word."""
+    if len(name.split()) > 4:
+        return []  # a sentence passed as a name (polish 7): its words are not parts of a name
     parts = [part for part in _PARTS_SPLIT.split(name.strip()) if part]
     return [
         part
@@ -272,11 +278,17 @@ def _digit_token(digit: str) -> str:
 
 
 def _run_pattern(digit: str, count: int) -> str:
-    """One run of ``count`` equal digits: between one and ``count`` spoken tokens. The bound is the
-    held run's own length (a token is at least one digit), so the repetition never runs away. It
-    over-matches the count of a run (a safe direction) and can never match more than ``count``."""
-    token = _digit_token(digit)
-    return f"{token}(?:{_GAP}{token}){{0,{count - 1}}}" if count > 1 else token
+    """One run of ``count`` equal digits. Plain spoken digits match the full count and no fewer: a
+    held "2000000" never masks "200" (polish 2). A run with a repeat word ("double five") is counted
+    in tokens, not digits, so it is bounded by the run's length and must start with the repeat: that
+    over-matches a repeated run (the safe direction) and cannot run away."""
+    word = _digit_word(digit)
+    exact = word if count == 1 else word + f"(?:{_GAP}{word}){{{count - 1}}}"
+    if count == 1:
+        return exact
+    repeated = f"(?:{'|'.join(_REPEATS)})[\\s,.\\-]{{1,3}}{word}"
+    tail = f"(?:{_GAP}{_digit_token(digit)}){{0,{count - 1}}}"
+    return f"(?:{exact}|{repeated}{tail})"
 
 
 def _runs_pattern(digits: str) -> str:
@@ -301,6 +313,12 @@ def number_pattern(number: str) -> re.Pattern[str]:
         variants.append(_runs_pattern("0" + rest))
         variants.append(_runs_pattern("00" + digits))
         variants.append(_runs_pattern("44") + _GAP + r"\(?0\)?" + _GAP + _runs_pattern(rest))
+    elif digits.startswith("0") and len(digits) - 1 >= 9:
+        # polish 5: a UK national number "07700 900123" is also written "+44 7700 900123". The rule
+        # is the subscriber part after the national zero (at least 9 digits); no other country.
+        subscriber = digits[1:]
+        variants.append(_runs_pattern("44" + subscriber))
+        variants.append(_runs_pattern("0044" + subscriber))
     body = "|".join(f"(?:{variant})" for variant in dict.fromkeys(variants))
     return re.compile(_NUMBER_BEFORE + r"\+?(?:" + body + ")" + _NUMBER_AFTER, re.IGNORECASE)
 

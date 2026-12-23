@@ -135,6 +135,7 @@ class CallbackWindow:
         self._listeners: list[Callable[[End], None]] = []
         self._current: str | None = None
         self._open_at: float | None = None
+        self._intervals: list[tuple[float, float | None]] = []  # every open, kept (polish 3)
         self._close_at: float | None = None
         self._end: End | None = None
         self._details_done = False
@@ -160,6 +161,17 @@ class CallbackWindow:
     def close_at(self) -> float | None:
         return self._close_at
 
+    @property
+    def intervals(self) -> list[tuple[float, float | None]]:
+        """Every interval of this call's window, the first one too (a reopen keeps the earlier one).
+        The close is None while the window is open."""
+        return list(self._intervals)
+
+    def overlaps_any(self, start: float | None, end: float | None) -> bool:
+        """True when a turn [start, end] overlaps any interval of this call (unknown edges count
+        as overlapping, see :func:`overlaps`)."""
+        return any(overlaps(start, end, open_at, close_at) for open_at, close_at in self._intervals)
+
     def open(self, ticket_id: str, *, callback_committed: bool, verified: bool) -> bool:
         """Open the window for a committed callback of an unverified session. Once per ticket; after
         a
@@ -179,6 +191,7 @@ class CallbackWindow:
         record.end = None
         self._current = ticket_id
         self._open_at = self.clock()
+        self._intervals.append((self._open_at, None))
         self._close_at = None
         self._end = None
         self._details_done = False
@@ -227,6 +240,7 @@ class CallbackWindow:
         record.end = end
         self._end = end
         self._close_at = self.clock()
+        self._intervals[-1] = (self._intervals[-1][0], self._close_at)
         self._current = None
         self._limit_waiting = False
         for timer in self._timers:
