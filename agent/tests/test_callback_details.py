@@ -108,9 +108,6 @@ def test_line_9_and_the_message_lines_are_pinned() -> None:
     )
 
 
-
-
-
 def test_the_no_promise_instruction_is_not_a_promise() -> None:
     assert "promise" in cd.NO_PROMISE.lower()
     assert "will call" not in cd.NO_PROMISE.lower()

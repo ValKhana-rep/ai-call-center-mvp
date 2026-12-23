@@ -1,6 +1,8 @@
-"""S1-4c G2 stage 2c: the interim review's blockers (B1 to B3), the polish points and the window interface.
+"""S1-4c G2 stage 2c: the interim review's blockers (B1 to B3), the polish points and the window
+interface.
 
-Written before the code it tests (red first). Synthetic values only. The mask cases are time-bounded:
+Written before the code it tests (red first). Synthetic values only. The mask cases are
+time-bounded:
 the mask runs on the call's event loop, so a runaway pattern must fail here, not freeze a call.
 """
 
@@ -15,6 +17,7 @@ from receptionist import callback_details as cd
 from receptionist import callback_mask as cm
 from receptionist import callback_tools as ct
 from receptionist.callback_window import CallbackWindow, End
+from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
 from receptionist.tools import KeyLedger
@@ -147,7 +150,7 @@ def test_b1_a_new_read_back_needs_a_turn_that_started_after_it() -> None:
     assert held_number is not None and held_number.reveal() == "+447700900124"
 
 
-# --- the later yes: a turn counts only if it STARTED after the read-back ------------------------------
+# --- the later yes: a turn counts only if it STARTED after the read-back --------------------------
 
 
 def test_a_read_back_is_confirmed_only_by_a_turn_that_started_after_it() -> None:
@@ -166,7 +169,7 @@ def test_a_turn_that_ends_after_the_read_back_but_started_before_it_is_not_the_y
     assert c.confirm().refused == "same_turn"
 
 
-# --- B2 (the collection side): a stop is final ------------------------------------------------------
+# --- B2 (the collection side): a stop is final ----------------------------------------------------
 
 
 def test_b2_a_give_up_by_time_says_line_7_and_closes() -> None:
@@ -186,7 +189,7 @@ def test_a_time_limit_during_a_send_says_nothing_the_save_decides() -> None:
     assert c.state is cd.State.SENDING
 
 
-# --- decline after line 9: no message, and no later stray confirm ------------------------------------
+# --- decline after line 9: no message, and no later stray confirm ---------------------------------
 
 
 def test_decline_after_line_9_closes_the_message_and_gives_line_6() -> None:
@@ -201,7 +204,7 @@ def test_decline_after_line_9_closes_the_message_and_gives_line_6() -> None:
     assert c.propose(name="Ada Lovelace").refused == "sent"
 
 
-# --- polish 7 and 9 and 10 (collection side) ---------------------------------------------------------
+# --- polish 7 and 9 and 10 (collection side) ------------------------------------------------------
 
 
 def test_p7_a_value_passed_when_refused_is_still_remembered_for_the_mask() -> None:
@@ -223,7 +226,7 @@ def test_p10_a_session_that_ended_after_an_attempt_is_8b() -> None:
     assert c.sent("session_ended", maybe_landed=True).line == cd.LINE_8B
 
 
-# --- B2 (the tool side): a stop during the retry pause sends nothing more ----------------------------
+# --- B2 (the tool side): a stop during the retry pause sends nothing more -------------------------
 
 
 async def test_b2_a_stop_during_the_retry_pause_sends_nothing_more() -> None:
@@ -296,7 +299,8 @@ async def test_p6_decline_after_line_9_sends_no_message_and_gives_line_6() -> No
     )
     tools.caller_turn_started()
     reply = parsed(tools.decline_callback_details())
-    assert reply == {"status": "declined", "instruction": cd.instruction_for(cd.Reply(line=cd.LINE_6))}
+    instruction = cd.instruction_for(cd.Reply(line=cd.LINE_6))
+    assert reply == {"status": "declined", "instruction": instruction}
     assert parsed(await tools.confirm_callback_details())["status"] == "refused"
     assert site.methods(RECEPTIONIST_PRINCIPAL, ESCALATE_METHOD) == []
 
@@ -319,7 +323,7 @@ async def test_p9_a_whole_number_is_refused_because_it_loses_its_leading_zero() 
     assert "7700900123" not in text
 
 
-# --- the window interface for stage 3 ---------------------------------------------------------------
+# --- the window interface for stage 3 -------------------------------------------------------------
 
 
 async def test_interface_a_time_limit_says_line_7_once_through_say() -> None:
@@ -342,9 +346,7 @@ async def test_interface_a_time_limit_during_a_send_says_nothing() -> None:
     clock = FakeClock()
     said: list[str] = []
     site = CallbackSite(plan=["hold"])
-    tools = tools_for(
-        site, window=CallbackWindow(clock=clock, scheduler=clock), say=said.append
-    )
+    tools = tools_for(site, window=CallbackWindow(clock=clock, scheduler=clock), say=said.append)
     await _read_back(tools)
     task = asyncio.create_task(tools.confirm_callback_details())
     for _ in range(1000):
@@ -391,7 +393,7 @@ async def test_interface_a_caller_turn_reaches_the_window_and_waits_for_it() -> 
     assert window.is_open is False and window.end is End.TIME_LIMIT
 
 
-# --- B3 and the mask: the name and the number, time-bounded -------------------------------------------
+# --- B3 and the mask: the name and the number, time-bounded ---------------------------------------
 
 
 def _held_name(name: str) -> cm.HeldValues:
@@ -448,7 +450,7 @@ def test_b3_time_bound_a_long_number_with_separators() -> None:
     _timed(3.0, lambda: cm.mask_text("0 " * 60000, _held_number("07700900123")))
 
 
-# --- polish 1: parts of a name -----------------------------------------------------------------------
+# --- polish 1: parts of a name --------------------------------------------------------------------
 
 
 def test_p1_a_part_of_a_name_is_masked_as_a_whole_word() -> None:
@@ -463,14 +465,12 @@ def test_p1_a_part_that_is_a_common_word_stays_a_written_limitation() -> None:
     assert "will" in out and "Jones" not in out
 
 
-# --- polish 2: the number in more spoken and written forms -------------------------------------------
+# --- polish 2: the number in more spoken and written forms ----------------------------------------
 
 
 def test_p2_capitalised_spoken_digits_are_masked() -> None:
     held = _held_number("+447700900123")
-    assert PLACE in cm.mask_text(
-        "Four four seven seven oh oh nine zero oh one two three", held
-    )
+    assert PLACE in cm.mask_text("Four four seven seven oh oh nine zero oh one two three", held)
     assert PLACE in cm.mask_text("Double five double five", _held_number("5555"))
 
 
@@ -495,7 +495,7 @@ def test_p2_a_name_straight_after_dots_is_masked() -> None:
     assert PLACE in cm.mask_text("Mr.Grace Hopper", held)
 
 
-# --- polish 3: ten or more equal digits are not refused --------------------------------------------
+# --- polish 3: ten or more equal digits are not refused -------------------------------------------
 
 
 def test_p3_ten_equal_digits_build_and_are_masked() -> None:
@@ -508,7 +508,7 @@ def test_p3_fifteen_equal_digits_build() -> None:
     assert PLACE in cm.mask_text("five " * 15, held)
 
 
-# --- the window: one per call, and every close heard ---------------------------------------------------
+# --- the window: one per call, and every close heard ----------------------------------------------
 
 
 def test_interface_one_window_per_call_across_tickets() -> None:
