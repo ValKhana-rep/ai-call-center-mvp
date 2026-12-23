@@ -195,16 +195,51 @@ def test_section_3_array_has_no_overlay() -> None:
     assert OVERLAY_NAME not in section
 
 
-def test_section_16_frontend_follows_every_backend_recreate() -> None:
-    # nginx resolves `backend` once when it starts, so each backend recreate is followed by a
-    # frontend recreate. Three backend recreates are in section 16: operator step 3, Turning off
-    # step 3 and New key step 3.
-    tails = [match.group(1) for match in RECREATE_RE.finditer(_section_16())]
-    backend = [i for i, tail in enumerate(tails) if re.search(r"\bbackend\b", tail)]
-    assert len(backend) == 3, tails
-    for i in backend:
-        follower = tails[i + 1] if i + 1 < len(tails) else ""
-        assert re.search(r"\bfrontend\b", follower), (i, tails[i : i + 2])
+RECREATE_HEADING = "### Recreate backend and frontend"
+RECREATE_REFERENCE = "Recreate backend and frontend"
+
+
+def _section_16_blocks() -> dict[str, str]:
+    """Section 16 split at its ### headings: {heading text: block text}."""
+    blocks: dict[str, str] = {}
+    for part in ("### " + _section_16()).split("\n### ")[1:]:
+        heading, _, body = part.partition("\n")
+        blocks[heading.strip()] = body
+    return blocks
+
+
+def test_recreate_subsection_holds_the_only_backend_and_frontend_recreates() -> None:
+    # Every backend or frontend recreate in section 16 is one of the two commands in the one
+    # subsection: backend first, then frontend. No other recreate of either service exists.
+    recreated = [m.group(1) for m in RECREATE_RE.finditer(_section_16())]
+    services = [tail for tail in recreated if re.search(r"\b(backend|frontend)\b", tail)]
+    assert len(services) == 2, services
+    assert re.search(r"^ backend$", services[0]), services[0]
+    assert re.search(r"\bfrontend\b", services[1]) and "--wait" in services[1], services[1]
+    blocks = _section_16_blocks()
+    assert len(RECREATE_RE.findall(blocks[RECREATE_HEADING[4:]])) == 2
+
+
+def test_each_recreate_step_refers_to_the_subsection_once() -> None:
+    blocks = _section_16_blocks()
+    for heading in ("Operator order", "Turning off", "New key"):
+        assert blocks[heading].count(RECREATE_REFERENCE) == 1, heading
+    assert _section_16().count(RECREATE_REFERENCE) == 4, "a reference is missing or extra"
+
+
+def test_recreate_subsection_names_overlay_order_checks_and_no_call() -> None:
+    body = _section_16_blocks()[RECREATE_HEADING[4:]]
+    assert "compose.nginx-header.yaml" in body
+    assert "no call is running" in body.lower()
+    assert "/login" in body and "/api/method/ping" in body
+    assert "identity_headers_logged" in body
+    back = body.index("force-recreate backend")
+    front = body.index("force-recreate --wait frontend")
+    assert back < front < body.index("/login"), "the order or the checks are out of place"
+
+
+def test_frappe_compose_array_is_not_in_section_16() -> None:
+    assert "FRAPPE_COMPOSE" not in _section_16()
 
 
 def test_hub_https_has_no_hold_mount_left() -> None:
