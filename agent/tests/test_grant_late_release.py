@@ -61,7 +61,8 @@ async def test_no_late_release_while_the_next_persons_grant_is_on_its_way(
         await joining
         await until(lambda: call.audits.count("floor.grant_failed") == 2)
         await h.settle()
-        assert h.holds == [True]
+        # Never released. The withdrawal tells the hold again, as the mute had asked for one.
+        assert False not in h.holds and h.holds[-1] is True
     await call.close()
 
 

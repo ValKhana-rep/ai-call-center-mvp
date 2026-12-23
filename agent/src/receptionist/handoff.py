@@ -38,6 +38,7 @@ import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Final, Protocol
 
 from livekit import api, rtc
@@ -427,6 +428,8 @@ class HandoffRuntime:
         self._notify = notify
         self._on_hold = on_hold
         self._release_gate = release_gate
+        # Withdrawals of an ungranted admission: a release asked for before one is void.
+        self._withdrawals = 0
         self._held = False
         self._caller_present = caller_present
         self._warm_tickets = warm_transfer_tickets
@@ -782,10 +785,11 @@ class HandoffRuntime:
         if held or self._release_gate is None:
             self._tell_hold(held)
         else:  # the worker may have to show somebody silent first
-            self._release_gate(self._release_unless_held)
+            self._release_gate(partial(self._release_unless_held, self._withdrawals))
 
-    def _release_unless_held(self) -> None:
-        if not self._held:  # held again meanwhile: the late release is dropped
+    def _release_unless_held(self, withdrawals: int) -> None:
+        # Held again, or the admission withdrawn, meanwhile: the late release is dropped.
+        if not self._held and withdrawals == self._withdrawals:
             self._tell_hold(False)
 
     def _tell_hold(self, held: bool) -> None:
@@ -990,14 +994,20 @@ class HandoffRuntime:
 
     def withdraw_ungranted(self) -> None:
         """The worker's microphone grant failed during an admission: the admission is over and
-        nothing completes for it. The AI stays held, as the call is back in its hold: this
-        runtime gives up its own hold without releasing it. A new grant admits again."""
-        admission = self._admission
-        if admission is None or self.transferred:
+        nothing completes for it. The call is back in its hold, so the AI is held: put back on
+        if a mute or a reconnect released it during the tries (the person may still be heard),
+        and no release asked for before this takes effect. This runtime then gives up its own
+        claim without releasing. A new grant admits again."""
+        if self.transferred:
             return
-        self._cancel_hold(release=False)
+        self._withdrawals += 1
+        if not self._held:
+            self._tell_hold(True)
         self._held = False
-        self._withdraw(admission)
+        admission = self._admission
+        if admission is not None:
+            self._cancel_hold(release=False)
+            self._withdraw(admission)
 
     def reopen(self) -> None:
         """After a committed transfer the call may return to the AI and escalate again: accept the
