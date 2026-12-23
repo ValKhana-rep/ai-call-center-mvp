@@ -145,7 +145,7 @@ async def test_b2_a_staff_action_is_403_at_arrival_while_the_room_connection_is_
             epoch=sup.machine.ctx.epoch,
             action="hold",
         )
-        h.room.connection_state = state  # the participant list is now only a cache
+        setattr(h.room, "connection_state", state)  # the participant list is now only a cache
         result = await sup.capability_token(
             call_token,
             key=hc.key_from_bytes(raw),
@@ -190,7 +190,7 @@ async def test_b2_a_queued_staff_action_is_403_at_consume_when_the_connection_dr
                 )
             )
             await settle()
-            h.room.connection_state = state
+            setattr(h.room, "connection_state", state)
         assert await waiting == (403, "capability_mismatch")
         assert sup.machine.state == cc.STATE_TRANSFERRED
 

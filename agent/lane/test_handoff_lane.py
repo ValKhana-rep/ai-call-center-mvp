@@ -194,7 +194,7 @@ def _worker_effects(
 async def _run(
     ledger: HandoffLedger, frappe_url: str, creds: dict[str, ApiCredential], staff: ApiCredential
 ) -> None:
-    # The call key is the LiveKit room name: the contract form acc-call-<ulid> (tokens.md section 1).
+    # The call key is the LiveKit room name, in the contract form acc-call-<ulid> (tokens.md 1).
     # A made-up room of that form; the site signs only that form (call_panel.issue_capability).
     ref = "acc-call-" + uuid.uuid4().hex[:26]
     inner = httpx2.AsyncHTTPTransport()
