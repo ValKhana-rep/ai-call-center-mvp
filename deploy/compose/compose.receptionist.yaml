@@ -39,6 +39,10 @@ services:
       # S1-3: the guest endpoint is enabled by GUEST_TOKEN_ENABLED in the env file (off by default; not
       # set here, so the file wins). Its ledger sits on a named volume and survives a restart.
       GUEST_LEDGER_PATH: /var/lib/acc-receptionist/guest-ledger.sqlite3
+      # S1-4c E: call-action key file and Desk origin (deploy/README.md section 16). Empty = the route answers 503.
+      # Set them in the file given to --env-file, not in RECEPTIONIST_ENV_FILE: this block overrides env_file.
+      ACC_CALL_ACTION_KEY_FILE: ${ACC_CALL_ACTION_KEY_FILE:-}
+      ACC_CALL_ACTION_ORIGIN: ${ACC_CALL_ACTION_ORIGIN:-}
     ports:
       - "127.0.0.1:${RECEPTIONIST_HANDOFF_PORT:?the same port as HANDOFF_ENDPOINT_PORT}:${RECEPTIONIST_HANDOFF_PORT}"
     volumes:

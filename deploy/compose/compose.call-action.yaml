@@ -1,0 +1,15 @@
+# Call-action key for the Frappe backend (deploy/README.md section 16). Layer it on the Frappe stack only:
+# add it to that stack's file list by hand, never to a default list. It mounts Frappe's own copy of the key
+# read-only into `backend` only, the one service that issues capabilities. No other Frappe service gets the key.
+# Set ACC_CALL_ACTION_FRAPPE_KEY_FILE in the environment file given to --env-file. The file must exist: with
+# create_host_path false, Compose fails instead of creating a directory at that path.
+# The backend must be recreated after this overlay is first applied (a plain restart adds no mount).
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ${ACC_CALL_ACTION_FRAPPE_KEY_FILE:?host path of Frappe's copy of the call-action key file (deploy/README.md section 16)}
+        target: /run/secrets/acc_call_action_key
+        read_only: true
+        bind:
+          create_host_path: false
