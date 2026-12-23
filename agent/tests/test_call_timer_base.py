@@ -17,10 +17,18 @@ import pytest
 
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateSettings, Event, Refused, Transition
-from receptionist.supervisor import disconnect_reason
+from receptionist.supervisor import CallSupervisor, disconnect_reason
 from tests.test_call_action_claim import _gate_effects
-from tests.test_call_action_route import _Call, _transferred_call
-from tests.test_supervisor import STAFF, FakePorts, _supervisor, settle
+from tests.test_call_action_route import WALL, _Call, _transferred_call
+from tests.test_supervisor import (
+    CALL_KEY,
+    GUEST,
+    STAFF,
+    FakePorts,
+    _staff_joins,
+    _supervisor,
+    settle,
+)
 
 SECOND = 1_000
 VERIFY_MS = CallStateSettings().floor_verify_ms
@@ -258,8 +266,32 @@ async def test_a_guest_join_that_waited_does_not_move_the_call_limit() -> None:
 
 
 async def test_several_long_waits_never_carry_a_call_past_its_reservation() -> None:
-    call = await _transferred_call(max_call_ms=60 * SECOND, recovery_reserve_ms=10 * SECOND)
-    limit = call.sup.machine.ctx.connected_at + 60 * SECOND
+    ports = FakePorts()
+    wall = [float(WALL)]
+    sup = CallSupervisor(
+        ports,
+        call_key=CALL_KEY,
+        guest_identity=GUEST,
+        settings=CallStateSettings.from_mapping(
+            {"max_call_ms": 60 * SECOND, "recovery_reserve_ms": 10 * SECOND}
+        ),
+        wall_clock=lambda: wall[0],
+    )
+    call = _Call(sup, ports, wall)
+    ports.now = SECOND
+    gate, holder = await _lock(call)
+    joined = await _start(sup.submit(sup.event(cc.EVENT_CALL_CONNECTED, sid="g1")))  # arrives
+    ports.now = 8 * SECOND  # the first long wait
+    await _release(gate, holder)
+    await joined
+    limit = SECOND + 60 * SECOND  # the join's arrival plus the reserved length
+    ports.now = 9 * SECOND
+    await sup.submit(sup.event(cc.EVENT_AI_ESCALATE, live=True, recipients=2))  # T10
+    await sup.submit(sup.event(cc.EVENT_AI_LINE_DONE))  # T21
+    await _staff_joins(sup)  # A01, T32
+    await settle()  # T40
+    await sup.submit(sup.event(cc.EVENT_ADMISSION_COMPLETED))  # T41
+    _goes_on(call, "transferred")
     for action, state in (
         ("hold", "staff_hold"),
         ("resume", "transferred"),
