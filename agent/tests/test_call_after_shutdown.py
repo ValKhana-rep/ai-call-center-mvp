@@ -17,6 +17,7 @@ import pytest
 from receptionist import call_contract as cc
 from receptionist.call_wiring import CallShutdown
 from receptionist.supervisor import CallSupervisor
+from tests.test_call_action_claim import _gate_effects
 from tests.test_call_action_route import _Call, _transferred_call
 from tests.test_supervisor import CALL_KEY, GUEST, STAFF, FakePorts, _connected, settle
 
@@ -78,11 +79,11 @@ async def _held_with_the_limit_due() -> tuple[_Call, asyncio.Event, asyncio.Even
     gate, reached = asyncio.Event(), asyncio.Event()
     remove = call.ports.remove_participant
 
-    async def held(identity: str, ts: int) -> None:
+    async def held(identity: str, revoke_token_ts_ms: int) -> None:
         if identity == STAFF:
             reached.set()
             await gate.wait()
-        await remove(identity, ts)
+        await remove(identity, revoke_token_ts_ms)
 
     call.ports.remove_participant = held  # type: ignore[method-assign]
     call.ports.now = call.sup.machine.ctx.timers[cc.TIMER_MAX_CALL]
@@ -171,6 +172,25 @@ async def test_no_keepalive_starts_after_the_shutdown() -> None:
     call.sup.start_keepalive()
     assert watch.spawned == []
     assert not call.sup._tasks
+
+
+@pytest.mark.parametrize("held_at", ["lk.remove_participant:staff", "ledger.settle"])
+async def test_an_end_being_applied_at_the_shutdown_has_published_ended(held_at: str) -> None:
+    """The final state is written at the commit, before the row's effects, so a shutdown during
+    those effects does not lose it (the after-shutdown guard never meets a final write)."""
+    call = await _transferred_call()
+    gate, reached = asyncio.Event(), asyncio.Event()
+    _gate_effects(call.sup, held_at, gate, reached)
+    pressed = asyncio.ensure_future(
+        call.sup.capability(cc.EVENT_CAP_HANG_UP, epoch=call.epoch())
+    )  # T53
+    await asyncio.wait_for(reached.wait(), 2)
+    shutdown, _runtime, _usage = _shutdown(call.sup)
+    await asyncio.wait_for(shutdown(), 5)
+    gate.set()
+    await asyncio.wait_for(pressed, 5)
+    await settle()
+    assert call.ports.metadata[-1]["state"] == "ended"
 
 
 class _SlowClose:

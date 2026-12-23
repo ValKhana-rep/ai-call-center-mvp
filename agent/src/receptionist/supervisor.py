@@ -389,6 +389,8 @@ class CallSupervisor:
             if when is not None and not when():
                 return None
             await self._advance_timers(arrived)
+            if self._closed:  # shut down during a timer's effect: the input is not applied
+                return None
             result: Transition | Refused | None = None
             if event is not None:
                 result = await self._dispatch(event)
@@ -427,7 +429,7 @@ class CallSupervisor:
         self._spawn(self.submit(None))
 
     async def _advance_timers(self, now: int) -> None:
-        while True:
+        while not self._closed:  # a shutdown during one timer's effects runs no further timer
             nxt = self._machine.next_deadline()
             if nxt is None or nxt[0] > now:
                 return
@@ -536,7 +538,8 @@ class CallSupervisor:
             if not self._closed:  # nothing starts a session after the shutdown
                 self._spawn(self._start_recovery_session())
         elif head == "floor.verify_silent":
-            self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
+            if not self._closed:  # the rest of a row may run after the shutdown: no new task
+                self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
             await self._floor.revoke(arg)
         elif head == "lk.grant_publish":
@@ -624,7 +627,7 @@ class CallSupervisor:
 
     def start_keepalive(self) -> None:
         """Start the session-bound keep-alive. The worker calls it once the AI Session starts."""
-        if self._keepalive is None:
+        if self._keepalive is None and not self._closed:
             self._keepalive = self._spawn(self._keepalive_loop())
 
     async def _keepalive_loop(self) -> None:
@@ -770,9 +773,11 @@ class CallSupervisor:
             except Exception as close_exc:  # the signal must follow: no timer bounds this state
                 logger.warning("held session close failed (%s)", type(close_exc).__name__)
                 self._ports.audit("ai.close_failed")
-            self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
+            if not self._closed:
+                self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
             return
-        self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
+        if not self._closed:
+            self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
 
     async def _signal_recovery(self, name: str, token: int) -> None:
         await self.submit(self._event(name), when=lambda: self._claim_release(token))
@@ -1200,7 +1205,7 @@ class CallSupervisor:
         latest = self._meta_latest
         if latest is None or result.epoch > latest[0]:
             self._meta_latest = (result.epoch, payload)
-        if self._meta_task is None or self._meta_task.done():
+        if not self._closed and (self._meta_task is None or self._meta_task.done()):
             self._meta_task = self._spawn(self._write_metadata())
 
     async def _write_metadata(self) -> None:
