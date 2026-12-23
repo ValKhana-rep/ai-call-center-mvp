@@ -8,9 +8,8 @@ below are mandatory here even if that skill is unavailable.
 
 Single-business, synthetic-data AI call-center MVP and ValKhana PR-workflow
 pilot. The specification lives in `docs/` (from the v1.2 pack, imported by DOC-01).
-Architecture v1.3 approved 2026-11-29; authorized: M1′
-(ARCH-01, FND-01 prep without product hosting, WF-02, FND-02). Product hosting and hardware-dependent tests wait
-for explicit owner confirmation that the product host (the "product host", owner-confirmed 2026-12-02 as the same machine) is ready. Never host the product on AWS VMs. Paid services stay
+Architecture v1.3 approved 2026-11-29. Preview, then Demo, run on the product host; the deployment rules
+are in the project profile. Never host the product on AWS VMs. Paid services stay
 prohibited; the earlier D5 OpenRouter credit-purchase exception is superseded by the owner decision of 2026-12-02 (no paid billing, auto-recharge or credit purchase without new explicit owner approval); D4 uses the
 LiveKit Cloud Build free tier.
 
@@ -76,6 +75,8 @@ The shared ValKhana rules read their project values from this table.
   credential/process and kept separate from feature PRs. Never elevate an agent
   token's workflow permission.
 - Changelog: add `changelog.d/<branch-slug>.md` (see [changelog.d/README.md](changelog.d/README.md)); never edit CHANGELOG.md in a normal PR.
+- A PR that changes `.github/workflows/acc-lane.yml` or `agent/lane/` updates
+  `.claude/skills/verify-acc/` in the same PR.
 
 ### PR scope and review flow
 
@@ -89,6 +90,7 @@ The shared ValKhana rules read their project values from this table.
   (POLISH-BACKLOG P-n/L-n) are not re-raised.
 - Record each verdict as one PR comment: `PASS|FAIL <sha> round N — <one-line reason>`.
   No secrets, IPs, hostnames or private paths.
+- Before a PR is queued, it has the comment `PASS <full sha> round N` for its exact head.
 - Merge queue: BEHIND is never a reason to rebase. Rebase only on DIRTY/conflict.
 
 ### Pre-PR checks and merge queue
