@@ -435,3 +435,38 @@ async def test_a_shutdown_during_a_timer_of_the_readys_own_submit(sdk: Sdk) -> N
     assert call.ledger.model_sessions == 2
     assert call.aggregate().fields["llm_in"] == "2000"
     assert call.charged == 0
+
+
+async def test_a_cancel_of_the_claiming_step_does_not_cancel_the_close(sdk: Sdk) -> None:
+    """The close of a claimed pending session has its own task: it finishes and is measured."""
+    call = await pending_start(sdk)
+    old = sdk.started[1]
+    old.close_gate.clear()
+    async with call.sup._lock:
+        sdk.start_gate.set()
+        await settle()
+        step = asyncio.ensure_future(call.sup._close_ai_session())
+        await settle()
+        step.cancel()
+        await settle()
+        old.close_gate.set()
+    await _until(lambda: old.closed)
+    await settle()
+    assert step.cancelled()
+    assert "ai.close_timeout" not in call.ports.audits
+    assert call.ledger.model_sessions == 2 and call.charged == 0
+
+
+async def test_a_claimed_pending_session_is_silent_before_the_step_first_waits(sdk: Sdk) -> None:
+    call = await pending_start(sdk)
+    old = sdk.started[1]
+    async with call.sup._lock:
+        sdk.start_gate.set()
+        await settle()
+        assert not old.silent
+        silent: list[bool] = []
+        step = asyncio.ensure_future(call.sup._close_ai_session())
+        # Runs after the step's first wait and before any task that step created.
+        asyncio.get_running_loop().call_soon(lambda: silent.append(old.silent))
+        await step
+    assert silent == [True]
