@@ -18,6 +18,6 @@
   Room metadata schema, call log status and the worker's end reasons gain `provider_error`. The
   server accepts `provider_error` only with its own line (apps/, separate PR); the worker's
   `call.ended` with that reason is refused until it is merged.
-- Stated limitations (agent/README.md): no goodbye after a budget stop or a provider error (L-61);
-  the C14 goodbye is probably cut (L-62); the 5 s close limit is reasoned from the pinned SDK and not
-  measured against the live provider (L-63). L-4 and L-58 and L-60 are updated.
+- Stated limitations (agent/README.md): no goodbye after a budget stop or a provider error (L-65);
+  the C14 goodbye is probably cut (L-66); the 5 s close limit is reasoned from the pinned SDK and not
+  measured against the live provider (L-67). L-4 and L-58 and L-60 are updated.
