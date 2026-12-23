@@ -46,6 +46,9 @@ CLOCK_MAX_MS = 3_600_000
 # A room-metadata write that failed or timed out is sent again: the transfer waits for it (B4).
 METADATA_TRIES = 3
 METADATA_RETRY_PAUSE_S = 0.5
+# P-354: the pause before the next recovery try after a failed one, outside the lock. A fault that
+# answers at once would otherwise use up every try in milliseconds and end the call.
+RECOVERY_RETRY_PAUSE_MS = 2_000
 # The one row that accepts a recovery.ready and keeps its session (call-state.md, T62).
 ADOPT_ROW = "T62"
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
@@ -294,6 +297,8 @@ class CallSupervisor:
         self._release_seq = 0
         self._release_token: int | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        # The pauses before a next recovery try that are running now.
+        self._pauses: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
         self._admissions_closed_at: int | None = None
@@ -521,6 +526,26 @@ class CallSupervisor:
             return await self._apply(event, on_commit, adopt)
         finally:  # however the step ended: a grant of it is settled
             self._granting = False
+            if self._machine.ended or self._machine.state not in cc.RECOVERY_STATES:
+                self._cancel_pauses()
+
+    def _cancel_pauses(self) -> None:
+        for pause in self._pauses:
+            pause.cancel()
+
+    async def _pause_before_retry(self) -> None:
+        """Called outside the lock, before a failed try is reported. Ended by the call's end, a
+        newer start (also the one of ``recovery_start``) and :meth:`aclose`. None after the last
+        try: nothing is left to wait for."""
+        if self._machine.ctx.recovery_attempt >= self._machine.settings.recovery_start_attempts:
+            return
+        pause = self._spawn(self._ports.sleep_ms(RECOVERY_RETRY_PAUSE_MS))
+        self._pauses.add(pause)
+        try:
+            await asyncio.wait({pause})  # a cancelled pause does not raise here
+        finally:
+            pause.cancel()
+            self._pauses.discard(pause)
 
     async def _apply(
         self,
@@ -722,6 +747,7 @@ class CallSupervisor:
                 # The newer start supersedes every older one from here, not only once its task
                 # runs, and an older session still waiting is silent before it can begin.
                 self._recovery_seq += 1
+                self._cancel_pauses()
                 self._silence_pending()
                 self._spawn(self._start_recovery_session(self._recovery_seq))
         elif head == "floor.verify_silent":
@@ -1038,6 +1064,8 @@ class CallSupervisor:
             self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
 
     async def _signal_recovery(self, name: str, token: int) -> None:
+        if name == cc.EVENT_RECOVERY_FAILED:
+            await self._pause_before_retry()
         await self.submit(self._event(name), when=lambda: self._claim_release(token))
 
     def _claim_release(self, token: int) -> bool:
@@ -1148,7 +1176,10 @@ class CallSupervisor:
 
     async def _submit_start_failed(self) -> None:
         """``recovery.failed`` for this task's start, read again after the due timers (P-335): a
-        timeout that replaced the start has spent its attempt, and the failure is dropped."""
+        timeout that replaced the start has spent its attempt, and the failure is dropped. A pause
+        comes first (P-354), but not for a session that could not be silenced: it fails at once."""
+        if not self._blocked and self.start_current():
+            await self._pause_before_retry()
         await self.submit(
             self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
         )
