@@ -885,13 +885,15 @@
     }
 
     // Hang up: the server is told first (best effort, bounded), then the staff side leaves the room, whatever the
-    // outcome. Without a confirmation the end text says so.
+    // outcome. The end text says that it was not confirmed, unless the server accepted it or the call has ended.
     async function confirmHangUp() {
       closeHangUpConfirm();
       if (!live()) return;
       const seq = joinSeq;
       const outcome = await runAction(ACTIONS.HANG_UP);
-      if (seq === joinSeq) await leave(outcome === "unconfirmed" ? TEXT.leftUnconfirmed : TEXT.left);
+      const meta = currentMeta(); // the last known state, also after the connection is gone
+      const done = outcome === "accepted" || (meta !== null && meta.state === "ended");
+      if (seq === joinSeq) await leave(done ? TEXT.left : TEXT.leftUnconfirmed);
     }
 
     function destroy() {

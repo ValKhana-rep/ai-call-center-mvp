@@ -454,6 +454,9 @@ function grantPublish(ctx, canPublish = true) {
   room.emit(EVENTS.ParticipantPermissionsChanged, undefined, room.localParticipant);
 }
 
+// The Desk copy after a Hang up that the server did not accept.
+const UNCONFIRMED_TEXT = "You left the call. The hang-up was not confirmed: the caller may still be connected, and the AI receptionist takes the caller back.";
+
 // ---- tests: visibility and the view -------------------------------------------------------------------
 
 test("join_view phase none keeps the panel hidden and reports not visible", async () => {
@@ -751,7 +754,7 @@ test("Hang up still ends the staff side when the server refuses the hang_up capa
   await byTestId(root, "acc-call-hangup").click();
   await byTestId(root, "acc-call-hangup-confirm-yes").click();
   assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+  assert.equal(byTestId(root, "acc-call-ended").text(), UNCONFIRMED_TEXT);
 });
 
 test("the hold timer shows the hold elapsed and the time left before the AI takes the call back", async () => {
@@ -1629,6 +1632,53 @@ test("Hang up with no clear answer from the worker is unconfirmed too: a failed 
     assert.equal(ctx.panel.inCall, false, when);
     assert.match(byTestId(root, "acc-call-ended").text(), /caller may still be connected/, when);
   }
+});
+
+test("a Hang up that is refused says that it was not confirmed and that the caller may still be connected (P-312)", async () => {
+  const cases = {
+    "the worker refuses: stale epoch": (ctx) => { ctx.workerReplies.action = { status: 409, body: { error: "stale_epoch" } }; },
+    "the worker refuses: not allowed": (ctx) => { ctx.workerReplies.action = { status: 409, body: { error: "action_not_allowed" } }; },
+    "the server refuses the capability": (ctx) => { ctx.refuseIssue = true; },
+  };
+  for (const [when, refuse] of Object.entries(cases)) {
+    const ctx = setup({ routes: { ISSUE: () => (ctx.refuseIssue ? { status: "refused", data: null } : capability()) } });
+    const root = await joinCall(ctx, inState("transferred"));
+    refuse(ctx);
+    await clickHangUp(root);
+    assert.equal(ctx.panel.inCall, false, `${when}: staff have left`);
+    assert.equal(byTestId(root, "acc-call-ended").text(), UNCONFIRMED_TEXT, when);
+  }
+});
+
+test("a connection that drops while a Hang up is pending says that it was not confirmed, also while the release has no answer (P-311)", async () => {
+  for (const state of ["transferred", "staff_hold"]) {
+    const ctx = setup({ routes: { ISSUE: () => deferred().promise, RELEASE: () => deferred().promise } });
+    const root = await joinCall(ctx, inState(state));
+    clickHangUp(root);
+    await settle();
+    lastRoom().emit(EVENTS.Disconnected, "server");
+    await settle();
+    assert.equal(ctx.panel.inCall, false, state);
+    assert.equal(byTestId(root, "acc-call-ended").text(), UNCONFIRMED_TEXT, state);
+  }
+});
+
+test("a Hang up that worked says only that staff left, also when the room closes before the answer arrives", async () => {
+  const accepted = setup();
+  const acceptedRoot = await joinCall(accepted, inState("transferred"));
+  await clickHangUp(acceptedRoot);
+  assert.equal(byTestId(acceptedRoot, "acc-call-ended").text(), "You left the call.", "accepted");
+
+  // The worker ends the call for everyone and removes the staff member (T53); its answer is still on the way.
+  const ctx = setup();
+  ctx.workerReplies.actionGate = deferred().promise;
+  const root = await joinCall(ctx, inState("transferred"));
+  clickHangUp(root);
+  await settle();
+  setMeta(ctx, { epoch: 2, state: "ended", end: { reason: "staff_hangup", by: "staff" } });
+  lastRoom().emit(EVENTS.Disconnected, "server");
+  await settle();
+  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.", "the last state is ended");
 });
 
 test("a late answer of an old call's action never touches a newer Join", async () => {
