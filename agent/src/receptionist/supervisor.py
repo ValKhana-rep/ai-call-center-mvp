@@ -1344,6 +1344,13 @@ class CallSupervisor:
             )
         )
 
+    async def room_lost(self) -> None:
+        """The worker's room reported ``disconnected``: the call ends (rows T07, C17). In
+        ``ended`` it changes nothing (our own deletion of the room causes it)."""
+        if not self._machine.ended:
+            logger.warning("room.lost: the call ends")
+        await self.submit(self._event(cc.EVENT_ROOM_LOST))
+
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
         await self._ports.remove_participant(identity, self._ports.now_ms())

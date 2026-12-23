@@ -277,10 +277,12 @@ for (const row of doc.transitions) {
   // its window ran out, and never before the participants were removed; job.shutdown follows it.
   const del = row.effects.indexOf("lk.delete_room");
   if (del >= 0) {
-    const ok = (row.guard === "finalized" && row.event === "timer.end_flush") ||
+    // A lost room is deleted at once: nobody may stay in it without the worker.
+    const lost = row.event === "room.lost";
+    const ok = lost || (row.guard === "finalized" && row.event === "timer.end_flush") ||
       (row.guard === "flushed" && row.event === "finalization.done") || row.event === "timer.finalize_window";
     if (!ok) fail(`row ${row.id}`, "lk.delete_room only after finalization.done or the finalize_window backstop, and after the flush");
-    if (row.effects[del + 1] !== "job.shutdown") fail(`row ${row.id}`, "job.shutdown must follow lk.delete_room");
+    if (!lost && row.effects[del + 1] !== "job.shutdown") fail(`row ${row.id}`, "job.shutdown must follow lk.delete_room");
   } else if (row.effects.includes("job.shutdown")) fail(`row ${row.id}`, "job.shutdown without lk.delete_room");
   if (row.to === "ended" && !(row.timers.start || []).includes("finalize_window")) fail(`row ${row.id}`, "an end must arm the finalize_window backstop");
 }

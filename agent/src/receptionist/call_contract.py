@@ -70,6 +70,8 @@ EVENT_JOB_REQUEST: Final = "job.request"
 # open AI session (row C15); both are submitted by CallEndTrigger, not by the state machine.
 EVENT_SPEND_STOP: Final = "spend.stop"
 EVENT_SESSION_LOST: Final = "session.lost"
+# The worker lost its room (rows T07, C17): it can no longer hold, limit or record the call.
+EVENT_ROOM_LOST: Final = "room.lost"
 EVENT_FINALIZATION_DONE: Final = "finalization.done"
 EVENT_CAP_PREFIX: Final = "cap."
 EVENT_CAP_HOLD: Final = "cap.hold"
