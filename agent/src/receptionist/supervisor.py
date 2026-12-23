@@ -549,8 +549,9 @@ class CallSupervisor:
         """Called outside the lock, before a failed try is reported. Ended by the call's end, a
         newer start (also the one of ``recovery_start``) and :meth:`aclose`. None after the last
         try: nothing is left to wait for."""
-        if self._machine.ctx.recovery_attempt >= self._machine.settings.recovery_start_attempts:
-            return
+        attempts = self._machine.settings.recovery_start_attempts
+        if self._blocked or self._machine.ctx.recovery_attempt >= attempts:
+            return  # a session that could not be silenced fails at once (L-67)
         pause = self._spawn(self._ports.sleep_ms(RECOVERY_RETRY_PAUSE_MS))
         self._pauses.add(pause)
         try:
@@ -1204,8 +1205,8 @@ class CallSupervisor:
     async def _submit_start_failed(self) -> None:
         """``recovery.failed`` for this task's start, read again after the due timers (P-335): a
         timeout that replaced the start has spent its attempt, and the failure is dropped. A pause
-        comes first (P-354), but not for a session that could not be silenced: it fails at once."""
-        if not self._blocked and self.start_current():
+        comes first (P-354)."""
+        if self.start_current():
             await self._pause_before_retry()
         await self.submit(
             self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
