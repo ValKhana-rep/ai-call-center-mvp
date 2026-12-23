@@ -707,7 +707,12 @@ class CallActionEndpoint:
         broken body, such as a bad Content-Encoding or a reset connection (400). No traceback."""
         body: bytes | None = None
         failure: tuple[int, str] | None = None
-        if request.method == "POST":
+        declared = request.content_length
+        if request.method == "POST" and declared is not None and declared > CALL_ACTION_BODY_MAX:
+            # A declared body over the route's limit is refused before any read. A chunked body
+            # has no declared length: it stays bounded by the shared limit and READ_TIMEOUT.
+            failure = (413, "body_too_large")
+        elif request.method == "POST":
             try:
                 body = await asyncio.wait_for(request.read(), READ_TIMEOUT)
             except web.HTTPRequestEntityTooLarge:
