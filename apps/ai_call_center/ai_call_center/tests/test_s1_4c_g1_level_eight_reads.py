@@ -13,6 +13,7 @@ values cannot come from a refusal. A staff read must return the values. Committi
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import frappe
 from frappe.client import set_value as client_set_value
@@ -94,6 +95,185 @@ def read_paths(principal: Any, ticket: str) -> dict[str, Any]:
 				"file_format_type": "CSV",
 			},
 		),
+	}
+
+
+def field_values(node: Any) -> list[str]:
+	"""The callback field names that carry a value anywhere in a response body. A field name with no value
+	beside it (doctype meta, a refusal's message) is not one."""
+	found: list[str] = []
+	if isinstance(node, dict):
+		for key, value in node.items():
+			if key in FIELDS and value not in (None, ""):
+				found.append(key)
+			found.extend(field_values(value))
+	elif isinstance(node, list):
+		for item in node:
+			found.extend(field_values(item))
+	return found
+
+
+# The data requests of the customer portal (the Studio app ``helpdesk`` at /help) for its ticket list
+# (/my-tickets) and ticket page (/my-tickets/:name), at the pinned Helpdesk v16.3.0 and Frappe commits.
+# Paths: H = helpdesk/studio/helpdesk, U = frappe/ui/src.
+TICKET_API = "helpdesk.helpdesk.doctype.hd_ticket.api."
+ACTIVITY_API = "frappe.desk.form.activity."
+LIST_FIELDS = [  # H studio_page/customer_tickets/customer_tickets.ts:36-47 (default columns + support fields)
+	"name",
+	"subject",
+	"status",
+	"priority",
+	"response_by",
+	"resolution_by",
+	"creation",
+	"sla",
+	"first_responded_on",
+	"resolution_date",
+	"_seen",
+]
+EXPORT_FIELDS = LIST_FIELDS[:7]
+ORGANIZATION_FIELDS = ["name", "subject", "status", "creation"]  # H .../PortalOrganizationTickets.vue:134
+
+
+def portal_post(principal: Any, method: str, body: dict[str, Any]) -> Any:
+	"""``createResource`` / ``call`` of frappe-ui: POST with a JSON body."""
+	return http("POST", f"/api/method/{method}", headers=principal.auth, json_body=body)
+
+
+def portal_get(principal: Any, method: str, query: dict[str, Any]) -> Any:
+	return http("GET", f"/api/method/{method}", headers=principal.auth, query=query)
+
+
+def portal_list(principal: Any, doctype: str, fields: list[str], **params: Any) -> Any:
+	"""``createListResource`` (frappe-ui 1.1.0 resources/listResource.js): ``frappe.client.get_list``."""
+	page = params.pop("page", 20)
+	body = {"doctype": doctype, "fields": fields, "start": 0, "limit": page, "limit_start": 0}
+	return portal_post(
+		principal, "frappe.client.get_list", {**body, "limit_page_length": page, "debug": 0, **params}
+	)
+
+
+def portal_export(principal: Any, fields: list[str], filters: list, order_by: str = "creation desc") -> Any:
+	"""H customer_tickets.ts:158-170 (CSV; Excel is the same query in another file format)."""
+	query = {
+		"doctype": TICKET,
+		"title": TICKET,
+		"file_format_type": "CSV",
+		"fields": json.dumps(fields),
+		"filters": json.dumps(filters),
+		"order_by": order_by,
+		"view": "Report",
+	}
+	return portal_get(principal, "frappe.desk.reportview.export_query", query)
+
+
+def portal_ticket_reads(principal: Any, ticket: str, customer: str, message: str) -> dict[str, tuple]:
+	"""Every request that shows the ticket or its list: ``label -> (response, text it must contain)``."""
+	organization = [["customer", "in", [customer]]]
+	search = ["like", f"%{ticket}%"]
+	get_one = portal_post(
+		principal, f"{TICKET_API}get_one", {"name": ticket}
+	)  # H studio_page/ticket/ticket.ts:32
+	return {
+		# U components/ListView/useListData.ts:46 and :56 (wire shape from customer_tickets.ts:83-106)
+		"list": (portal_list(principal, TICKET, LIST_FIELDS, filters=[], order_by="creation desc"), ticket),
+		"list_organization": (
+			portal_list(principal, TICKET, LIST_FIELDS, filters=organization, order_by="creation desc"),
+			ticket,
+		),
+		"count": (
+			portal_post(principal, "frappe.client.get_count", {"doctype": TICKET, "filters": []}),
+			"",
+		),
+		"export": (portal_export(principal, EXPORT_FIELDS, []), ticket),
+		# H components/settings/PortalOrganizationTickets.vue:132-163 (the settings dialog opens over both
+		# pages)
+		"organization_tickets": (
+			portal_list(
+				principal,
+				TICKET,
+				ORGANIZATION_FIELDS,
+				filters={"customer": customer},
+				order_by="creation desc",
+			),
+			ticket,
+		),
+		"organization_search": (
+			portal_list(
+				principal,
+				TICKET,
+				ORGANIZATION_FIELDS,
+				filters={"customer": customer},
+				or_filters={"name": search, "subject": search, "status": search},
+				order_by="creation desc",
+			),
+			ticket,
+		),
+		"get_one": (get_one, ticket),
+		# H studio_page/ticket/ticket.ts:125 (GET)
+		"timeline_changes": (
+			portal_get(principal, f"{TICKET_API}get_timeline_changes", {"name": ticket}),
+			"",
+		),
+		# H components/ticket/PortalTicketThread.vue:85 -> U useActivityTimeline.ts:101 and pagination.ts:65
+		"activity_timeline": (
+			portal_post(
+				principal,
+				f"{ACTIVITY_API}get_activity_timeline",
+				{"doctype": TICKET, "name": ticket, "visible_types": ["email"]},
+			),
+			message,
+		),
+		"more_emails": (
+			portal_post(
+				principal,
+				f"{ACTIVITY_API}get_more_email_activities",
+				{"doctype": TICKET, "name": ticket, "start": 0},
+			),
+			message,
+		),
+	}
+
+
+def portal_other_reads(principal: Any, customer: str, subject: str) -> dict[str, Any]:
+	"""The other data requests of the two pages. They answer no ticket row; some carry doctype meta."""
+	status_fields = ["label_agent", "label_customer", "different_view", "category", "color"]
+	view_fields = ["name", "label", "icon", "dt", "route_name", "pinned", "public", "is_default"]
+	view_fields += ["is_standard", "filters", "order_by", "columns", "user"]
+	meta = {"doctype": TICKET, "with_parent": 1, "cached_timestamp": None}
+	portal_fields = {"doctype": TICKET, "show_customer_portal_fields": True}
+	return {
+		# H stores/session.ts:53
+		"config": portal_post(principal, "helpdesk.api.config.get_config", {}),
+		# H stores/settings/core.ts:33
+		"account": portal_post(principal, "helpdesk.api.customer.get_portal_account", {}),
+		# H stores/settings/organization.ts:88
+		"organization": portal_post(
+			principal, "helpdesk.api.customer.get_organization", {"customer": customer}
+		),
+		# U composables/useDoctypeMeta.ts:104 (filter, sort, column and quick-filter controls)
+		"doctype_meta": portal_post(principal, "frappe.desk.form.load.getdoctype", meta),
+		"filterable_fields": portal_post(  # H customer_tickets.ts:199
+			principal, "helpdesk.api.doc.get_filterable_fields", portal_fields
+		),
+		"saved_views": portal_list(  # H stores/views.ts:31
+			principal,
+			"HD View",
+			view_fields,
+			page=1000,
+			filters={"dt": TICKET, "is_customer_portal": 1, "is_default": 0},
+		),
+		"statuses": portal_list(  # H stores/ticketMeta.ts:7
+			principal, "HD Ticket Status", status_fields, page=1000, order_by="`tabHD Ticket Status`.order"
+		),
+		"priorities": portal_list(  # H stores/ticketMeta.ts:15
+			principal, "HD Ticket Priority", ["name", "level", "description"], page=1000
+		),
+		"feedback_options": portal_list(  # H composables/useTicketFeedback.ts:17
+			principal, "HD Ticket Feedback Option", ["name", "label"], filters={"rating": 1, "disabled": 0}
+		),
+		# H studio_page/ticket/ticket.ts:157
+		"related_articles": portal_post(principal, "helpdesk.api.article.get_related", {"query": subject}),
 	}
 
 
@@ -262,6 +442,131 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 				response.status == 200
 			):  # a refusal's text may echo the name the caller asked for (Frappe's message)
 				self.assertNotIn(ticket, text, label)
+
+	# --- the customer portal's own requests ------------------------------------------------------------
+
+	def assert_no_callback_values(self, response: Any, label: str) -> None:
+		self.assertNotEqual(response.status, 401, (label, response.body))  # not a dead key
+		canary_free(body_text(response), label)
+		self.assertEqual(field_values(response.body), [], label)
+
+	def assert_portal_reads_carry_no_values(
+		self, principal: Any, ticket: str, customer: str, message: str
+	) -> None:
+		for label, (response, expected) in portal_ticket_reads(principal, ticket, customer, message).items():
+			self.assertEqual(response.status, 200, (label, response.body))
+			self.assertIn(expected, body_text(response), label)
+			self.assert_no_callback_values(response, label)
+			if label == "count":
+				self.assertGreaterEqual(response.message, 1)
+
+	def assert_portal_field_requests_give_nothing(self, principal: Any, ticket: str, customer: str) -> None:
+		"""The three fields asked for by name. As a column they are dropped; as a filter or a sort key the
+		request is refused, so no yes/no answer about a value exists."""
+		organization = {"customer": customer}
+		columns = {
+			"list_columns": portal_list(principal, TICKET, ["name", *FIELDS], filters=[]),
+			"export_columns": portal_export(principal, ["name", *FIELDS], []),
+		}
+		for label, response in columns.items():
+			self.assertEqual(response.status, 200, (label, response.body))
+			self.assertIn(ticket, body_text(response), label)
+			self.assert_no_callback_values(response, label)
+		number_is = [[NUMBER, "=", CANARY_NUMBER_STORED]]
+		refused = {
+			"filter_number": portal_list(principal, TICKET, ["name"], filters=number_is),
+			"filter_name": portal_list(principal, TICKET, ["name"], filters=[[NAME, "=", CANARY_NAME]]),
+			"filter_saved_at": portal_list(principal, TICKET, ["name"], filters=[[SAVED_AT, "is", "set"]]),
+			"count_number": portal_post(
+				principal, "frappe.client.get_count", {"doctype": TICKET, "filters": number_is}
+			),
+			"order_number": portal_list(principal, TICKET, ["name"], order_by=f"{NUMBER} asc"),
+			"or_filter_number": portal_list(
+				principal,
+				TICKET,
+				["name"],
+				filters=organization,
+				or_filters={NUMBER: ["like", "%0100777%"]},
+			),
+			"export_filter_number": portal_export(principal, ["name"], number_is),
+			"export_order_number": portal_export(principal, ["name"], [], order_by=f"{NUMBER} asc"),
+		}
+		for label, response in refused.items():
+			self.assertEqual(response.status, 403, (label, response.body))
+			self.assertEqual(field_values(response.body), [], label)
+
+	def test_the_portal_field_requests_work_for_staff(self) -> None:
+		"""Positive control of the refusals above: the same request shapes answer an agent, with the
+		values."""
+		ticket = self.saved_by_runtime(label="portalstaff")
+		agent = self.staff_with_agent("Agent")
+		number_is = [[NUMBER, "=", CANARY_NUMBER_STORED]]
+		columns = portal_list(agent, TICKET, ["name", *FIELDS], filters=number_is, order_by=f"{NUMBER} asc")
+		self.assertEqual(columns.status, 200, columns.body)
+		self.assertIn(ticket, body_text(columns))
+		self.assertIn(NUMBER, field_values(columns.body))  # the detector sees a value beside a field name
+		count = portal_post(agent, "frappe.client.get_count", {"doctype": TICKET, "filters": number_is})
+		self.assertEqual(count.status, 200, count.body)
+		self.assertGreaterEqual(count.message, 1)
+		export = portal_export(agent, ["name", *FIELDS], number_is)
+		self.assertEqual(export.status, 200, export.body)
+		self.assertIn(CANARY_NAME, body_text(export))
+		either = portal_list(agent, TICKET, ["name"], or_filters={NUMBER: ["like", "%0100777%"]})
+		self.assertEqual(either.status, 200, either.body)
+		self.assertIn(ticket, body_text(either))
+
+	def test_portal_requests_of_the_linked_customer_never_carry_the_values(self) -> None:
+		"""Every data request of the portal's ticket list and ticket page, as the portal makes it, by the
+		linked customer and by the linked customer manager, with the details saved. A reply and a close are
+		included: their responses return the ticket. Not called, because they carry no ticket data: the HTML
+		shell and its boot, the Studio runtime's page, component and script loaders, link suggestions for
+		filter inputs (other doctypes), the upload and attachment calls, view and organization management
+		writes, profile lists, logout, and ``get_more_milestone_activities`` (never reached: the page shows
+		emails only)."""
+		for role in CUSTOMER_ROLES:
+			with self.subTest(role=role):
+				principal, ticket = self.linked_customer(role)
+				self.assert_logged_in(principal)
+				frappe.db.rollback()
+				customer, subject = frappe.db.get_value(TICKET, ticket, ["customer", "subject"])
+				message = unique("portalreply")
+				# no mail leaves a test: a reply may notify the assigned agents, depending on HD Settings
+				with patch("frappe.sendmail"):
+					reply = portal_post(  # H composables/useReplyComposer.ts:48
+						principal,
+						"run_doc_method",
+						{
+							"dt": TICKET,
+							"dn": ticket,
+							"method": "create_communication_via_contact",
+							"args": {"message": message, "attachments": []},
+						},
+					)
+				self.assertEqual(reply.status, 200, reply.body)
+				self.assert_no_callback_values(reply, f"{role} reply")
+				self.assert_portal_reads_carry_no_values(principal, ticket, customer, message)
+				for label, response in portal_other_reads(principal, customer, subject).items():
+					self.assert_no_callback_values(response, f"{role} {label}")
+					if label == "doctype_meta":  # names of the fields, no values: the meta must have answered
+						self.assertEqual(response.status, 200, response.body)
+				self.assert_portal_field_requests_give_nothing(principal, ticket, customer)
+				with patch("frappe.sendmail"):
+					close = portal_post(  # H shared/src/utils.ts:447 (close; rating uses the same call)
+						principal,
+						"frappe.client.set_value",
+						{"doctype": TICKET, "name": ticket, "fieldname": {"status": "Closed"}},
+					)
+				self.assertEqual(close.status, 200, close.body)
+				self.assertIn(ticket, body_text(close))
+				self.assert_no_callback_values(close, f"{role} close")
+				for label, (response, _expected) in portal_ticket_reads(
+					principal, ticket, customer, message
+				).items():
+					self.assertEqual(response.status, 200, (label, response.body))
+					self.assert_no_callback_values(response, f"{role} closed {label}")
+				frappe.db.rollback()
+				row = self.row(ticket)  # nothing above moved or emptied the values
+				self.assertEqual((row[NAME], row[NUMBER]), (CANARY_NAME, CANARY_NUMBER_STORED))
 
 	# --- writes, per staff role (condition 3) ----------------------------------------------------------
 
