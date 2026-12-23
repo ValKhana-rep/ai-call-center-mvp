@@ -419,6 +419,12 @@ class CallSupervisor:
             return None
         return self._admitted[1]
 
+    def takes_part(self, identity: str) -> bool:
+        """The guest, the staff of the call and the admitted one: nobody else's wait holds
+        anything up (P-363)."""
+        staff = (self._machine.ctx.staff.identity, self._admitted_identity())
+        return identity == self._guest_identity or identity in staff
+
     def _identity_for(self, role: str) -> str | None:
         if role == cc.ROLE_GUEST:
             return self._guest_identity

@@ -1062,7 +1062,9 @@ async def receptionist_session(ctx: JobContext) -> None:
             await handoff.withdraw_pending()
 
     # P-363: everything that reads who is in the room reads this, never the room itself.
-    room = cast(rtc.Room, RoomPresence(ctx.room))
+    room = cast(
+        rtc.Room, RoomPresence(ctx.room, counts=lambda i: supervisor_ref.takes_part(i))
+    )
     ports = LiveKitSupervisorPorts(
         ctx.api,
         ctx.room.name,

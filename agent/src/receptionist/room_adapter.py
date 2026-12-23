@@ -31,7 +31,7 @@ from livekit.protocol.room import (
 )
 
 from receptionist import call_contract as cc
-from receptionist import handoff
+from receptionist import handoff, presence
 from receptionist.floor import (
     MICROPHONE,
     FloorError,
@@ -213,14 +213,15 @@ class LiveKitFloorPorts:
 
     def staff_silent(self, identity: str) -> bool:
         """An absent or muted participant counts as silent: no audio can reach the caller. While
-        the worker's own connection is not up (the list is then a cache), a server answer that
-        they may not publish shows it too."""
-        participant = self._room.remote_participants.get(identity)
+        the worker's own connection is not up (the list is then a cache), or the participant is
+        only listed as last seen, a server answer that they may not publish shows it too."""
+        participant = presence.heard_in(self._room, identity)
         if participant is None or handoff.is_silent(participant):
             return True
         state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
         sent = self._sent.get(identity)
         down = state != rtc.ConnectionState.CONN_CONNECTED
+        down = down or presence.stands_in(self._room, identity)
         return down and sent is not None and not sent.can_publish
 
     def ai_silent(self) -> bool:

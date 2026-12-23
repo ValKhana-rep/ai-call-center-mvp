@@ -90,8 +90,10 @@ def _not_back_yet(before: _Person, now: Any) -> bool:
 class RoomPresence:
     """``rtc.Room`` as the call reads it: the participants, the connection state and the events."""
 
-    def __init__(self, room: Any) -> None:
+    def __init__(self, room: Any, *, counts: Callable[[str], bool] = lambda _: True) -> None:
         self._room = room
+        # Whose wait leaves the whole connection unproven: the guest and the staff of the call.
+        self._counts = counts
         self._handlers: dict[str, list[Callable[..., Any]]] = {}
         self._people: dict[str, _Person] = {}
         # Who waits for a decision: (they were reported gone, the timer that ends the wait).
@@ -109,11 +111,24 @@ class RoomPresence:
 
     @property
     def connection_state(self) -> int:
-        """Not connected while the worker's connection is not up, or a leave waits."""
+        """Not connected while the worker's connection is not up, or a leave of somebody who
+        counts waits."""
         state = self._real_state()
-        if state == _UP and any(gone for gone, _ in self._held.values()):
+        if state == _UP and any(gone and self._counts(i) for i, (gone, _) in self._held.items()):
             return int(rtc.ConnectionState.CONN_RECONNECTING)
         return state
+
+    def stands_in(self, identity: str) -> bool:
+        """Whether ``identity`` is listed as last seen, while their leave or microphone waits."""
+        return identity in self._held
+
+    def heard(self, identity: str) -> Any:
+        """The participant as the silence check reads them. A microphone that waits for a
+        decision is heard by the new list once the worker is connected: absent is silent."""
+        gone = self._held.get(identity, (True, None))[0]
+        if not gone and self._real_state() == _UP:
+            return self._room.remote_participants.get(identity)
+        return self.remote_participants.get(identity)
 
     @property
     def local_participant(self) -> Any:
@@ -262,3 +277,14 @@ class RoomPresence:
             self._wait(identity, False, SETTLE_S)
             return
         self._emit(event, *args)
+
+
+def heard_in(source: Any, identity: str) -> Any:
+    """:meth:`RoomPresence.heard`; a plain room is read as it is."""
+    if isinstance(source, RoomPresence):
+        return source.heard(identity)
+    return source.remote_participants.get(identity)
+
+
+def stands_in(source: Any, identity: str) -> bool:
+    return isinstance(source, RoomPresence) and source.stands_in(identity)
