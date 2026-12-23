@@ -162,6 +162,7 @@ class Call:
             ai_session=None,
             block_session=lambda session: self.sup.block_session(session),
             unblock_session=lambda session: self.sup.unblock_session(session),
+            session_closed_early=lambda session: self.sup.session_closed_early(session),
         )
         self.wiring = wiring = close_wiring(
             supervisor_ref=self.ref,
@@ -189,7 +190,7 @@ class Call:
             on_start_failed=wiring.on_start_failed,
             on_start_gone=wiring.on_start_gone,
         )
-        starter = RecoveryStarter(
+        self.starter = starter = RecoveryStarter(
             factory=self.factory,
             trusted=_Trusted(),  # type: ignore[arg-type]
             context=RecoveryContext(now_ms=lambda: 0),

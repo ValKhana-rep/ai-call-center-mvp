@@ -54,10 +54,24 @@ class _Binder:
         return None
 
 
+class _LocalParticipant:
+    """Records the RPC methods the entrypoint registers on the agent's local participant."""
+
+    def __init__(self) -> None:
+        self.registered: list[str] = []
+
+    def register_rpc_method(self, method_name: str, handler: Any) -> Any:
+        self.registered.append(method_name)
+        return handler
+
+    def unregister_rpc_method(self, method: str) -> None:
+        self.registered.remove(method)
+
+
 class _Room:
     def __init__(self, name: str, events: list[str]) -> None:
         self.name = name
-        self.local_participant = object()
+        self.local_participant = _LocalParticipant()
         self.remote_participants: dict[str, Any] = {}
         self._events = events
 
@@ -89,7 +103,9 @@ class _Ctx:
 def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Replaces every outside dependency of the entrypoint with a recording fake."""
     events: list[str] = []
-    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[], supervisors=[])
+    built = SimpleNamespace(
+        events=events, clients=[], runtimes=[], factories=[], supervisors=[], start_errors=[]
+    )
 
     class FakeFrappe:
         def __init__(
@@ -122,6 +138,8 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             built.factories.append(self)
 
         async def start(self, seed: Any) -> Any:
+            if built.start_errors:
+                raise built.start_errors.pop(0)
             self.starts += 1
             events.append("factory.start")
             return SimpleNamespace(closed=False)
@@ -140,6 +158,12 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         def start_keepalive(self) -> None:
             events.append("keepalive")
+
+        def event(self, name: str, **fields: Any) -> str:
+            return name
+
+        async def submit(self, event: Any, **kwargs: Any) -> None:
+            events.append(f"submit:{event}")
 
         def attach_ai_session(self, session: Any) -> None:
             events.append("attach")
@@ -505,3 +529,22 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     guard._end_call("spend-ceiling")
     assert requested == [(cc.EVENT_SPEND_STOP, guard.stop_applies)]
     assert not answers  # each question went to this call's supervisor
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_the_caller_channel_is_registered_once_after_a_first_start_that_succeeded(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, first_fails: bool
+) -> None:
+    """S1-4c F2 with F1's rule: one registration of the caller's RPC methods per call, and none
+    when the first start failed (that call is ending)."""
+    from receptionist.caller_channel import RPC_METHODS
+
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    if first_fails:
+        probe.start_errors.append(RuntimeError("MARKER-start"))
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    for _ in range(3):
+        await asyncio.sleep(0)  # the failure is submitted from its own task
+    assert ctx.room.local_participant.registered == ([] if first_fails else list(RPC_METHODS))
+    assert (f"submit:{cc.EVENT_SESSION_FAILED}" in probe.events) is first_fails

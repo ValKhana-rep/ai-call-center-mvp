@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, llm
 from livekit.agents.voice.events import CloseEvent
 
+from receptionist.booking import BookingRecord
 from receptionist.session_policy import start_session
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,9 @@ def silence_failed_start(session: AgentSession[Any]) -> bool:
 
 
 async def close_failed_start(session: AgentSession[Any]) -> bool:
-    """Close what a start that raised left behind. True when all of it is gone.
+    """Close what a start that raised left behind, or a session that started and may not run
+    (:meth:`ModelSessionFactory.discard`, closed by the SDK's own ``aclose``). True when all of it
+    is gone.
 
     The one place that reads private names of the pinned livekit-agents 1.8.12 (a test fails when
     they change). ``AgentSession.start`` starts RoomIO, then the activity in its own task; when
@@ -60,19 +63,34 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
         logger.warning("failed start not closed (%s)", type(exc).__name__)
         return False
     half = START_CLEANUP_LIMIT_S / 2
+    close_main: Any = room_io.aclose if room_io is not None else None
+    if getattr(session, "_started", False) is True:
+        # The start finished: aclose() works, and closes the activity and RoomIO itself.
+        close_main, activities, forward = session.aclose, [], None
+
+    unpublished: set[str] = set()
+
+    async def unpublish() -> None:
+        # RoomIO's close never unpublishes.
+        publication = audio_output._publication if audio_output is not None else None
+        if publication is not None and publication.sid not in unpublished:
+            unpublished.add(publication.sid)
+            await room_io.room.local_participant.unpublish_track(publication.sid)
 
     async def close_room_io() -> None:
+        # P-332: a slow close is not cancelled. Our track comes down without it after half the
+        # limit, and again after it for a publication that appeared in between.
+        closing = asyncio.ensure_future(close_main())
         try:
-            await asyncio.wait_for(room_io.aclose(), half)
+            await asyncio.wait({closing}, timeout=half)
+            await unpublish()
         finally:
-            # Read after the close cancelled the publish: RoomIO's close never unpublishes.
-            publication = audio_output._publication if audio_output is not None else None
-            if publication is not None:
-                await room_io.room.local_participant.unpublish_track(publication.sid)
+            await closing
+            await unpublish()
 
     async def close_all() -> bool:
         parts = [activity.aclose() for activity in activities]
-        if room_io is not None:
+        if close_main is not None:
             parts.append(close_room_io())
         if forward is not None:
             forward.cancel()
@@ -114,19 +132,36 @@ class ModelSession:
         session: AgentSession[None],
         usage_sink: UsageSink,
         history_sink: HistorySink | None = None,
+        *,
+        agent: Any = None,  # a Receptionist (booking_record, S1-4c F2)
     ) -> None:
         self._session = session
         self._usage_sink = usage_sink
         self._history_sink = history_sink
+        self._agent: Any = agent
         self._closed = False
+        self._close_done = False
 
     @property
     def session(self) -> AgentSession[None]:
         return self._session
 
     @property
+    def agent(self) -> Any:
+        return self._agent
+
+    @property
     def closed(self) -> bool:
         return self._closed
+
+    def booking_record(self) -> BookingRecord:
+        """What this session's bookings may be (S1-4c F2). Until its close has succeeded the answer
+        is "unsettled": a close that raised or was cancelled leaves the outcome open."""
+        if not self._close_done:
+            return "unsettled"
+        if self._agent is None:
+            return "none"
+        return cast(BookingRecord, self._agent.booking_record())
 
     def silence(self) -> None:
         """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
@@ -155,6 +190,7 @@ class ModelSession:
         # snapshot would read as measured (S1-4c F1, review round 4). The supervisor records the
         # session's usage as missing.
         await self._session.aclose()
+        self._close_done = True  # only a close that finished (not raised, not cancelled)
         # After the close, before any later start can reset the collector.
         self._usage_sink(self._session.usage, self)
 
@@ -168,6 +204,7 @@ class ModelSessionFactory:
     call's close listener; it receives the closing AgentSession as its second argument, so the
     caller can tell which session closed (S1-4c F1).
     ``session_options`` are the ``AgentSession`` keyword arguments (empty for the realtime path).
+    Every started session is kept in ``started`` so the recovery seed can read their bookings.
     """
 
     def __init__(
@@ -197,6 +234,7 @@ class ModelSessionFactory:
         self._usage_sink = usage_sink
         self._history_sink = history_sink
         self.starts = 0
+        self.started: list[ModelSession] = []
 
     async def start(
         self,
@@ -213,13 +251,23 @@ class ModelSessionFactory:
             before_start(session)  # no await from here to the SDK start
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.
+        model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
         try:
             await start_session(session, agent, self._room, guest_identity=self._guest_identity)
         except BaseException:  # a raise, or the shutdown's cancel
+            # S1-4c F2: an action it sent cannot be ruled out. Its close never finishes, so its
+            # bookings read as "unsettled" for the rest of the call. F1's cleanup still runs.
+            self.started.append(model)
             await self._discard(session)
             raise
         self.starts += 1
-        return ModelSession(session, self._usage_sink, self._history_sink)
+        self.started.append(model)
+        return model
+
+    async def discard(self, model: ModelSession) -> None:
+        """A session that started but may not run (its spend guard could not be bound): the same
+        cleanup as a start that raised. Its usage is missing, and its bookings stay unsettled."""
+        await self._discard(model.session)
 
     async def _discard(self, session: AgentSession[None]) -> None:
         """A start that raised (round 6): silenced and recorded at once, then closed. The session
@@ -232,3 +280,11 @@ class ModelSessionFactory:
                 logger.warning("failed start not recorded (%s)", type(exc).__name__)
         if await close_failed_start(session) and self._on_start_gone is not None:
             self._on_start_gone(session)
+
+
+def worst_booking_record(records: Iterable[BookingRecord]) -> BookingRecord:
+    """The record of a call's sessions together: unsettled beats made beats none (S1-4c F2)."""
+    seen = set(records)
+    if "unsettled" in seen:
+        return "unsettled"
+    return "made" if "made" in seen else "none"

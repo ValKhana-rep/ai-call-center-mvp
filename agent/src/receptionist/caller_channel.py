@@ -78,6 +78,9 @@ _CHOICE_STATUS: Final[dict[str, str]] = {
     "declined": "declined",
     "expired": "confirmation_expired",
 }
+# The one status that concerns the call and not one AI session: the server's verification is the
+# call's, so a session that is no longer the adopted one may still say it (S1-4c F2).
+CALL_WIDE_STATUSES: Final[frozenset[str]] = frozenset({"verified"})
 
 Notify = Callable[[str], None]
 RpcHandler = Callable[[rtc.RpcInvocationData], Awaitable[str]]
@@ -162,20 +165,28 @@ def pin_when_linked(room: Any, pinned: Callable[[], str | None]) -> None:
 
 
 class CallerChannel:
-    """Routes the caller's RPC requests to the trusted runtime components. Never a model tool."""
+    """Routes the caller's RPC requests to the trusted runtime components. Never a model tool.
+
+    With no entry and no confirmation (no AI session is adopted, S1-4c F2) it answers as an empty
+    store does: nothing pending, ``no_challenge`` and ``superseded``, with no server call.
+    ``current`` tells whether this channel's AI session is still the adopted one: a status about a
+    code or a choice is not told to a session that is no longer the one that asked.
+    """
 
     def __init__(
         self,
-        entry: VerificationEntry,
-        confirmation: RuntimeConfirmation,
+        entry: VerificationEntry | None,
+        confirmation: RuntimeConfirmation | None,
         caller_identity: Callable[[], str | None],
         *,
         notify: Notify | None = None,
+        current: Callable[[], bool] | None = None,
     ) -> None:
         self._entry = entry
         self._confirmation = confirmation
         self._caller_identity = caller_identity
         self._notify = notify
+        self._current = current
         self._answering = asyncio.Lock()
 
     def register(self, participant: RpcRegistry) -> None:
@@ -215,8 +226,8 @@ class CallerChannel:
     def _state(self, payload: str) -> str:
         if _payload(payload, {}) is None:
             return _reply("invalid")
-        entry = self._entry.pending()
-        choice = self._confirmation.pending()
+        entry = None if self._entry is None else self._entry.pending()
+        choice = None if self._confirmation is None else self._confirmation.pending()
         return _reply(
             "ok",
             verification=None if entry is None else {"expires_at": entry.expires_at.isoformat()},
@@ -234,7 +245,7 @@ class CallerChannel:
         data = _payload(payload, {"code": str})
         if data is None or not 1 <= len(data["code"].strip()) <= CODE_MAX:
             return _reply("invalid")
-        result = await self._entry.submit(data["code"])
+        result = "no_challenge" if self._entry is None else await self._entry.submit(data["code"])
         self._tell(_CODE_STATUS.get(result))
         return _reply(result)
 
@@ -242,6 +253,8 @@ class CallerChannel:
         data = _payload(payload, {"ref": str, "approved": bool})
         if data is None or not 1 <= len(data["ref"]) <= ID_MAX:
             return _reply("invalid")
+        if self._confirmation is None:
+            return _reply("superseded")  # the empty store's answer, no server call
         async with self._answering:
             # One answer at a time: `before` must be read after any earlier answer has settled,
             # or two concurrent deliveries of one choice would both be announced.
@@ -254,8 +267,112 @@ class CallerChannel:
         return _reply(result)
 
     def _tell(self, status: str | None) -> None:
-        if status is not None and self._notify is not None:
-            self._notify(STATUS_INSTRUCTIONS[status])
+        if status is None or self._notify is None:
+            return
+        if status not in CALL_WIDE_STATUSES and not self._still_current():
+            return  # the session that asked is no longer the call's AI: it is not told
+        self._notify(STATUS_INSTRUCTIONS[status])
+
+    def _still_current(self) -> bool:
+        if self._current is None:
+            return True
+        try:
+            return self._current()
+        except Exception as exc:  # unknown: the status is not told
+            logger.warning("caller channel: current session unknown (%s)", type(exc).__name__)
+            return False
 
     def __repr__(self) -> str:
         return "CallerChannel()"
+
+
+class AdoptedAgent:
+    """The one lookup of the call's AI (S1-4c F2; PR G2 uses the same helper): the agent of the AI
+    session the supervisor has ADOPTED, or None while none is adopted (a session still starting, a
+    closed one, staff on the call, a hold, a recovery starting, the end).
+
+    ``session_of`` reads the supervisor's adopted session (its ``agent`` is the Receptionist).
+    """
+
+    def __init__(self, session_of: Callable[[], object | None]) -> None:
+        self._session_of = session_of
+
+    def agent(self) -> Any | None:
+        return getattr(self._session_of(), "agent", None)
+
+    def is_adopted(self, agent: object) -> bool:
+        """Whether ``agent`` is the adopted session's agent right now (read at the call). No agent
+        is never the adopted one, also while none is adopted."""
+        return agent is not None and self.agent() is agent
+
+
+class CallerRoute:
+    """The one registration of the caller's RPC methods for the whole call (S1-4c F2).
+
+    Each request looks up, once, the adopted agent (:class:`AdoptedAgent`). The request is answered
+    by that agent's channel, used to its end; a session that is not adopted never answers. Its
+    channel is created once per agent and keeps one answer lock, so answers to one proposal are
+    serialized across requests, whichever request they come from.
+    """
+
+    def __init__(
+        self,
+        adopted: AdoptedAgent,
+        caller_identity: Callable[[], str | None],
+        *,
+        notify: Notify | None = None,
+    ) -> None:
+        self._adopted = adopted
+        self._caller_identity = caller_identity
+        self._notify = notify
+        self._empty = CallerChannel(None, None, caller_identity)
+        self._last: tuple[Any, CallerChannel] | None = None
+
+    def register(self, participant: RpcRegistry) -> None:
+        for method in RPC_METHODS:
+            participant.register_rpc_method(method, self._rpc_handler(method))
+
+    def unregister(self, participant: RpcRegistry) -> None:
+        for method in RPC_METHODS:
+            participant.unregister_rpc_method(method)
+
+    def _rpc_handler(self, method: str) -> RpcHandler:
+        async def handler(data: rtc.RpcInvocationData) -> str:
+            return await self.handle(method, data.caller_identity, data.payload)
+
+        return handler
+
+    def _channel(self) -> CallerChannel:
+        agent = self._adopted.agent()  # the one lookup of this request
+        if agent is None:
+            return self._empty
+        last = self._last
+        if last is None or last[0] is not agent:
+            channel = CallerChannel(
+                agent.verification_entry,
+                agent.customer_confirmation,
+                self._caller_identity,
+                notify=self._notify,
+                current=lambda: self._is_adopted(agent),
+            )
+            last = (agent, channel)
+            self._last = last
+        return last[1]
+
+    def _is_adopted(self, agent: Any) -> bool:
+        try:
+            return self._adopted.is_adopted(agent)
+        except Exception:
+            return False
+
+    async def handle(self, method: str, caller_identity: str, payload: str) -> str:
+        """One RPC request, answered by the adopted session's channel. Never raises."""
+        try:
+            channel = self._channel()
+        except Exception as exc:  # the type only, as in CallerChannel.handle
+            logger.error("caller channel: %s failed (%s)", method, type(exc).__name__)
+            return _reply("failed")
+        return await channel.handle(method, caller_identity, payload)
+
+    def __repr__(self) -> str:
+        return "CallerRoute()"

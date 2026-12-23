@@ -795,3 +795,71 @@ async def test_aclose_closes_the_live_session_once() -> None:
     await sup.aclose()
     await sup.aclose()
     assert ports.log.count("session.close") == 1
+
+
+class TwoGatedPorts(FakePorts):
+    """Each recovery start waits on its own gate (S1-4c F2, P-327): the first one finishes after
+    its timeout, and the retry that the timeout starts waits on the second."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gates = [asyncio.Event(), asyncio.Event()]
+        self.starts: list[FakeSession] = []
+
+    async def start_ai_session(self) -> FakeSession:
+        self.log.append("start")
+        session = FakeSession(self.log)
+        self.starts.append(session)
+        if len(self.starts) <= len(self.gates):
+            await self.gates[len(self.starts) - 1].wait()
+        return session
+
+
+async def test_a_start_returning_just_after_its_timeout_never_leaves_the_call_without_an_ai() -> (
+    None
+):
+    """P-327, round 1 (B1): the start returns at 10 s + 1 ms and no timer callback has run. The
+    timeout runs inside the one submit that carries recovery.ready: it closes the session just
+    adopted, and the ready is then not dispatched (the claim is read again after the timers)."""
+    ports = TwoGatedPorts()
+    sup = _supervisor(ports)
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await settle()  # the first start waits on its gate
+    ports.now = 30 * SECOND + 10 * SECOND + 1
+    ports.gates[0].set()
+    await settle()
+    assert sup.machine.state == "ai_recovery"
+    assert "ai.recovered" not in ports.audits
+    assert sup.ai_session is None
+    ports.gates[1].set()  # the retry the timeout started finishes
+    await settle()
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert sup.ai_session is ports.starts[1]
+    assert ports.log.count("session.close") == 1
+
+
+async def test_a_ready_due_while_the_call_is_stopping_never_moves_the_call_on() -> None:
+    """P-327, round 1 (B2 claim): the session of a start is still adopted when the call starts to
+    stop. The claim also needs this to be the newest live recovery, so no ready is dispatched."""
+    ports = TwoGatedPorts()
+    stopping = {"on": False}
+    sup = CallSupervisor(
+        ports,
+        call_key=CALL_KEY,
+        guest_identity=GUEST,
+        settings=CallStateSettings.from_mapping({}),
+        stopping=lambda: stopping["on"],
+    )
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await settle()
+    async with sup._lock:  # the ready of the start waits behind this
+        ports.gates[0].set()
+        await settle()
+        stopping["on"] = True
+    await settle()
+    assert sup.machine.state == "ai_recovery"
+    assert "ai.recovered" not in ports.audits

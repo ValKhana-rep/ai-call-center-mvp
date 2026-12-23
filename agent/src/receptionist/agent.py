@@ -68,7 +68,9 @@ from receptionist.call_wiring import (
     spawn_tracked,
 )
 from receptionist.caller_channel import (
+    AdoptedAgent,
     CallerChannel,
+    CallerRoute,
     Notify,
     pin_first_identity,
     pin_when_linked,
@@ -106,7 +108,7 @@ from receptionist.handoff_endpoint import (
 from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
-from receptionist.model_session import ModelSessionFactory
+from receptionist.model_session import ModelSessionFactory, worst_booking_record
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
@@ -420,6 +422,14 @@ class Receptionist(Agent):
     def verification_entry(self) -> VerificationEntry | None:
         """The trusted keypad/form path for the caller's one-time code. Not a model tool."""
         return self._verification.entry
+
+    def booking_record(self) -> str:
+        """What this session's bookings may be (S1-4c F2, :data:`booking.BookingRecord`). A store
+        that cannot be read is "unsettled": the seed then says the booking may already be made."""
+        try:
+            return self._booking.store.record()
+        except Exception:
+            return "unsettled"
 
     def caller_channel(
         self, caller_identity: Callable[[], str | None], *, notify: Notify | None = None
@@ -1006,11 +1016,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             warm_tickets=warm,
             on_code=codes.add,
         )
-        if first:
-            first_agents.append(agent)
         return agent
-
-    first_agents: list[Receptionist] = []
 
     def capture_history(history: llm.ChatContext) -> None:
         recovery.capture(history)
@@ -1038,6 +1044,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_started=bind_guard,
         may_start=lambda: supervisor_ref.start_allowed(),
         ledger=usage_ledger,
+        # S1-4c F2 (case 14): read after the earlier sessions have closed.
+        booking=lambda: worst_booking_record(m.booking_record() for m in factory.started),
     )
 
     async def revoke_grants() -> None:
@@ -1155,15 +1163,25 @@ async def receptionist_session(ctx: JobContext) -> None:
         # T03 while connecting; with the caller already connected, row C15 (S1-4c F1).
         trigger.request_session_failed(first_session_lost(supervisor))
     else:
-        started = True
-        bind_guard(first)
-        supervisor.attach_ai_session(first)
+        try:
+            bind_guard(first)
+        except Exception as exc:
+            # No AI without its spend guard (S1-4c F2): closed, and as a first start that failed.
+            logger.warning("spend guard not bound (%s)", type(exc).__name__)
+            await factory.discard(first)
+            trigger.request_session_failed(first_session_lost(supervisor))
+        else:
+            started = True
+            supervisor.attach_ai_session(first)
 
+    # S1-4c F2: one registration for the whole call; each request reaches the adopted session only.
     # A call whose first start failed is ending: nothing is registered for it.
-    if started and first_agents:
-        channel = first_agents[0].caller_channel(lambda: binding.guest_identity, notify=notify)
-        if channel is not None:
-            channel.register(ctx.room.local_participant)
+    adopted = AdoptedAgent(lambda: supervisor_ref.ai_session)
+    if started:
+        route = CallerRoute(
+            adopted=adopted, caller_identity=lambda: binding.guest_identity, notify=notify
+        )
+        route.register(ctx.room.local_participant)
 
     # HANDOFF-01: opt-in browser human handoff. Without HANDOFF_ENDPOINT_ENABLED there is no
     # listener and nothing below runs. The runtime validates a staff member's grant, admits only

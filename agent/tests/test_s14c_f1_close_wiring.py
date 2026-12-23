@@ -49,6 +49,7 @@ class _Harness:
             else SimpleNamespace(session=current_session, closed=False)
         )
         self.supervisor_ref = SimpleNamespace(
+            session_closed_early=lambda _session: None,
             machine=SimpleNamespace(state=state),
             ai_session=self.current,
         )

@@ -56,7 +56,7 @@ S2-8 asserts the same at the browser level in the offline fake-LiveKit run: no `
 
 ## 5. Data channel
 
-- Guest: `can_publish_data=True`, used only for the three caller-channel RPCs (`receptionist.state`, `receptionist.verification.submit`, `receptionist.confirmation.answer`; `caller_channel.py`). The worker registers no other RPC method and no data or text-stream handler; `text_input=False` disables the SDK chat input. Every RPC checks that the caller identity is the mint-time guest identity and the room is this call's room.
+- Guest: `can_publish_data=True`, used only for the three caller-channel RPCs (`receptionist.state`, `receptionist.verification.submit`, `receptionist.confirmation.answer`; `caller_channel.py`). The three are registered once per call, after a first AI session start that succeeded (a failed first start ends the call, and nothing is registered); each request is answered by the adopted AI session only. The worker registers no other RPC method and no data or text-stream handler; `text_input=False` disables the SDK chat input. Every RPC checks that the caller identity is the mint-time guest identity and the room is this call's room.
 - Staff: `can_publish_data=False` in the token and in every permission update. Staff actions travel only as Frappe-signed capabilities over HTTPS ([hold-capability.md](hold-capability.md)).
 - Agent/supervisor: publishes room metadata through the server API, not over the data channel.
 
