@@ -283,7 +283,9 @@ def test_an_unclear_outcome_gives_line_8b_and_no_promise(outcome: str) -> None:
     assert c.result is cd.Result.NOT_SAVED
 
 
-@pytest.mark.parametrize("outcome", ["rate_limited", "internal_error", "unavailable"])
+# stage 2f: internal_error and unavailable left this list: a failure can leave the write, so they are
+# 8b (test_callback_stage2e)
+@pytest.mark.parametrize("outcome", ["rate_limited"])
 def test_a_retryable_refusal_with_nothing_sent_before_is_8a(outcome: str) -> None:
     c = _confirmed()
     c.begin_send()

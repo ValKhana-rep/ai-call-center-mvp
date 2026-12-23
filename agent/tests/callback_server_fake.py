@@ -19,7 +19,8 @@ order; once the plan is empty the answer is ``commit``. The entries:
 - ``in_progress``: 409 ``operation_in_progress`` (retryable); nothing stored.
 - ``refuse``: 403 ``policy_refused``. ``invalid``: 400 ``invalid_request``. ``conflict``: 409
   ``idempotency_conflict``. ``error``: 500 ``internal_error``. ``expired``: 401
-  ``session_expired``.
+  ``session_expired``. ``store_then_500``: the save is stored, then 500 ``internal_error`` (the
+  commit call itself raised). Stage 2f.
 - ``gate`` (both methods): waits for :attr:`CallbackSite.release`, then does what
   :attr:`CallbackSite.answer` (or ``escalate_answer``) says, so a test chooses the answer while the
   request is on its way. Stage 2e.
@@ -128,6 +129,9 @@ class CallbackSite:
             response = self._store(key, body)
             await self.release.wait()
             return response
+        if behaviour == "store_then_500":
+            self._store(key, body)
+            return _envelope(500, "failed", "internal_error", retryable=True)
         if behaviour in ERROR_ANSWERS:
             status, envelope, code, retryable = ERROR_ANSWERS[behaviour]
             return _envelope(status, envelope, code, retryable=retryable)

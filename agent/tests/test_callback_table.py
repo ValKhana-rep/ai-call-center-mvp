@@ -201,7 +201,7 @@ STOPS: Final = {
     "Stop_ver": End.VERIFIED,
     "Stop_end": End.CALL_END,
 }
-SAVE_ANSWERS: Final = ("Save_good", "Save_refused", "Save_unknown", "Save_late")
+SAVE_ANSWERS: Final = ("Save_good", "Save_refused", "Save_unknown", "Save_late", "Save_500")
 MESSAGE_ANSWERS: Final = ("Msg_good", "Msg_refused", "Msg_unknown", "Msg_late")
 EVENTS: Final = (
     "TurnStart",
@@ -405,6 +405,8 @@ def _sending_cells(*, second: bool, pause: bool, corrected: bool) -> Cells:
     cells["Save_refused"] = {**not_saved, "line": refused_line, "sends": (retried, 0)}
     cells["Save_unknown"] = {**not_saved, "line": "L8b", "sends": (2, 0)}
     cells["Save_late"] = {**not_saved, "line": "L8b", "sends": (1, 0) if pause else (retried, 0)}
+    # a 500 is a failure, not a refusal: the write can remain, on the first send too
+    cells["Save_500"] = {**not_saved, "line": "L8b", "sends": (retried, 0)}
     return cells
 
 
@@ -414,7 +416,7 @@ def _recovered_sending_cells() -> Cells:
     cells.update(_stops_closed(confirm=SENT, yes_after=SENT))
     done: dict[str, Any] = {"reply": "recovered", "later": None}
     cells["Save_good"] = {**done, "confirm": NO_OFFER, "yes_after": NO_OFFER}
-    for inp in ("Save_refused", "Save_unknown", "Save_late"):
+    for inp in ("Save_refused", "Save_unknown", "Save_late", "Save_500"):
         cells[inp] = {**done, "confirm": SENT, "yes_after": SENT}
     return cells
 
@@ -425,13 +427,18 @@ def _closed_cells(reply: str, confirm: str, **stopped: Any) -> Cells:
     return cells
 
 
-def _saved_cells(*, stopped: bool) -> Cells:
-    if stopped:
-        cells = _closed_cells(SENT, NO_OFFER)
-        return cells
+def _again(line: str = "no_promise") -> dict[str, Any]:
+    """The same values after a save: the saved answer, nothing new is sent."""
+    return {"reply": "saved", "line": line}
+
+
+def _saved_cells(*, stopped: bool, promised: str = "no_promise") -> Cells:
     cells = _closed_cells(SENT, NO_OFFER)
-    for inp in PROPOSALS:
-        cells[inp] = {"reply": "correction_offered", "line": "L9", "confirm": "message_left"}
+    cells["P_good"] = _again(promised)
+    if not stopped:
+        # line 9 only for a value that differs; an unusable name is not one
+        for inp in ("P_new", "P_num_bad"):
+            cells[inp] = {"reply": "correction_offered", "line": "L9", "confirm": "message_left"}
     return cells
 
 
@@ -439,12 +446,14 @@ def _line9_cells(confirm: str) -> Cells:
     cells = _calls(SENT, offer=GONE, confirm=confirm, decline="declined")
     cells["Decline"] = {"reply": "declined", "line": "L6", "confirm": DONE}
     cells.update(_stops_closed(confirm=DONE))
+    cells["P_good"] = _again()
     cells["Recovered"] = {"confirm": NO_OFFER}
     return cells
 
 
 def _message_cells(*, pause: bool) -> Cells:
     cells = _calls(SENT, offer=GONE, confirm=DONE)
+    cells["P_good"] = _again()
     for inp, name in (*((s, "stopped") for s in STOPS), ("Recovered", "recovered")):
         cells[inp] = {"later": (name, None), "sends": (1, 1)}
     done: dict[str, Any] = {"later": None}
@@ -577,6 +586,9 @@ def _rows() -> dict[str, Row]:
     saved_recovered_cells = _saved_cells(stopped=False)
     line9_recovered = _saved_cells(stopped=False)
     line9_declined = _closed_cells(SENT, DONE)
+    line9_declined["P_good"] = _again()
+    message_done = _closed_cells(SENT, DONE)
+    message_done["P_good"] = _again()
     line9_confirmable = _line9_cells("message_left")
     line9_confirmable["Confirm"] = {
         "reply": "message_left",
@@ -607,7 +619,7 @@ def _rows() -> dict[str, Row]:
         "sending_retry_pause": _sending_row(pause=True),
         "sending_second": _sending_row(second=True),
         "sending_lost_commit": _sending_row(second=True),
-        "saved": Row(_saved_base(NO_OFFER), _saved_cells(stopped=False)),
+        "saved": Row(_saved_base(NO_OFFER), _saved_cells(stopped=False, promised="L5")),
         "saved_stopped": Row(_saved_base(NO_OFFER), _saved_cells(stopped=True)),
         "saved_recovered": Row(_saved_base(NO_OFFER), saved_recovered_cells),
         "not_saved_refused": Row(_saved_base(SENT), _closed_cells(SENT, SENT)),
@@ -627,12 +639,31 @@ def _rows() -> dict[str, Row]:
             pending="message",
             pause=True,
         ),
-        "message_sent": Row(_saved_base(DONE, (1, 1)), _closed_cells(SENT, DONE)),
-        "message_not_left": Row(_saved_base(DONE, (1, 2)), _closed_cells(SENT, DONE)),
+        "message_sent": Row(_saved_base(DONE, (1, 1)), message_done),
+        "message_not_left": Row(_saved_base(DONE, (1, 2)), message_done),
     }
 
 
 ROWS: Final = _rows()
+# the rows in which this session was never given a name
+NOTHING_GIVEN: Final = frozenset(
+    {
+        "idle",
+        "stopped_before_offer",
+        "offered",
+        "offered_again",
+        "given_up",
+        "stopped_esc",
+        "stopped_urg",
+        "stopped_ver",
+        "stopped_end",
+        "recovered",
+        "sending_recovered",
+        "sending_corrected_recovered",
+        "saved_recovered",
+        "line9_recovered",
+    }
+)
 
 
 def test_the_table_is_complete() -> None:
@@ -841,7 +872,12 @@ async def _build(row: str, b: Built) -> None:
         raise AssertionError(f"no builder for {row}")
 
 
-_ANSWERS: Final = {"good": "commit", "refused": "refuse", "unknown": "timeout_before"}
+_ANSWERS: Final = {
+    "good": "commit",
+    "refused": "refuse",
+    "unknown": "timeout_before",
+    "500": "store_then_500",
+}
 
 
 async def _apply(b: Built, row: str, inp: str) -> str | None:
@@ -930,8 +966,12 @@ def _label(text: str | None) -> str | None:
         return "resend"
     if "not usable" in text:
         return "again_unchanged" if "unchanged" in text else "again"
-    if "as text" in text:
+    if "both values as text" in text:
         return "as_text"
+    if "as text" in text:
+        return "as_text_first"  # the other value was never given: it is not asked for
+    if text == cd.NO_PROMISE:
+        return "no_promise"
     return text
 
 
@@ -1006,6 +1046,8 @@ async def _observe(row: str, inp: str) -> Exp:
 def _expected(row: str, inp: str) -> Exp:
     spec = ROWS[row]
     changes = spec.cells.get(inp, {})
+    if inp == "P_type" and row in NOTHING_GIVEN:
+        changes = {**changes, "line": "as_text_first"}
     exp = replace(spec.base, **changes)
     if exp.after is None:
         exp = replace(exp, after=exp.window)
