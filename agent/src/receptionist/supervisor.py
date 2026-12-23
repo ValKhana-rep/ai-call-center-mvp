@@ -378,16 +378,13 @@ class CallSupervisor:
     ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
-        is false the input is dropped (nothing changes); when it is true the input is stamped then,
-        so an input processed in between cannot make it late (``time_backwards``)."""
+        is false the input is dropped (nothing changes). An input keeps the time it arrived with:
+        the clamp to the machine's own now is made in :meth:`_dispatch`, for every input."""
         async with self._lock:
             if self._closed:  # shut down: no input changes the call or starts anything
                 return None
-            if when is not None:
-                if not when():
-                    return None
-                if event is not None:
-                    event = replace(event, at_ms=self._ports.now_ms())
+            if when is not None and not when():
+                return None
             now = event.at_ms if event is not None else self._ports.now_ms()
             await self._advance_timers(now)
             result: Transition | Refused | None = None
@@ -445,7 +442,15 @@ class CallSupervisor:
         on_commit: Callable[[tuple[int, str | None]], None] | None = None,
     ) -> Transition | Refused:
         before = self._machine.state
+        if not event.name.startswith(cc.TIMER_EVENT_PREFIX):
+            # The one clamp for every input (round 4): an input that waited keeps its arrival time,
+            # but never an earlier time than the machine's own now. Timers keep their deadline.
+            event = replace(event, at_ms=max(event.at_ms, self._machine.ctx.now))
         result = self._machine.step(event)
+        if isinstance(result, Refused) and result.reason == "time_backwards":
+            # Not possible for an input of the supervisor after the clamp: loud, never silent.
+            logger.warning("input refused as time_backwards (%s)", event.name)
+            self._ports.audit("event.time_backwards")
         if on_commit is not None:  # the commit: the answer is handed over before any effect runs
             on_commit(_reply_of(result))
         if isinstance(result, Refused):
@@ -948,6 +953,7 @@ class CallSupervisor:
         call's own step (:meth:`capability_input`), and this returns its answer. ``code`` is None
         on success. A refusal here changes nothing in the call."""
         claim = claim if claim is not None else StepClaim()
+        arrived = self._ports.now_ms()  # the press keeps its arrival time (round 4, rule 1)
         if self._closed:  # the call has ended (shut down): E02 answers every capability first
             return _answer(claim, ARRIVAL_REPLY["call_ended"])
         try:
@@ -965,7 +971,9 @@ class CallSupervisor:
             return _answer(claim, ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE))
         except Exception:  # an arrival failure is not applied; the route is answered now
             return _answer(claim, UNAVAILABLE)
-        step = self._spawn(self.capability_input(claims, live_of=live_of, claim=claim))
+        step = self._spawn(
+            self.capability_input(claims, live_of=live_of, claim=claim, arrived_ms=arrived)
+        )
         try:
             answer: tuple[int, str | None] = await step
             return answer
@@ -983,6 +991,7 @@ class CallSupervisor:
         *,
         live_of: Callable[[], CapabilityAdmission | None],
         claim: StepClaim | None = None,
+        arrived_ms: int | None = None,
     ) -> tuple[int, str | None]:
         """The queued step of a verified capability, under the same lock as every transition: the
         consume-time recheck (HC section 4, checks 0-5), then the state table. The recheck reads the
@@ -996,7 +1005,10 @@ class CallSupervisor:
         claim = claim if claim is not None else StepClaim()
         try:
             async with self._lock:
-                return await self._claimed_step(claims, live_of=live_of, claim=claim)
+                arrived = self._ports.now_ms() if arrived_ms is None else arrived_ms
+                return await self._claimed_step(
+                    claims, live_of=live_of, claim=claim, arrived_ms=arrived
+                )
         except BaseException as exc:
             # Cancelled while it waited behind the lock (the shutdown): the call has ended, so the
             # answer is call_ended. Any other exception, or a cancel after the start, is not
@@ -1011,11 +1023,14 @@ class CallSupervisor:
         *,
         live_of: Callable[[], CapabilityAdmission | None],
         claim: StepClaim,
+        arrived_ms: int,
     ) -> tuple[int, str | None]:
-        """The step under the lock (see :meth:`capability_input`)."""
+        """The step under the lock (see :meth:`capability_input`). The timers run up to the press's
+        arrival, not the lock: a timer that fell due after the press arrived waits for it (the
+        press arrived in time), and its validity checks are made at consume time, on the wall clock."""
         if self._closed:  # shut down while this input waited: E02, and nothing else runs
             return _answer(claim, ARRIVAL_REPLY["call_ended"])
-        await self._advance_timers(self._ports.now_ms())
+        await self._advance_timers(arrived_ms)
         if self._closed:  # a shutdown landed during the advance: checked again, after it
             return _answer(claim, ARRIVAL_REPLY["call_ended"])
         if not claim.start():  # the route's wait ended first, or the deadline is past
@@ -1038,7 +1053,7 @@ class CallSupervisor:
                 return _answer(claim, ARRIVAL_REPLY["replayed"])
             tag = CONSUME_CLAIMS.get(refusal.reason, "stale")
         result = await self._dispatch(
-            self._event(f"cap.{claims.action}", epoch=epoch, claims=tag),
+            replace(self._event(f"cap.{claims.action}", epoch=epoch, claims=tag), at_ms=arrived_ms),
             on_commit=claim.settle,
         )
         self._rearm()
