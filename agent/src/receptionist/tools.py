@@ -319,7 +319,17 @@ class EscalationGate(Protocol):
 
     async def capped(self) -> None: ...
 
-    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> None: ...
+    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> str | None:
+        """A committed warm transfer. Returns the guidance the tool result must carry instead of
+        its own (the line the caller hears next), or ``None``."""
+        ...
+
+
+def with_guidance(result: str, message: str) -> str:
+    """The tool result ``result`` with ``message`` as its guidance to the model."""
+    shown: dict[str, Any] = json.loads(result)
+    shown["message"] = message
+    return dump_tool_result(shown)
 
 
 def _escalation_data(data: dict[str, Any]) -> dict[str, Any] | None:

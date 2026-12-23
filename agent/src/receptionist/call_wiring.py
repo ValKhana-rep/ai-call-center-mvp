@@ -23,6 +23,7 @@ from receptionist.call_events import CALL_ENDED_EVENT, CallEventRecorder
 from receptionist.call_state import CallStateMachine, Event, Refused, Transition
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.room_adapter import EffectHandler
+from receptionist.say_lines import LineSpeaker
 from receptionist.supervisor import FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS
 
 logger = logging.getLogger("receptionist.call_wiring")
@@ -286,10 +287,19 @@ def make_callback_promise(
 class SupervisorEscalationGate:
     """The live-escalation gate over the call supervisor and the room ports (S1-4b)."""
 
-    def __init__(self, supervisor: Any, ports: Any, escalations: EscalationMap) -> None:
+    def __init__(
+        self,
+        supervisor: Any,
+        ports: Any,
+        escalations: EscalationMap,
+        lines: LineSpeaker | None = None,
+    ) -> None:
         self._supervisor = supervisor
         self._ports = ports
         self._escalations = escalations
+        # The speaker of the machine's lines: a line asked for by the escalation (T10, T11) goes
+        # into the tool result, because the tool call is still open then.
+        self._lines = lines
         # P-155: one lock per call (this gate is built once per call, not per model session).
         self._warm_lock = asyncio.Lock()
 
@@ -310,18 +320,26 @@ class SupervisorEscalationGate:
     async def capped(self) -> None:
         await self._supervisor.escalate(live=True, recipients=None)
 
-    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> None:
+    async def escalated(self, ticket_id: str, n: int | None, recipients: int | None) -> str | None:
         """A committed warm transfer. Its entry is recorded before the machine sees the escalation,
         because the machine's T10 effect activates the entry. Without a valid ``n`` nothing is
-        recorded, and the activation audits ``call_live.no_escalation``."""
+        recorded, and the activation audits ``call_live.no_escalation``. Returns the words the tool
+        result must carry (the line of T10 or T11), or ``None``: the machine took no escalation, or
+        its line is spoken another way."""
         if n is not None:
             self._escalations.record(ticket_id, n)
         else:
             # The latest entry is not this escalation: T10 must not activate the earlier one.
             self._escalations.forget_current()
-        result = await self._supervisor.escalate(live=True, recipients=recipients)
+        step = self._supervisor.escalate(live=True, recipients=recipients)
+        words: str | None = None
+        if self._lines is None:
+            result = await step
+        else:
+            result, words = await self._lines.in_tool(step)
         if isinstance(result, Refused):
             self._ports.audit("escalation.not_live")
+        return words
 
 
 def build_first_seed(wren_block: str) -> llm.ChatContext | None:

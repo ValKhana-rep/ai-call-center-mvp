@@ -509,6 +509,7 @@ class Receptionist(Agent):
         """One ``ticket.escalate`` through the tool logic, then the gate's update for a committed
         warm transfer. The caller holds the gate's warm lock for a warm transfer."""
         committed: list[tuple[str, int | None, int | None]] = []
+        words: str | None = None
         result = await tools.escalate(
             self._frappe,
             self._keys,
@@ -524,11 +525,11 @@ class Receptionist(Agent):
         )
         if committed and self._gate is not None:
             try:
-                await self._gate.escalated(*committed[0])
+                words = await self._gate.escalated(*committed[0])
             except Exception as exc:  # the tool result is returned unchanged
                 logger.warning("escalation gate not updated (%s)", type(exc).__name__)
         self._note_escalation(str(request_type), summary)
-        return result
+        return result if words is None else tools.with_guidance(result, words)
 
     async def _escalate_without_handoff(
         self,
@@ -1105,7 +1106,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     supervisor_ref.set(supervisor)
     supervisor.arm_timers()  # the connect timeout runs from the start, not from the first input
-    gate = SupervisorEscalationGate(supervisor, ports, escalations)
+    gate = SupervisorEscalationGate(supervisor, ports, escalations, lines=speaker)
     shutdown = CallShutdown(
         supervisor=supervisor,
         usage_ledger=usage_ledger,

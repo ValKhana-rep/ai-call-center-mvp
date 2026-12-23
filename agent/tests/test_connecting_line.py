@@ -201,8 +201,7 @@ def build_gate(
     supervisor: CallSupervisor, ports: ClockPorts, speaker: LineSpeaker
 ) -> SupervisorEscalationGate:
     """The gate as the entrypoint builds it."""
-    del speaker
-    return SupervisorEscalationGate(supervisor, ports, EscalationMap())
+    return SupervisorEscalationGate(supervisor, ports, EscalationMap(), lines=speaker)
 
 
 class Call:
