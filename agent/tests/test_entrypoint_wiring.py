@@ -15,7 +15,9 @@ import pytest
 from receptionist import agent, call_wiring
 from receptionist.call_binding import CallBinding
 from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
+from receptionist.call_wiring import close_wiring
 from receptionist.config import ConfigError
+from receptionist.handoff import ConversationHold
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
 from receptionist.usage import CallUsageLedger, UsageAggregate
@@ -414,7 +416,7 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
     built: list[Any] = []
     seen: list[dict[str, Any]] = []
-    real_close_wiring = agent.close_wiring
+    real_close_wiring = close_wiring
 
     def recording_close_wiring(**kwargs: Any) -> Any:
         seen.append(kwargs)
@@ -424,7 +426,7 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
 
     monkeypatch.setattr(agent, "close_wiring", recording_close_wiring)
     holds: list[dict[str, Any]] = []
-    real_hold = agent.ConversationHold
+    real_hold = ConversationHold
 
     class RecordingHold(real_hold):  # type: ignore[valid-type,misc]
         def __init__(self, session: Any, **kwargs: Any) -> None:

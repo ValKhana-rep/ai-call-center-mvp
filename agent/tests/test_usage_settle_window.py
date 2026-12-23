@@ -15,13 +15,13 @@ import pytest
 from livekit.agents.metrics import AgentSessionUsage
 
 from receptionist import call_contract as cc
-from receptionist.call_state import CallStateSettings, Event
+from receptionist.call_state import CallStateSettings
 from receptionist.call_wiring import close_wiring
 from receptionist.model_session import ModelSession
 from receptionist.spend import CallSpendGuard
 from receptionist.supervisor import CallSupervisor
 from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
-from tests.test_s14c_f1_endings import Model, LogSession, Ports, reach
+from tests.test_s14c_f1_endings import LogSession, Model, Ports, reach
 from tests.test_spend_guard import Timers, spend_settings
 from tests.test_supervisor import CALL_KEY, GUEST
 from tests.test_usage_aggregate import VOICE, _llm
@@ -80,7 +80,7 @@ class _Call:
         self.ledger = CallUsageLedger(
             CallUsage(VOICE, clock=lambda: 0.0, room="room-1", guard=self.guard)
         )
-        self.binder = _Binder()
+        self.binder: Any = _Binder()
         self.ref = SimpleNamespace(machine=None, ai_session=None)
         wiring = close_wiring(
             supervisor_ref=self.ref,
@@ -148,6 +148,7 @@ async def _until(predicate: Any, timeout: float = 2.0) -> None:
 
 def _settled(call: _Call) -> UsageAggregate:
     (aggregate,) = call.binder.settled  # settled exactly once
+    assert isinstance(aggregate, UsageAggregate)
     return aggregate
 
 
@@ -211,7 +212,9 @@ async def test_a_shutdown_settling_between_the_windows_is_unmeasured_and_charged
     assert call.charged == pytest.approx(reserve)
 
 
-async def test_a_close_finishing_between_the_windows_is_measured_with_no_unfinished_charge() -> None:
+async def test_a_close_finishing_between_the_windows_is_measured_with_no_unfinished_charge() -> (
+    None
+):
     release = asyncio.Event()
     call = _Call(release=release)
     await call.start("ai_active")

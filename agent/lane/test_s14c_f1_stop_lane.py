@@ -61,6 +61,8 @@ STOP_CHECKS = (
     "stop.transcript_stored",
     "stop.session_ended",
 )
+
+
 def collapse_repeats(names: Iterable[str]) -> tuple[str, ...]:
     """The order of the writes with a write retried in a row counted once (review round 3, item 5).
     Only consecutive repeats collapse: any other order still differs from the expected one."""

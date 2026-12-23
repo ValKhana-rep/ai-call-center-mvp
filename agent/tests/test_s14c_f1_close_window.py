@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from typing import Any
 
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateSettings
