@@ -52,8 +52,8 @@ CLOCK_MAX_MS = 3_600_000
 #
 # S1-4c F1 review round 2 (P4): the close runs under the supervisor's lock, so a guest hang-up, a
 # transfer and the timers wait for it. The state machine waits at most AI_SILENCE_AFTER_MS (3 s,
-# which covers the 2 s transcript wait; the output stays on until then, because the C14 goodbye is
-# still playing when the close starts, L-66); past that
+# which covers the 2 s transcript wait; the output stays on until then, so a line the AI is still
+# saying is heard; the C14 goodbye is never spoken, L-66); past that
 # the input and output are silenced and the state machine goes on while the close runs in its
 # tracked task. Only a close still open after AI_CLOSE_LIMIT_MS (8 s in total) counts as missing.
 # Not a live measurement.
@@ -561,6 +561,9 @@ class CallSupervisor:
         # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
 
     def _start_finalization(self, rest: tuple[str, ...]) -> None:
+        if self._closed:  # no finalizer starts after the shutdown (P-324); CallShutdown settles
+            self._ports.audit("finalization.not_started")
+            return
         deadline = self._ports.now_ms() + self._machine.settings.finalize_window_ms
         self._finalizer = self._spawn(self._finalize(rest, deadline))
 
@@ -666,8 +669,9 @@ class CallSupervisor:
 
     async def _close_bounded(self, session: AISession, *, silence_now: bool = False) -> None:
         """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
-        inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
-        is heard there. Past the window the session is silenced
+        inside the silence window, with its output on: a line still playing (for example a
+        recovery line) is heard there; the C14 goodbye is never spoken (L-66). Past the window the
+        session is silenced
         (input and output off; a failed silencing keeps its rule: no second AI session may start
         while it is open) and the state machine goes on; the close runs on in a tracked task. A
         close still open at the limit counts as missing (its usage is charged once by the worker's
@@ -1027,7 +1031,7 @@ class CallSupervisor:
     ) -> tuple[int, str | None]:
         """The step under the lock (see :meth:`capability_input`). The timers run up to the press's
         arrival, not the lock: a timer that fell due after the press arrived waits for it (the
-        press arrived in time), and its validity checks are made at consume time, on the wall clock."""
+        press arrived in time). Its validity checks are made at consume time, on the wall clock."""
         if self._closed:  # shut down while this input waited: E02, and nothing else runs
             return _answer(claim, ARRIVAL_REPLY["call_ended"])
         await self._advance_timers(arrived_ms)
@@ -1108,8 +1112,12 @@ class CallSupervisor:
             self._ports.audit("metadata.flush_timeout")
             return False
         except asyncio.CancelledError:
-            if task.cancelled():
-                return False  # the write was cancelled at shutdown: not confirmed
+            # The caller's own cancel (a shutdown that cancelled this step or finalizer) must go on
+            # as a cancel. Only the metadata write being cancelled first is "not confirmed" (P-324).
+            current = asyncio.current_task()
+            own = current is not None and current.cancelling() > 0
+            if task.cancelled() and not own:
+                return False
             raise
         return True
 

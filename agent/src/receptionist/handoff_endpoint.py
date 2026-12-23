@@ -107,7 +107,9 @@ START_TIMEOUT: Final = 5.0
 # call-token.error.schema.json); nothing else is ever echoed.
 CALL_ACTION_ROUTE: Final = "/handoff/call-action"
 CALL_ACTION_BODY_MAX: Final = 4096  # bytes
-CALL_ACTION_TIMEOUT: Final = 5.0  # the call's own step; a late step still applies at most once
+CALL_ACTION_TIMEOUT: Final = (
+    5.0  # the wait for the call's answer; a step that starts after it applies nothing
+)
 # The longest the route waits for the answer once the step has started. From the claim to the
 # commit the step has no await, so a live call answers within milliseconds; this limit is only for
 # a call whose loop stopped after the claim. It is short, but well above any scheduling delay.
