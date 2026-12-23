@@ -14,7 +14,7 @@ Nothing in this pack certifies that a particular CLI, model endpoint, Frappe app
 
 | ID | Decision |
 |---|---|
-| D1 | Product host = the product host, prepared later. Deployment and hardware-dependent tests are deferred until the owner confirms the workstation is ready. Never host the product on AWS VMs. **Amended 2026-12-02:** the product host is the product host, which is the "product host" (an Linux product host with Docker at the private site; not AWS, not the T3 development VM); owner-confirmed 2026-12-02 that product host and product host are the same machine. Never AWS. |
+| D1 | Product host = the product host, prepared later. Deployment follows AGENTS.md: Preview, then Demo, on the product host. Never host the product on AWS VMs. **Amended 2026-12-02:** the product host is the product host, which is the "product host" (an Linux product host with Docker at the private site; not AWS, not the T3 development VM); owner-confirmed 2026-12-02 that product host and product host are the same machine. Never AWS. |
 | D2 | Retire `src/gateway` (Phase 0 code kept in history); PRs #8, #9, #10 closed unmerged. |
 | D3 | WhatsApp deferred. |
 | D4 | Voice: Gemini 3.8 Live is the approved primary voice model (planned, delivered by the Gemini + agent handoff integration PR); LiveKit Inference STT/TTS (LiveKit Cloud Build tier) is the fallback. Amended 2026-12-02; see document 02 "Inference configuration". |
@@ -63,7 +63,7 @@ Nothing in this pack certifies that a particular CLI, model endpoint, Frappe app
 
 1. Read `docs/14_ARCHITECTURE_CORRECTION_v1.3.md`, then `docs/00_PROJECT_CHARTER.md`, `docs/01_PRODUCT_REQUIREMENTS.md` and `docs/09_ARCHITECTURE_DECISIONS.md`.
 2. Phase 0 (GATE-00 → DOC-01 → APP-01 → APP-02 + gate tests) is complete; its record stays in the implementation backlog (not included in this export).
-3. Execute milestone **M1′ = ARCH-01 → FND-01 → WF-02 → FND-02** (document 06). Product hosting and hardware-dependent steps wait for the owner's confirmation that the product host (the "product host") is ready.
+3. Milestone **M1′ = ARCH-01 → FND-01 → WF-02 → FND-02** (document 06). Work and hosting are governed by AGENTS.md (Preview, then Demo, on the product host), not by this list.
 4. Then execute the rest of the v1.3 roadmap in dependency order, **one reviewable slice per PR**.
 5. Enforce `docs/07_PR_WORKFLOW_AND_RELEASE_GATES.md` for every PR.
 6. Run the complete demo in `docs/08_DEMO_RUNBOOK.md` only when all prerequisite features pass.

@@ -14,8 +14,9 @@ Status: **partly driven**. Test: `agent/lane/test_s14c_f1_stop_lane.py`
 
 ## Still fake
 
-- The supervisor ports are stubs: no room, no participant removal, no LiveKit, no audio. The floor and the
-  lifecycle are no-ops.
+- The supervisor's non-database ports are stubs: no room, no participant removal, no LiveKit, no audio. The
+  floor and the lifecycle are no-ops. The `frappe.*` effects are not stubs: they go to the worker's real
+  handlers and to the real site.
 - The stop is injected by the test, not a real spend.
 - The clock and the sleeps are real. The scenario has a 60-second window (`STOP_WINDOW_S`).
 - The normal suite runs the same scenario against a contract fake

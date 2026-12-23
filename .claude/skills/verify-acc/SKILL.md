@@ -1,6 +1,6 @@
 ---
 name: verify-acc
-description: Run or debug the ACC verification lane (acc-lane: AH-04 booking, staff handoff, recovery and guard stop on a fresh Frappe site); use when a lane run fails or to reproduce it
+description: Run or debug the ACC verification lane (acc-lane, covering the AH-04 booking, staff handoff, recovery and guard stop on a fresh Frappe site); use when a lane run fails or to reproduce it
 ---
 
 # verify-acc
@@ -13,7 +13,9 @@ advisory job `lane-evidence`) and in `agent/lane/` (`test_ah04_lane.py`, `test_h
 Scope: lane-owned checks only. The full `ah-check` (`scripts/acceptance/`) is not wired in, and the
 dining request ticket (`request_table`) is not driven. A docs-only change gets a recorded no-op PASS
 (see Launch). Per-feature status is in `features/README.md`. Check counts go stale, so this file names
-the tuples in the code that hold them (`REQUIRED_CHECKS`) instead of counting them here.
+the tuples in the code that hold them instead of counting them here: `REQUIRED_CHECKS` (AH-04 in
+`test_ah04_lane.py`; handoff and unanswered recovery in their own modules), `STOP_CHECKS` (guard stop) and
+`CLEARED_CHECKS` (staff-left reset).
 
 ## Launch
 
@@ -57,7 +59,8 @@ the tuples in the code that hold them (`REQUIRED_CHECKS`) instead of counting th
     site config `ai_call_center_call_action_key_file`. The lane test writes a key into it at run time. The
     worker's reader refuses a file with any group or other bits, or a key shorter than 32 bytes.
   - Environment handed to the test: `ACC_LANE_FRAPPE_URL` (`http://test_site.localhost:8000`),
-    `ACC_LANE_CREDS_FILE`, `ACC_LANE_CALL_ACTION_KEY_FILE` (the flag the staff capability step needs) and
+    `ACC_LANE_CREDS_FILE`, `ACC_LANE_CALL_ACTION_KEY_FILE` (the path of the key file, read by the staff
+    capability step; the flag it depends on is `call_hold_recovery_enabled` above) and
     `ACC_LANE_VERDICT_PATH` (`RUNNER_TEMP/lane-verdict.json`).
 - Start: `gunicorn` on the loopback address, port 8000, 2 workers, `frappe.app:application`, run from
   the bench `sites` folder. Its PID is saved to `RUNNER_TEMP/gunicorn.pid`. Its log is in
@@ -161,17 +164,20 @@ submitted by the test. The supervisor's own finalization runs the end writes. Th
 they ran in (names only, consecutive repeats counted once) and compares it with `STOP_ORDER`. It then checks
 that the escalation is marked and cleared, the call log ends, the transcript is stored, and the session ends.
 
-Still fake: the supervisor ports are stubs (no room, no participant removal, no LiveKit, no audio, the floor
-and lifecycle are no-ops). The stop is injected by the test, not a real spend. The clock and the sleeps are
-real, and the scenario has a 60-second window (`STOP_WINDOW_S`). The normal suite runs the same scenario
-against a contract fake (`agent/tests/test_s14c_f1_stop_lane_fake.py`), so the order check runs there too.
+Still fake: the supervisor's non-database ports are stubs (no room, no participant removal, no LiveKit, no
+audio; the floor and lifecycle are no-ops). The `frappe.*` effects are not stubs: they go to the worker's
+real handlers and to the real site. The stop is injected by the test, not a real spend.
+The clock and the sleeps are real, and the scenario has a 60-second window (`STOP_WINDOW_S`). The normal
+suite runs the same scenario against a contract fake (`agent/tests/test_s14c_f1_stop_lane_fake.py`), so the
+order check runs there too. Required ids: `STOP_CHECKS`.
 
 ## Verdict and evidence
 
 - Only the AH-04 test writes `lane-verdict.json`: schema `acc-lane-verdict/1`, scenario `AH-04-lane`,
   `verdict` (PASS or FAIL), `first_failure`, `checks` (sorted by `id`, each with `ok`, `expected` and
   `observed`) and the reserved `exit_map` (0 PASS; 1, 4, 5, 6 FAIL). It has no timestamps and no record
-  names, and is written with sorted keys. The test writes it from a `finally` block.
+  names, and is written with sorted keys. The test writes it from a `finally` block, and only when
+  `ACC_LANE_VERDICT_PATH` is set.
 - PASS needs every id in AH-04 `REQUIRED_CHECKS` present and ok, and no failed check. Missing checks with no
   recorded failure give `first_failure: incomplete`. `LaneEnvError` becomes the check `env`. Any other
   exception becomes `scenario` with the exception class name as `observed`.
@@ -184,6 +190,11 @@ against a contract fake (`agent/tests/test_s14c_f1_stop_lane_fake.py`), so the o
 - For same-repository PRs, `lane-evidence` posts the advisory commit status `acc-lane/evidence` on the head
   SHA (`ERROR` when the lane is cancelled or skipped) and updates one comment with verdict, digest, checks
   and the latest 50 history rows. No artifact is uploaded.
+- An evidence PASS needs the whole acc-lane job to succeed, not only the AH-04 verdict. The comment and the
+  summary list only the AH-04 checks. A failure in another group therefore shows as FAIL with
+  `First failure: none`: read the pytest output of the `Run the AH-04 lane` step to find it.
+- To debug a failure, read the failed check in the verdict and the step summary table first, then the test
+  code for that step. Use the local tests under `agent/tests/` only as a reference for the scripted calls.
 
 ## Cleanup
 

@@ -1,6 +1,7 @@
 ## Summary
 
 - Related issue or slice:
+- Acceptance criteria, and edge paths covered (test names):
 - What this PR changes:
 - Explicitly out of scope:
 - [ ] No secrets, credentials or real data; synthetic data only.
@@ -30,5 +31,5 @@
 
 ## Clearances needed
 
-- SOL CLEAR #<n> at <full sha>, when the project profile names a sensitive area:
+- SOL CLEAR #<n> at <full sha>, when the change touches a sensitive area or a security file:
 - FULL STOP OK #<n> at <full sha>, when the project profile names a Full Stop path:

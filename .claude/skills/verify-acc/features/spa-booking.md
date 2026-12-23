@@ -55,6 +55,7 @@ The ids below are the verdict check ids, as the test asserts them. The complete 
 | `call_log.replay_no_second_comment` | The replayed end adds no second comment to the TP Call Log. |
 | `call_log.log_call_refused` | A `log_call` after the start answers `rejected` with `policy_refused`. |
 | `call_log.ticket_refused` | An end with an unknown ticket answers `rejected` with `policy_refused` (second call). |
+| `call_log.end_replay` | The replayed end answers committed. Recorded, but not in `REQUIRED_CHECKS`; a not-ok value still fails the run. |
 | `call_log.ticket_retry_committed` | The same end key without the ticket commits, and the TP Call Log is `Completed`. |
 | `crm_call_log.count` | Exactly one CRM Call Log named `AI-CRM-CALL-<AI Session name>` exists. |
 | `crm_call_log.placeholders` | Its `from` and `to` are both `0` (no real number). |
