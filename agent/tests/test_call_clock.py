@@ -186,12 +186,9 @@ async def test_a_join_that_arrived_just_before_the_deadline_wins_even_when_proce
 
 # --- through the entrypoint: the real supervisor, adapter and timers ----------------------------
 
-# The audit names agent/src emits on a failure path: a failed or unhandled effect, a write that
-# failed, was retried or was lost, a finalization that did not start, a failed observer, a failed
-# metadata write, a failed or timed-out LiveKit call (delete, removal, unpublish), a failed or
-# silenced AI session close or silence, and a timer dropped as refused. A failure is logged and
-# audited, and the call goes on, so only these names show it. They are the names of failures only;
-# the normal endings these tests run emit none of them (the assertions check it).
+# The failure audits of agent/src: each one names a failure (a failed, unhandled or timed-out
+# effect, write, call or close, a lost or dropped step, a failed observer, a second settlement).
+# None of them is emitted by the endings these tests run; the first look below checks that.
 FAULT_AUDITS = (
     "effect.failed",
     "effect.unhandled",
@@ -200,12 +197,19 @@ FAULT_AUDITS = (
     "finalization.not_started",
     "lifecycle.failed",
     "metadata.write_failed",
+    "metadata.flush_timeout",
     "lk.delete_failed",
     "lk.remove_failed",
     "lk.unpublish_timeout",
     "ai.close_failed",
+    "ai.close_timeout",
     "ai.silence_failed",
+    "keepalive.failed",
     "timer.dropped",
+    "call_log.start_lost",
+    "call_log.end_lost",
+    "call_log.evidence_failed",
+    "ledger.settle_duplicate",
 )
 
 
@@ -340,7 +344,7 @@ async def _let_the_job_end(call: _Entry) -> None:
     await asyncio.sleep(0.1)
 
 
-def _assert_one_settlement_and_one_room_deletion(call: _Entry) -> None:
+def _assert_once(call: _Entry) -> None:
     assert [rid for rid, _ in call.binder.settled] == ["res-1"]  # the reservation is settled once
     assert call.deleted == [CALL_KEY]  # this call's room is deleted once
     assert [name for name in call.audits if name in FAULT_AUDITS] == []  # no failure audit
@@ -362,8 +366,13 @@ async def test_nobody_joins_and_the_call_ends_by_itself(
     assert call.ends == ["T02"] and call.sup.machine.ctx.end_reason == "no_show"
     assert call.session_ends == int(started)  # end_session only for a started session
     assert call.ctx.shutdown_reasons == ["call ended"]
+    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown
+    # settles and deletes the room too (CallShutdown), so without this look a missing settlement or
+    # deletion would be repaired and go unseen. The second, after the shutdown, aclose and a short
+    # wait, catches a late second settlement or deletion.
+    _assert_once(call)
     await _let_the_job_end(call)
-    _assert_one_settlement_and_one_room_deletion(call)
+    _assert_once(call)
 
 
 @pytest.mark.parametrize("release_after_end", [False, True])
@@ -388,7 +397,7 @@ async def test_the_connect_timeout_ends_a_call_whose_first_session_is_still_star
     await asyncio.wait_for(call.start_began.wait(), timeout=5)  # the first start is pending
     await asyncio.wait_for(call.ended.wait(), timeout=5)  # nobody joins: the timeout ends the call
     if release_after_end:
-        # The call has ended completely first: finalized, its room deleted, its job shut down.
+        # The call has ended completely first: the supervisor is done and the room is deleted.
         await asyncio.wait_for(call.sup.done.wait(), timeout=5)
         assert call.deleted == [CALL_KEY]
     call.start_release.set()  # the start now returns, or raises: at the end, or after it
@@ -397,8 +406,13 @@ async def test_the_connect_timeout_ends_a_call_whose_first_session_is_still_star
     assert call.session_ends == 1  # end_session runs once, for the started runtime
     assert call.ctx.shutdown_reasons == ["call ended"]  # the job ends with its normal shutdown
     assert call.sup.ai_session is None  # the late session is never adopted as the call's AI
+    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown
+    # settles and deletes the room too (CallShutdown), so without this look a missing settlement or
+    # deletion would be repaired and go unseen. The second, after the shutdown, aclose and a short
+    # wait, catches a late second settlement or deletion.
+    _assert_once(call)
     await _let_the_job_end(call)
-    _assert_one_settlement_and_one_room_deletion(call)
+    _assert_once(call)
     if start_raises:
         assert call.sessions == []  # nothing was started, so nothing is left to close
     else:
