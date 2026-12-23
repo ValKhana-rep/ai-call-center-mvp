@@ -41,7 +41,8 @@ export function makeFrappeClient(request, origin, { readOnly = false } = {}) {
     const url = query ? `${origin}${path}${path.includes("?") ? "&" : "?"}${query}` : `${origin}${path}`;
     const headers = { Accept: "application/json" };
     if (WRITE_METHODS.includes(method) && csrf) headers["X-Frappe-CSRF-Token"] = csrf;
-    const options = { headers, failOnStatusCode: false };
+    // Redirects are not followed: a credential or session cookie is never re-sent to another address.
+    const options = { headers, failOnStatusCode: false, maxRedirects: 0 };
     if (form) options.form = form;
     else if (body !== null) {
       options.data = body;
