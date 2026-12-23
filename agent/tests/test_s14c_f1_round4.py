@@ -488,8 +488,11 @@ async def test_a_failed_start_on_a_running_call_is_missing_and_charged(sdk: Sdk)
     call = Call(sdk)
     await call.reach("transferred")
     sdk.fail_starts = 1
+    unpublished = call.ports.unpublished
     await call.staff_leave()
     await _until(lambda: call.sup.machine.state == cc.STATE_AI_ACTIVE)
+    # a publish that was in flight when the start raised leaves no track (round 6)
+    assert call.ports.unpublished == unpublished + 1
     assert len(sdk.started) == 3  # the first session, the failed start and its retry
     await call.hang_up()
     await _until(lambda: bool(call.binder.settled))
