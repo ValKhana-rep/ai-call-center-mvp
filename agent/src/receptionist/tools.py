@@ -207,12 +207,18 @@ async def _keyed_call(
     on_outcome: Callable[[CallOutcome, dict[str, Any] | None], None] | None = None,
     refusal_generation: int | None = None,
     handoff_enabled: bool = True,
+    max_attempts: int | None = None,
 ) -> str:
     """Run one logical keyed call and return the model-facing result. ``project`` maps success
     data to the model-safe fields, or ``None`` when the data is unusable. ``on_outcome`` is the
     runtime's own observer (trusted state, never model text): it gets the settled outcome and
     the projected data."""
-    outcome = await client.call(method, params, idempotency_key=ledger.key_for(method, params))
+    outcome = await client.call(
+        method,
+        params,
+        idempotency_key=ledger.key_for(method, params),
+        max_attempts=max_attempts,
+    )
     data = project(outcome.data) if outcome.succeeded else None
     if outcome.succeeded and data is None:
         outcome = _unconfirmed(outcome)
@@ -476,6 +482,7 @@ async def escalate(
     handoff_enabled: bool = True,
     category: str = "ambiguous",
     on_warm_committed: Callable[[str, int | None, int | None], None] | None = None,
+    max_attempts: int | None = None,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
@@ -539,6 +546,7 @@ async def escalate(
         _escalation_data,
         on_outcome=record,
         handoff_enabled=handoff_enabled,
+        max_attempts=max_attempts,
     )
 
 

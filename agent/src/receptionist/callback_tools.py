@@ -21,6 +21,7 @@ The runtime wiring (which hooks call these, the transcript, the recovery and the
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -40,7 +41,8 @@ SET_METHOD: Final = "ticket.set_callback_details"
 # the bound cuts the one same-key retry short instead of letting the caller wait for both.
 SAVE_BUDGET_S: Final = 8.0
 MESSAGE_BUDGET_S: Final = 8.0  # the one message, the same bound
-RETRY_BACKOFF_S: Final = 0.5  # the pause before an operation_in_progress retry
+RETRY_BACKOFF_S: Final = 0.5  # the pause before a retry (a transport failure or in_progress)
+MAX_SENDS: Final = 2  # the first send and one same-key retry, each one checked for a stop
 TICKET_ID_MAX: Final = 140
 SUMMARY_MAX: Final = 140
 MESSAGE_CATEGORY: Final = "ambiguous"
@@ -56,7 +58,9 @@ NUMBER_HELD_INSTRUCTION: Final = (
     "The number is held. Ask the caller for the name, in your own words."
 )
 NOT_USABLE_INSTRUCTION: Final = (
-    "The {which} is not usable. Ask the caller for it again, in your own words."
+    "The {which} is not usable. Ask the caller for it again, in your own words. Then call this "
+    "tool again with both values: the corrected {which} and the {other} unchanged. Then read both "
+    "back."
 )
 
 PROPOSE_DESCRIPTION: Final = (
@@ -124,8 +128,10 @@ def _status_of(text: str) -> str | None:
 
 
 class CallbackTools:
-    """One per call and per ticket. ``trusted`` is the trusted-runtime client, the only save path.
-    ``frappe`` is the receptionist client, used only for the one message, through ``escalate``."""
+    """One per call: one window and one save key for the whole call. Stage 3 must not make a second
+    instance (each one adds its own close listener to the window). ``trusted`` is the
+    trusted-runtime client, the only save path. ``frappe`` is the receptionist client, used only
+    for the one message, through ``escalate``."""
 
     def __init__(
         self,
@@ -147,9 +153,12 @@ class CallbackTools:
         self.ledger = ledger
         self.ticket_id = ticket_id
         self.window = window
-        self._say = say  # speaks a line the model must say at once (line 7 at a time limit)
         if window is not None:
+            # a time limit (end 9) is spoken through `say` at once: it must exist and be synchronous
+            if say is None or inspect.iscoroutinefunction(say):
+                raise ValueError("callback tools: say must be a synchronous function with a window")
             window.add_close_listener(self._window_closed)
+        self._say = say
         self.collection = cd.CallbackCollection()
         # The last save answer, for the runtime's evidence only. It holds no caller value.
         self.outcome: CallOutcome | None = None
@@ -159,6 +168,8 @@ class CallbackTools:
         self._sleep = sleep
         self._backoff_s = backoff_s
         self._save_key: str | None = None  # made once, on the first send
+        self._halted = False  # a stop or a replaced session: no more sends in this save or message
+        self._cut = False  # a replaced session cut the save or the message: no line for it
 
     def __repr__(self) -> str:
         return f"CallbackTools(state={self.collection.state.name})"
@@ -205,15 +216,19 @@ class CallbackTools:
 
     def stop(self, end: End = End.ESCALATION) -> None:
         """An emergency, a transfer, a hold or the end of the call: nothing is spoken and no new
-        step starts, and the window closes with ``end``. A save already on its way is not recalled;
-        its answer is recorded, not spoken."""
+        step starts, and the window closes with ``end``. No send after this point leaves (B2): a
+        request already on its way is not recalled, and its answer is recorded, not spoken."""
+        self._halted = True
         self.collection.stop()
         if self.window is not None:
             self.window.close(end)
 
     def recovered(self) -> None:
-        """The AI session was replaced (end 7): the window closes, the held values are dropped. One
-        new offer is allowed if nothing was sent (the window and the collection both allow it)."""
+        """The AI session was replaced (end 7): the window closes with REPLACED, the held values are
+        dropped, an open line 9 offer ends, and no further send leaves. One new offer is allowed if
+        nothing was sent. The runtime calls only this, not the window or the collection."""
+        self._halted = True
+        self._cut = True
         if self.window is not None:
             self.window.close(End.REPLACED)
         self.collection.recovered()
@@ -250,6 +265,8 @@ class CallbackTools:
     async def propose_callback_details(
         self, name: str | None = None, number: str | None = None
     ) -> str:
+        # B1: any argument, of any type or none, invalidates a read-back before anything is checked
+        self.collection.invalidate_readback()
         name_ok, checked_name = _as_name(name)
         number_ok, checked_number = _as_number(number)
         if not (name_ok and number_ok):
@@ -265,7 +282,9 @@ class CallbackTools:
             return _out(
                 "not_usable",
                 which=reply.which,
-                instruction=NOT_USABLE_INSTRUCTION.format(which=reply.which),
+                instruction=NOT_USABLE_INSTRUCTION.format(
+                    which=reply.which, other="number" if reply.which == "name" else "name"
+                ),
             )
         if reply.refused is not None:
             return _refused(reply.refused)
@@ -305,12 +324,29 @@ class CallbackTools:
             self._save_key = new_idempotency_key()
         return {"ticket_id": self.ticket_id, "name": name.reveal(), "number": number.reveal()}
 
+    async def _send(
+        self, method: str, params: dict[str, Any], key: str, timeout: float
+    ) -> CallOutcome:
+        """One send, with no transport retry of its own: the caller's loop decides about a resend,
+        and checks for a stop before it (B2). A failure nobody reported is unknown (polish 5)."""
+        try:
+            return await asyncio.wait_for(
+                self.trusted.call(method, params, idempotency_key=key, max_attempts=1), timeout
+            )
+        except TimeoutError:
+            return CallOutcome(method=method, status="unknown")
+        except Exception:
+            logger.warning("callback save: unexpected failure, outcome unknown")
+            return CallOutcome(method=method, status="unknown")
+
     async def _save(self) -> str:
         self.collection.begin_send()
         body = self._make_body()
         key = self._save_key
         if key is None:
             raise cd.CollectionError()
+        self._halted = False
+        self._cut = False
         if self.window is not None:
             self.window.mark_sent()
         loop = asyncio.get_running_loop()
@@ -319,21 +355,19 @@ class CallbackTools:
         sends = 0  # the sends of this save so far: an earlier one may have landed
         try:
             while True:
+                # Checked before EACH send: nothing leaves after a stop or a replaced session (B2).
+                if self._halted or self.collection.state is not cd.State.SENDING:
+                    break
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     reply = self.collection.sent(_NO_CODE)  # the time bound: unknown
                     break
                 sends += 1
-                try:
-                    outcome = await asyncio.wait_for(
-                        self.trusted.call(SET_METHOD, body, idempotency_key=key), remaining
-                    )
-                except TimeoutError:
-                    outcome = CallOutcome(method=SET_METHOD, status="unknown")
-                except Exception:  # polish 5: a failure nobody reported is unknown, never a refusal
-                    logger.warning("callback save: unexpected failure, outcome unknown")
-                    outcome = CallOutcome(method=SET_METHOD, status="unknown")
+                outcome = await self._send(SET_METHOD, body, key, remaining)
                 self.outcome = outcome
+                if outcome.status == "unknown" and sends < MAX_SENDS:
+                    await self._sleep(self._backoff_s)  # the same key and body, once more
+                    continue
                 maybe_landed = sends > 1 or outcome.attempts > 1
                 reply = self.collection.sent(
                     _verdict(outcome, self.ticket_id), maybe_landed=maybe_landed
@@ -341,14 +375,17 @@ class CallbackTools:
                 if not reply.retry:
                     break
                 await self._sleep(self._backoff_s)
-                if self.collection.state is not cd.State.SENDING:
-                    break  # B2: a stop during the pause: nothing is sent after it
+            if self.collection.state is cd.State.SENDING:
+                # halted by a replaced session with no answer: sent, maybe saved (no line)
+                reply = self.collection.sent(_NO_CODE)
         except asyncio.CancelledError:
             if self.collection.state is cd.State.SENDING:
                 self.collection.sent(_NO_CODE)  # cancelled mid-send: the outcome is unknown
             if self.window is not None:
                 self.window.close(End.SAVE_ANSWERED)
             raise
+        if self._cut:
+            return _out("recovered")  # the replaced session speaks nothing about this save
         result = self.collection.result
         if result is cd.Result.STOPPED:
             return _out("stopped")
@@ -367,25 +404,61 @@ class CallbackTools:
             return with_ticket
         return MESSAGE_TEXT
 
+    async def _escalate_once(self, timeout: float) -> str:
+        """One message send, with no client retry of its own (the same key, checked by the loop)."""
+        try:
+            return await asyncio.wait_for(
+                escalate(
+                    self.frappe,
+                    self.ledger,
+                    "message",
+                    self._summary(),
+                    category=MESSAGE_CATEGORY,
+                    max_attempts=1,
+                ),
+                timeout,
+            )
+        except TimeoutError:
+            return _out("unknown")
+        except Exception:
+            logger.warning("callback message: unexpected failure, outcome unknown")
+            return _out("unknown")
+
     async def _message(self) -> str:
         reply = self.collection.confirm_message()
         if reply.refused is not None:
             return _refused(reply.refused)
+        self._halted = False
+        self._cut = False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._message_budget_s
+        left = False
+        sends = 0
         try:
-            text = await asyncio.wait_for(
-                escalate(
-                    self.frappe, self.ledger, "message", self._summary(), category=MESSAGE_CATEGORY
-                ),
-                self._message_budget_s,
-            )
-            left = _status_of(text) == "committed"
-        except TimeoutError:
-            left = False
+            while True:
+                if self._halted:
+                    break  # nothing more leaves after a stop or a replaced session (B2)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                sends += 1
+                text = await self._escalate_once(remaining)
+                if _status_of(text) == "committed":
+                    left = True
+                    break
+                if _status_of(text) == "unknown" and sends < MAX_SENDS:
+                    await self._sleep(self._backoff_s)
+                    continue
+                break
         except asyncio.CancelledError:
             self.collection.message_done(left=False)
             raise
         done = self.collection.message_done(left=left)
         logger.info("callback message ended: %s", "left" if left else "not_left")
+        if self._cut:
+            return _out("recovered")
+        if self._halted:
+            return _out("stopped")
         return _out(
             "message_left" if left else "message_not_left",
             instruction=cd.instruction_for(done),
