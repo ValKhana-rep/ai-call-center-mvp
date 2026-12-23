@@ -719,24 +719,6 @@ class CallSupervisor:
         if not self._closed:
             self._unshown.add(identity)
 
-    async def _unshown_again(self, identity: str) -> None:
-        """A refused joiner who was once granted and cannot be removed: a late grant may have
-        reached this new connection. Where the AI speaks freely it is silenced until a removal is
-        answered; elsewhere the table holds it and its own release looks at the unshown."""
-        self.not_shown_silent(identity)
-        self._granted.add(identity)
-        if self._closed or self._machine.state != cc.STATE_AI_ACTIVE:
-            return
-        previous = self._owed_release
-        await self._ports.effect("ai.hold")
-
-        def release() -> None:
-            if previous is not None:
-                previous()
-            self._spawn(self._ports.effect(cc.EFFECT_AI_RELEASE_HOLD))
-
-        self.gate_release(release)
-
     def may_publish(self, identity: str) -> bool:
         """Whether the microphone of ``identity`` may be on: a mute can be undone at any moment."""
         return identity in self._granted
@@ -774,7 +756,7 @@ class CallSupervisor:
                 async with self._lock:
                     pass
                 await asyncio.sleep(0)  # a free lock does not yield: never block the loop
-            if self._owed_release is None or not self._owed_wanted():
+            if not self._owed_wanted():
                 self._owed_release = None  # void: nothing more is asked for it
                 return
             shown = await self._staff_shown_silent() and not self._unshown
@@ -1341,8 +1323,8 @@ class CallSupervisor:
             try:
                 await self.unknown_participant(identity)
             except Exception:
-                if identity in self._ever_granted:
-                    await self._unshown_again(identity)
+                if identity in self._ever_granted:  # a late grant may have reached them
+                    self.not_shown_silent(identity)
                 raise
             return
         # The first join of the admitted identity claims the escalation (T22, T32); after a claim

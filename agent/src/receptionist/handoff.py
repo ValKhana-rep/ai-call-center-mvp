@@ -945,15 +945,9 @@ class HandoffRuntime:
             await asyncio.sleep(self._hold)
             if self._admission is not admission:
                 return  # replaced
-            presence = self._presence(admission)
-            if presence == "gone":
+            if self._presence(admission) == "gone":
                 self._set_held(False)  # left or went silent during the hold
                 return
-            if self._clock() >= admission.expires_at:
-                await self._expire(admission)  # removed first, then released
-                return
-            if presence == "unknown":
-                return  # still held: the reconnect event decides
             self._hold_task = None
             await self._complete(admission)
         finally:
@@ -968,8 +962,6 @@ class HandoffRuntime:
         if not self._may_complete():
             logger.info("handoff completion deferred: the floor is not the staff member's")
             return
-        if self._presence(admission) == "unknown":
-            return  # nothing is sent while the connection is down
         self._completing = True
         self._interrupted.clear()
         # A status from the round before is replaced by this round's (B2).
@@ -983,7 +975,6 @@ class HandoffRuntime:
                 verdict == "committed"
                 and self._admission is admission
                 and self._admitting()
-                and not self._closed
                 and self._presence(admission) == "unknown"
             ):
                 await asyncio.sleep(self._expiry_poll)
@@ -1017,9 +1008,9 @@ class HandoffRuntime:
         if rehold and verdict == "unconfirmed":
             self._note = STATUS_INSTRUCTIONS[verdict]  # told when the AI is really released
         # P-357: a person about to be removed is removed first; the release below waits for it.
-        if verdict in ("diverged", "refused") or (current and ((undecided and expired) or capped)):
+        if verdict in ("diverged", "refused") or (current and undecided and expired):
             self._dropping.add(admission.staff_user)
-        if verdict != "committed" and not rehold:
+        if verdict != "committed" and not still:
             self._set_held(False)  # before any status is told to the model: it can speak again
         if verdict == "diverged":
             self._withdraw(admission)

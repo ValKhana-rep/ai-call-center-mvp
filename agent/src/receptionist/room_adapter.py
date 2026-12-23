@@ -30,8 +30,15 @@ from livekit.protocol.room import (
     UpdateRoomMetadataRequest,
 )
 
+from receptionist import call_contract as cc
 from receptionist import handoff
-from receptionist.floor import MICROPHONE, FloorError, Permission, Reconnected
+from receptionist.floor import (
+    MICROPHONE,
+    FloorError,
+    Permission,
+    Reconnected,
+    permission_for,
+)
 from receptionist.supervisor import AISession
 
 logger = logging.getLogger(__name__)
@@ -119,14 +126,11 @@ class LiveKitFloorPorts:
         # How often each identity's memory was dropped: an answer to a request sent before that
         # is about an earlier connection, and is not remembered.
         self._forgotten: dict[str, int] = {}
-        # Identities whose removal the server answered, until a connection joins or leaves.
-        self._removed: set[str] = set()
 
     def forget(self, identity: str) -> None:
         """Drop the cached permission for an identity that has left. A rejoining participant
         starts from the server's default permission, so the next update must be sent."""
         self._sent.pop(identity, None)
-        self._removed.discard(identity)
         self._forgotten[identity] = self._forgotten.get(identity, 0) + 1
 
     def connection(self, identity: str) -> int:
@@ -207,19 +211,18 @@ class LiveKitFloorPorts:
             except (ServerError, TimeoutError) as exc:
                 logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
-    def answered_removal(self, identity: str) -> None:
-        self._removed.add(identity)
-
     def staff_silent(self, identity: str) -> bool:
         """An absent participant counts as silent: no audio can reach the caller. While the
-        worker's own connection is not up the room's list is only a cache: then only an answer of
-        the server counts (a revoke or a removal)."""
+        worker's own connection is not up the room's list is only a cache: then a listed person
+        is silent only if the server has answered that they may not publish."""
+        participant = self._room.remote_participants.get(identity)
+        if participant is None:
+            return True
         state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
         if state != rtc.ConnectionState.CONN_CONNECTED:
             sent = self._sent.get(identity)
-            return identity in self._removed or (sent is not None and not sent.can_publish)
-        participant = self._room.remote_participants.get(identity)
-        return participant is None or handoff.is_silent(participant)
+            return sent is not None and not sent.can_publish
+        return handoff.is_silent(participant)
 
     def ai_silent(self) -> bool:
         """True when the agent has no local audio publication left."""
@@ -314,7 +317,10 @@ class LiveKitSupervisorPorts:
             identity=identity,
             revoke_token_ts=int(time.time()),
         )
+        sent = self.floor._sent.get(identity)
         self.floor.forget(identity)
+        if sent is not None and not sent.can_publish:
+            self.floor._sent[identity] = sent  # an answered revoke stays true until a join
         step = self.floor.supersede(identity)
         try:
             await self._remove_once(request)
@@ -325,12 +331,14 @@ class LiveKitSupervisorPorts:
             raise
 
     async def _remove_once(self, request: RoomParticipantIdentity) -> None:
+        connection = self.floor.connection(request.identity)
         try:
             await _within(REMOVE_LIMIT_S, self._api.room.remove_participant(request))
         except ServerError as exc:
             if not _is_not_found(exc):
                 raise
-        self.floor.answered_removal(request.identity)
+        if self.floor.connection(request.identity) == connection:  # removed: it cannot publish
+            self.floor._sent[request.identity] = permission_for(cc.ROLE_STAFF, publishing=False)
 
     async def _remove_late(self, request: RoomParticipantIdentity, step: int) -> None:
         for _ in range(REMOVE_LATE_TRIES):
