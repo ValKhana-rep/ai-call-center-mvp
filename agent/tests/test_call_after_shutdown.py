@@ -53,7 +53,6 @@ def _shutdown(sup: CallSupervisor) -> tuple[CallShutdown, mock.AsyncMock, mock.M
         binding=mock.Mock(reservation_id="res"),
         lifecycle=mock.AsyncMock(),
         runtime=runtime,
-        closing_watch=mock.Mock(disconnected=False),
         trusted=mock.AsyncMock(),
         frappe=mock.AsyncMock(),
         handoff=lambda: None,

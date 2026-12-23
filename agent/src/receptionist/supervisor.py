@@ -192,7 +192,7 @@ class SupervisorPorts(Protocol):
 
 def disconnect_reason(livekit_name: str) -> str:
     """The state machine's reason for a LiveKit disconnect reason name."""
-    return cc.DISCONNECT_REASONS.get(livekit_name, cc.REASON_REMOVED)
+    return cc.DISCONNECT_REASONS.get(livekit_name, cc.REASON_TRANSIENT)
 
 
 class CallSupervisor:

@@ -84,7 +84,6 @@ class _Call:
         self.ref = SimpleNamespace(machine=None, ai_session=None)
         wiring = close_wiring(
             supervisor_ref=self.ref,
-            closing=lambda _event: None,
             silence_stop=lambda: None,
             voice_error=lambda _event: False,
             trigger=_NoTrigger(),

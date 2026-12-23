@@ -165,7 +165,6 @@ class Call:
         )
         self.wiring = wiring = close_wiring(
             supervisor_ref=self.ref,
-            closing=lambda _event: None,
             silence_stop=lambda: None,
             voice_error=lambda _event: self.voice_error,
             trigger=self.trigger,

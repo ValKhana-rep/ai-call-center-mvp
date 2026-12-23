@@ -160,7 +160,7 @@ def _worker_effects(
         return True
 
     supervisor = SimpleNamespace(
-        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH), ended=False),
+        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH, end_reason=None), ended=False),
         metadata_written=metadata_written,
         admitting=lambda: True,  # no recovery in this lane scenario (S1-4c PR B adds its own)
     )
@@ -178,7 +178,6 @@ def _worker_effects(
         binding=cast(Any, SimpleNamespace(reservation_id="lane", call_key=call_key)),
         lifecycle=cast(Any, None),
         runtime=None,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=0,
         audit=lambda _name: None,
         silence=SilenceKeepalive(),

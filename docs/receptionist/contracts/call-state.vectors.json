@@ -151,23 +151,6 @@
       ]
     },
     {
-      "id": "G04",
-      "from": "*",
-      "event": "staff.disconnected",
-      "guard": "duplicate_identity",
-      "to": "=",
-      "floor": "=",
-      "hold": "=",
-      "agent_phase": "=",
-      "notice": "=",
-      "timers": {},
-      "ctx": [],
-      "effects": [],
-      "audit": [
-        "late_event.ignored"
-      ]
-    },
-    {
       "id": "G10",
       "from": "*",
       "event": "floor.verified",
@@ -5203,7 +5186,7 @@
     },
     {
       "id": "V18",
-      "title": "Staff claims during the transition line (line cut), duplicate-identity notice ignored, rejoin token inside the staff grace, catch-all ignore",
+      "title": "Staff claims during the transition line (line cut), duplicate-identity starts the grace and the newer connection cancels it, rejoin token inside the staff grace, catch-all ignore",
       "races": [
         "reconnect_race"
       ],
@@ -5274,8 +5257,11 @@
           "reason": "duplicate_identity",
           "sid": "s1",
           "expect": {
-            "rule": "G04",
-            "state": "transferred"
+            "rule": "T55",
+            "state": "transferred",
+            "timers_armed": {
+              "staff_grace": 29000
+            }
           }
         },
         {
@@ -5286,6 +5272,19 @@
             "state": "transferred",
             "audit": [
               "event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 16000,
+          "event": "staff.reconnected",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T56",
+            "state": "transferred",
+            "timers_cancelled": [
+              "staff_grace"
             ]
           }
         },

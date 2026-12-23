@@ -1,5 +1,6 @@
-"""How the session is started: recording policy, audio-only room input, RPC tracing off and the
-real close reason. Hermetic; no LiveKit connection (a live LiveKit Cloud project is not tested)."""
+"""How the session is started (recording policy, audio-only room input, RPC tracing off) and where
+"the caller left" comes from. Hermetic; no LiveKit connection (a live LiveKit Cloud project is not
+tested)."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import inspect
 import re
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,11 +18,10 @@ from livekit.agents import Agent
 from livekit.agents.telemetry import rpc as rpc_tracing
 from livekit.agents.types import recording_enabled
 from livekit.agents.voice.agent_session import _resolve_recording_options
-from livekit.agents.voice.events import CloseEvent, CloseReason
 
+from receptionist.call_wiring import caller_left
 from receptionist.session_policy import (
     RECORD_POLICY,
-    CloseWatch,
     keep_rpc_untraced,
     room_options,
     start_session,
@@ -198,17 +199,19 @@ async def test_starting_the_session_neutralizes_installer_and_disables_session_h
     assert session.kwargs["session_host"] is False
 
 
-def test_disconnected_comes_from_the_real_close_reason() -> None:
-    for reason, disconnected in (
-        (CloseReason.PARTICIPANT_DISCONNECTED, True),
-        (CloseReason.JOB_SHUTDOWN, False),
-        (CloseReason.USER_INITIATED, False),
-        (CloseReason.ERROR, False),
+def test_the_caller_left_comes_from_the_state_machines_end_reason() -> None:
+    for reason, left in (
+        ("guest_hangup", True),
+        ("guest_lost", True),
+        ("staff_hangup", False),
+        ("max_duration", False),
+        ("provider_error", False),
+        (None, False),  # a shutdown without an end
     ):
-        watch = CloseWatch()
-        assert watch.disconnected is False  # nothing closed yet
-        watch(CloseEvent(reason=reason))
-        assert watch.disconnected is disconnected
+        supervisor = SimpleNamespace(
+            machine=SimpleNamespace(ctx=SimpleNamespace(end_reason=reason))
+        )
+        assert caller_left(supervisor) is left, reason
 
 
 def test_the_worker_binds_then_connects_then_starts_the_first_session() -> None:

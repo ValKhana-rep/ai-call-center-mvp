@@ -215,7 +215,6 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "binding": SimpleNamespace(reservation_id="res"),
         "lifecycle": None,
         "runtime": None,
-        "closing": SimpleNamespace(disconnected=False),
         "end_flush_ms": 500,
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
@@ -269,6 +268,8 @@ async def test_ledger_settle_flushes_then_settles_and_end_session_follows_the_fl
     order: list[str] = []
 
     class Supervisor:
+        machine = SimpleNamespace(ctx=SimpleNamespace(end_reason=None))
+
         async def flush_metadata(self, timeout_ms: int) -> bool:
             order.append(f"flush:{timeout_ms}")
             return True
@@ -377,6 +378,8 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
             steps.append(self._label)
 
     class Supervisor:
+        machine = SimpleNamespace(ctx=SimpleNamespace(end_reason=None))
+
         async def aclose(self) -> None:
             steps.append("supervisor")
 
@@ -412,7 +415,6 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         binding=SimpleNamespace(reservation_id="res"),  # type: ignore[arg-type]
         lifecycle=Lifecycle(),  # type: ignore[arg-type]
         runtime=Runtime(),
-        closing_watch=SimpleNamespace(disconnected=False),
         trusted=Named("trusted"),
         frappe=Named("frappe"),
         handoff=lambda: None,

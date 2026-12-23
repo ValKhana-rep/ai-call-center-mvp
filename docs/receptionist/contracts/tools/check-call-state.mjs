@@ -59,9 +59,8 @@ const GUARDS = {
     const party = name.startsWith("guest") ? c.guest : c.staff;
     return e.sid !== undefined && party.sid !== null && e.sid !== party.sid;
   },
-  duplicate_identity: (c, e) => e.reason === "duplicate_identity",
   client_initiated: (c, e) => e.reason === "client_initiated",
-  transient: (c, e) => ["connection_timeout", "signal_close", "unknown"].includes(e.reason),
+  transient: (c, e) => ["transient", "duplicate_identity", "connection_timeout", "signal_close", "unknown"].includes(e.reason),
   live_with_recipients: (c, e, n, s) => e.live === true && e.recipients > 0 && c.escalations < s.max_escalations,
   live_no_recipients: (c, e, n, s) => e.live === true && e.recipients === 0 && c.escalations < s.max_escalations,
   at_cap: (c, e, n, s) => e.live === true && c.escalations >= s.max_escalations,

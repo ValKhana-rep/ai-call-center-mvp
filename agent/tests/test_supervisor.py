@@ -383,7 +383,7 @@ def test_disconnect_reasons_map_to_the_contract_vocabulary() -> None:
     assert disconnect_reason("CLIENT_INITIATED") == cc.REASON_CLIENT_INITIATED
     assert disconnect_reason("DUPLICATE_IDENTITY") == cc.REASON_DUPLICATE_IDENTITY
     assert disconnect_reason("SIGNAL_CLOSE") == cc.REASON_TRANSIENT
-    assert disconnect_reason("ROOM_DELETED") == cc.REASON_REMOVED
+    assert disconnect_reason("ROOM_DELETED") == cc.REASON_TRANSIENT
 
 
 class GatedPorts(FakePorts):

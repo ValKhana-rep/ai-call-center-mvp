@@ -184,7 +184,6 @@ GUARDS: Final[dict[str, Guard]] = {
         and _party_for_event(c, e).sid is not None
         and e.sid != _party_for_event(c, e).sid
     ),
-    "duplicate_identity": lambda c, e, s, now: e.reason == cc.REASON_DUPLICATE_IDENTITY,
     "client_initiated": lambda c, e, s, now: e.reason == cc.REASON_CLIENT_INITIATED,
     "transient": lambda c, e, s, now: e.reason in cc.TRANSIENT_REASONS,
     # A recipient count of None means the count is unknown: the invite path is used (still

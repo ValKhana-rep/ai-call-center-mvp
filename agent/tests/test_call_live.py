@@ -97,7 +97,8 @@ class StubSupervisor:
     admission (closed once a recovery or a return to the AI has begun)."""
 
     def __init__(self, *, epoch: int = 5, ended: bool = False, written: bool = True) -> None:
-        self.machine = SimpleNamespace(ctx=SimpleNamespace(epoch=epoch), ended=ended)
+        ctx = SimpleNamespace(epoch=epoch, end_reason=None)
+        self.machine = SimpleNamespace(ctx=ctx, ended=ended)
         self._written = written
         self._admitting = True
         self.waited: list[tuple[int, int]] = []
@@ -157,7 +158,6 @@ def build(
         binding=binding,
         lifecycle=cast(Any, None),
         runtime=None,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=500,
         audit=audit,
         silence=SilenceKeepalive(),
@@ -478,7 +478,6 @@ async def test_a_hanging_activation_does_not_block_the_queue() -> None:
         binding=binding,
         lifecycle=cast(Any, None),
         runtime=None,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=500,
         audit=ports.audit,
         silence=SilenceKeepalive(),

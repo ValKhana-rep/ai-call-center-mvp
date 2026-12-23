@@ -52,7 +52,6 @@ class _Harness:
             machine=SimpleNamespace(state=state),
             ai_session=self.current,
         )
-        self.closing: list[object] = []
         self.silenced = 0
         self.audits: list[str] = []
         self.trigger = _Trigger()
@@ -63,7 +62,6 @@ class _Harness:
     def wiring(self) -> Any:
         return close_wiring(
             supervisor_ref=self.supervisor_ref,
-            closing=self.closing.append,
             silence_stop=lambda: setattr(self, "silenced", self.silenced + 1),
             voice_error=lambda _event: self.voice_failed,
             trigger=self.trigger,
@@ -73,11 +71,10 @@ class _Harness:
         )
 
 
-def test_a_late_close_of_an_old_session_leaves_the_reason_and_the_keeper_alone() -> None:
+def test_a_late_close_of_an_old_session_leaves_the_keeper_alone() -> None:
     newer, older = object(), object()
     harness = _Harness(cc.STATE_AI_ACTIVE, newer)
     harness.wiring().on_close(SimpleNamespace(reason="x"), older)
-    assert harness.closing == []  # the close reason of the newer session is not overwritten
     assert harness.silenced == 0  # the silence keeper of the held session keeps running
 
 
@@ -90,11 +87,10 @@ def test_a_late_error_of_an_old_session_is_ignored_and_does_not_end_the_call() -
     assert harness.audits == ["session.late_error_ignored"]
 
 
-def test_our_own_close_with_no_current_session_is_recorded_and_silences_the_keeper() -> None:
+def test_our_own_close_with_no_current_session_silences_the_keeper() -> None:
     harness = _Harness(cc.STATE_AI_ACTIVE, None)
     event = SimpleNamespace(reason="worker")
     harness.wiring().on_close(event, object())
-    assert harness.closing == [event]
     assert harness.silenced == 1
 
 

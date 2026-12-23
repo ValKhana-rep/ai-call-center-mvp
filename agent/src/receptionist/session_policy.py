@@ -25,7 +25,6 @@ from livekit import rtc
 from livekit.agents import Agent, AgentSession, room_io
 from livekit.agents.telemetry import rpc as rpc_tracing
 from livekit.agents.voice.agent_session import RecordingOptions
-from livekit.agents.voice.events import CloseEvent, CloseReason
 
 RECORD_POLICY: Final[RecordingOptions] = {
     "audio": False,
@@ -126,18 +125,3 @@ def bind_input_to_caller(session: Any, caller_identity: str) -> None:
         session.room_io.set_participant(caller_identity)
     except RuntimeError:  # the AI session is not running (closed): nothing left to bind
         return
-
-
-class CloseWatch:
-    """The session's real close reason, so the call log says whether the caller disconnected
-    instead of assuming it. Register with ``session.on("close", watch)``."""
-
-    def __init__(self) -> None:
-        self.reason: CloseReason | None = None
-
-    def __call__(self, event: CloseEvent) -> None:
-        self.reason = event.reason
-
-    @property
-    def disconnected(self) -> bool:
-        return self.reason is CloseReason.PARTICIPANT_DISCONNECTED

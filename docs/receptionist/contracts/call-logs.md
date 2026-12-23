@@ -55,6 +55,8 @@ Called once in the `ended` entry order ([call-state.md](call-state.md) §4), aft
 | `CRM Call Log.reference_doctype` / `reference_docname` | `CRM Deal` and its name **only** when exactly one CRM Deal lists the verified Contact in its `contacts` table (`CRM Contacts`); otherwise empty. Never a CRM Lead, and never a match by phone or e-mail. |
 | `recording_url` | stays empty |
 
+**Outcome `abandoned`** and "Ended by: caller disconnect" in the summary come from the call's end reason `guest_hangup` or `guest_lost` (not from the AI session's close reason); any other end, and a shutdown without an end, do not count as the caller leaving. `abandoned`: the caller left before anything was finished, also after a plain question; a resolved or escalated outcome still wins. `status` tells a hang-up (`Completed`) from a lost connection (`Failed`).
+
 **Monotonic.** Status moves `In Progress` → `Completed` \| `Failed` once. A second end under another key is `policy_refused` (`call_already_ended`); a replay returns the stored result. A lost start is repaired: if the rows do not exist, the end method creates them with the connect time from the request's `started_at` and the final values, so there is still exactly one row per call. Concurrent writers: retry once on `TimestampMismatchError`, else `db_set` the final fields.
 
 **Comments.**

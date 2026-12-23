@@ -78,24 +78,21 @@ EVENT_CAP_RETURN_TO_AI: Final = "cap.return_to_ai"
 EVENT_CAP_HANG_UP: Final = "cap.hang_up"
 TIMER_EVENT_PREFIX: Final = "timer."
 
-# Disconnect reasons as the state machine names them (the vector vocabulary). ``transient`` is
-# the supervisor's own name for the three reasons that may reconnect; the guard accepts both.
+# Disconnect reasons as the state machine names them (the vector vocabulary). Only
+# ``client_initiated`` is a named hang-up; every other one starts the grace. ``transient`` is the
+# supervisor's own name for all of them that need no name of their own.
 REASON_CLIENT_INITIATED: Final = "client_initiated"
 REASON_DUPLICATE_IDENTITY: Final = "duplicate_identity"
 REASON_TRANSIENT: Final = "transient"
-REASON_REMOVED: Final = "removed"
 TRANSIENT_REASONS: Final[frozenset[str]] = frozenset(
-    {REASON_TRANSIENT, "connection_timeout", "signal_close", "unknown"}
+    {REASON_TRANSIENT, REASON_DUPLICATE_IDENTITY, "connection_timeout", "signal_close", "unknown"}
 )
 
-# LiveKit ``DisconnectReason`` enum names -> the vocabulary above. Anything not listed is
-# ``removed`` (the worker or an operator removed the participant).
+# LiveKit ``DisconnectReason`` enum names -> the vocabulary above. Anything not listed, a name a
+# later SDK adds included, is ``transient``: no lost connection is ever ignored.
 DISCONNECT_REASONS: Final[dict[str, str]] = {
     "CLIENT_INITIATED": REASON_CLIENT_INITIATED,
     "DUPLICATE_IDENTITY": REASON_DUPLICATE_IDENTITY,
-    "CONNECTION_TIMEOUT": REASON_TRANSIENT,
-    "SIGNAL_CLOSE": REASON_TRANSIENT,
-    "UNKNOWN_REASON": REASON_TRANSIENT,
 }
 
 # Timer names (keys of the state machine's timer map).

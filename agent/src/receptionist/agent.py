@@ -112,7 +112,6 @@ from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
 from receptionist.secrets import Secret
 from receptionist.session_policy import (
-    CloseWatch,
     bind_input_to_caller,
     keep_rpc_untraced,
 )
@@ -936,7 +935,6 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     handoff: HandoffRuntime | None = None
     endpoint: HandoffRegistration | None = None
-    closing = CloseWatch()
     tasks: set[asyncio.Task[Any]] = set()
     trigger = CallEndTrigger(
         supervisor=lambda: supervisor_ref,
@@ -980,7 +978,6 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     wiring = close_wiring(
         supervisor_ref=supervisor_ref,
-        closing=closing,
         silence_stop=silence.stop,
         voice_error=lambda event: log_voice_error(voice, event),
         trigger=trigger,
@@ -1061,7 +1058,6 @@ async def receptionist_session(ctx: JobContext) -> None:
             binding=binding,
             lifecycle=lifecycle,
             runtime=runtime,
-            closing=closing,
             end_flush_ms=call_settings.end_flush_ms,
             audit=_audit_line,
             silence=silence,
@@ -1113,7 +1109,6 @@ async def receptionist_session(ctx: JobContext) -> None:
         binding=binding,
         lifecycle=lifecycle,
         runtime=runtime,
-        closing_watch=closing,
         trusted=trusted,
         frappe=frappe,
         handoff=lambda: handoff,

@@ -101,7 +101,7 @@ def _handlers(
         return True
 
     supervisor = SimpleNamespace(
-        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH), ended=False),
+        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH, end_reason=None), ended=False),
         metadata_written=metadata_written,
         flush_metadata=flush_metadata,
         admitting=lambda: admitting["open"],
@@ -120,7 +120,6 @@ def _handlers(
         binding=cast(Any, SimpleNamespace(reservation_id="lane", call_key=call_key)),
         lifecycle=cast(Any, lifecycle),
         runtime=runtime,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=0,
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
