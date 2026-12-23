@@ -108,6 +108,10 @@ START_TIMEOUT: Final = 5.0
 CALL_ACTION_ROUTE: Final = "/handoff/call-action"
 CALL_ACTION_BODY_MAX: Final = 4096  # bytes
 CALL_ACTION_TIMEOUT: Final = 5.0  # the call's own step; a late step still applies at most once
+# The longest the route waits for the answer once the step has started. From the claim to the
+# commit the step has no await, so a live call answers within milliseconds; this limit is only for
+# a call whose loop stopped after the claim. It is short, but well above any scheduling delay.
+CLAIM_SETTLE_LIMIT: Final = 2.0
 CALL_ACTION_KEYS: Final = frozenset({"capability"})
 NO_STORE_HEADERS: Final = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
@@ -393,8 +397,12 @@ class HandoffRouter:
             done, _pending = await asyncio.wait({waiter}, timeout=timeout)
             if not done and claim.abandon():
                 return UNAVAILABLE  # the wait limit, and the step had not started: not applied
-            if not done:
-                await waiter  # the step started: its commit (or its failure) answers at once
+            if not done:  # the step started: its commit (or its failure) answers at once
+                done, _pending = await asyncio.wait({waiter}, timeout=CLAIM_SETTLE_LIMIT)
+                if not done:  # the call's loop stopped after the claim: no answer, no details
+                    waiter.cancel()
+                    logger.error("call action unanswered after its claim")
+                    return UNAVAILABLE
             return waiter.result()
         except Exception as exc:
             logger.error("call action failed (%s)", type(exc).__name__)

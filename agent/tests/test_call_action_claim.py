@@ -9,6 +9,7 @@ real threads. Keys are generated at run time.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import threading
 import time
@@ -21,6 +22,7 @@ import pytest
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateSettings, Event
 from receptionist.call_wiring import CallShutdown
+from receptionist import handoff_endpoint
 from receptionist.handoff_endpoint import HandoffRouter
 from receptionist.supervisor import CallSupervisor, StepClaim
 from tests.test_call_action_route import WALL, _Call, _Stub, _transferred_call
@@ -645,3 +647,42 @@ async def test_c5_aclose_through_the_real_call_shutdown_ends_the_call_once() -> 
     seen = len(call.ports.effects)
     await asyncio.sleep(0.2)
     assert len(call.ports.effects) == seen  # nothing runs after the shutdown
+
+
+# --- A: the route's wait after the claim is bounded -------------------------------------------------
+
+
+async def test_a_loop_that_stops_after_the_claim_answers_503_within_the_settle_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The step takes the claim, then its loop stops: nothing settles the answer. The route answers
+    503 within the settle limit, logs one error with no details, and says nothing about applied."""
+    monkeypatch.setattr(handoff_endpoint, "CLAIM_SETTLE_LIMIT", 0.2)
+    call = await _transferred_call()
+    loop_b, _thread = _start_loop()
+    claimed = threading.Event()
+
+    async def stalls(token: str, now: float, key: Any, claim: StepClaim) -> tuple[int, str | None]:
+        assert claim.start()  # the step takes the claim, then its loop stops
+        claimed.set()
+        await asyncio.Event().wait()  # never settles
+        return 200, None
+
+    router = HandoffRouter()
+    _run_on(loop_b, _register_capability(router, call, stalls))
+    token = call.token(action="hold", epoch=call.epoch())
+    started = time.monotonic()
+    route = asyncio.ensure_future(
+        router.call_action(token, now=float(WALL), key=call.key, timeout=0.3)
+    )
+    assert await asyncio.to_thread(claimed.wait, 2)
+    _stop_loop(loop_b)  # the call's loop stops after the claim
+    assert await asyncio.wait_for(route, 3) == (503, "unavailable")
+    assert time.monotonic() - started < 2
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in errors] == ["call action unanswered after its claim"]
+    await call.sup.aclose()
+
+
+async def _register_capability(router: HandoffRouter, call: _Call, action: Any) -> None:
+    router.register(_Stub(), room=CALL_KEY, capability=action)  # type: ignore[arg-type]
