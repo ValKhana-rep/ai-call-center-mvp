@@ -26,6 +26,7 @@ then drops the turn; it never returns the text unmasked.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from itertools import pairwise
 from typing import Final
@@ -43,7 +44,7 @@ _APOSTROPHE: Final = "['\u2019\u2018\u02bc]"
 # joining it to a letter or digit. A month name (below) is also not a date when a digit is next to
 # it.
 _NAME_BEFORE: Final = r"(?<![\w$\u00a3\u20ac#/\-@.])"
-_NAME_AFTER: Final = r"(?!\w)(?![-/#@]\w)"
+_NAME_AFTER: Final = r"(?![\w\u0300-\u036f])(?![-/#@]\w)"
 _MONTH_BEFORE: Final = r"(?<!\d\s)(?<!\d\s\s)(?<!\d)"
 _MONTH_AFTER: Final = r"(?!\s*\d)"
 _MONTHS: Final = frozenset(
@@ -104,16 +105,34 @@ def _digit_token(digit: str) -> str:
     return "(?:" + "|".join(re.escape(alt) for alt in alternatives) + ")"
 
 
+def _base(char: str) -> str:
+    """The letter without its accents, lower case ("é" -> "e")."""
+    return "".join(c for c in unicodedata.normalize("NFD", char) if not unicodedata.combining(c))
+
+
+# The accented Latin letters by their base letter: a held "José" matches "Jose", and the reverse.
+_ACCENTED: Final[dict[str, frozenset[str]]] = {}
+for _code in range(0x00C0, 0x0250):
+    _char = chr(_code)
+    if _char.isalpha() and len(_base(_char)) == 1 and _base(_char).isalpha():
+        _ACCENTED[_base(_char).lower()] = _ACCENTED.get(_base(_char).lower(), frozenset()) | {_char}
+
+
+def _letter(char: str) -> str:
+    if char == "'" or char == "\u2019" or char == "\u2018" or char == "\u02bc":
+        return _APOSTROPHE
+    if char.isspace():
+        return r"\s+"
+    if not char.isalpha():
+        return re.escape(char)
+    base = _base(char).lower()
+    variants = {unicodedata.normalize("NFC", char), base, *_ACCENTED.get(base, frozenset())}
+    return "[" + "".join(re.escape(v) for v in sorted(variants)) + "]"
+
+
 def _name_body(name: str) -> str:
-    parts: list[str] = []
-    for char in name:
-        if char == "'":
-            parts.append(_APOSTROPHE)
-        elif char.isspace():
-            parts.append(r"\s+")
-        else:
-            parts.append(re.escape(char))
-    return _NAME_SEP.join(parts)
+    text = unicodedata.normalize("NFC", name)
+    return _NAME_SEP.join(_letter(char) for char in text)
 
 
 def name_pattern(name: str) -> re.Pattern[str]:

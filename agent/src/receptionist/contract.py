@@ -54,6 +54,10 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # on `kb-tkt-2-ticket-tools` (`api/ticket.py`; fields and enums reconciled in REC-02 R9).
         MethodSpec("ticket.create_ticket", "POST", keyed=True),
         MethodSpec("ticket.escalate", "POST", keyed=True),
+        # S1-4c G2 (desk-methods.md 4a): trusted runtime only (the receptionist is refused by the
+        # server); keyed, one save per ticket. Called only by callback_tools through the trusted
+        # client.
+        MethodSpec("ticket.set_callback_details", "POST", keyed=True),
         # docs/12 §2 booking rows (BOOK-03). `propose_booking` is keyed (journal kind
         # `booking.propose`); `confirm_booking_choice` is unkeyed (the agent sends no
         # `Idempotency-Key`; changed in R7; OC-13 confirmation pending).

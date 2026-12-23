@@ -1,7 +1,8 @@
 """S1-4c G2 stage 2: the two model tools, the keyed save and the one message, against the G1 fake.
 
-The tools run on the real FrappeClient over an httpx2 mock transport (tests/callback_server_fake.py).
-The proofs: the exact key and body of every attempt, the trusted client as the only save path, line 5
+The tools run on the real FrappeClient over an httpx2 mock transport
+(tests/callback_server_fake.py). The proofs: the exact key and body of every attempt, the trusted
+client as the only save path, line 5
 and line 9 only after ``committed``, the bounded retries, the time bound, cancellation, stop and
 concurrency. Canary: one made-up name and number, searched for in every result, log record and repr.
 """
@@ -48,7 +49,7 @@ class Clock:
     def __call__(self) -> float:
         return self.now
 
-    def call_later(self, delay: float, fn: Any) -> Any:  # the window's limits are not under test here
+    def call_later(self, delay: float, fn: Any) -> Any:  # the limits are not under test here
         class _Timer:
             def cancel(self) -> None:
                 return None
@@ -65,11 +66,15 @@ def make(
 ) -> ct.CallbackTools:
     transport = site.transport()
     trusted = FrappeClient(
-        BASE_URL, trusted_credential(), session=SessionContext(Secret("MARKER-session")),
+        BASE_URL,
+        trusted_credential(),
+        session=SessionContext(Secret("MARKER-session")),
         transport=transport,
     )
     frappe = FrappeClient(
-        BASE_URL, receptionist_credential(), session=SessionContext(Secret("MARKER-session")),
+        BASE_URL,
+        receptionist_credential(),
+        session=SessionContext(Secret("MARKER-session")),
         transport=transport,
     )
     window = CallbackWindow(clock=Clock(), scheduler=Clock())
@@ -87,6 +92,11 @@ def make(
         backoff_s=0.0,
     )
     return tools
+
+
+def win(tools: ct.CallbackTools) -> CallbackWindow:
+    assert tools.window is not None
+    return tools.window
 
 
 async def _no_sleep(_seconds: float) -> None:
@@ -117,7 +127,7 @@ def no_canary(text: str) -> None:
         assert value not in text, value
 
 
-# --- gates: line 1 or 1b first, a window, unverified only ---------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def test_a_propose_before_line_1_is_refused_and_sends_nothing() -> None:
@@ -140,7 +150,7 @@ async def test_a_closed_window_refuses_the_values() -> None:
     site = CallbackSite()
     tools = make(site)
     await offered(tools)
-    tools.window.close(End.ESCALATION)
+    win(tools).close(End.ESCALATION)
     assert parsed(await tools.propose_callback_details(NAME, NUMBER))["status"] == "refused"
     assert site.attempts == []
 
@@ -149,14 +159,14 @@ async def test_line_1_and_line_1b_both_open_the_offer() -> None:
     tools = make(CallbackSite(), window_open=False)
     first = parsed(tools.offer(callback_committed=True, unanswered=False))
     assert first["instruction"].startswith(cd.LINE_1)
-    assert tools.window.is_open
+    assert win(tools).is_open
     other = make(CallbackSite(), window_open=False)
     assert parsed(other.offer(callback_committed=True, unanswered=True))["instruction"].startswith(
         cd.LINE_1B
     )
 
 
-# --- propose: shape, read-back, no value in the result ----------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def test_both_values_held_say_read_back_and_carry_no_value() -> None:
@@ -213,7 +223,7 @@ async def test_a_value_of_the_wrong_type_gives_a_fixed_code_and_no_value() -> No
     no_canary(text)
 
 
-# --- confirm: a new caller turn, then one key, one body ---------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def test_confirm_in_the_same_turn_is_refused_and_sends_nothing() -> None:
@@ -236,7 +246,7 @@ async def test_a_committed_save_gives_line_5_exactly_with_one_key_and_the_exact_
     assert UUID_HEX.fullmatch(saves[0].key or "")
     assert saves[0].body == {"ticket_id": TICKET, "name": NAME, "number": NUMBER_STORED}
     assert site.saved == {TICKET: saves[0].body}
-    assert tools.window.is_open is False
+    assert win(tools).is_open is False
 
 
 async def test_the_save_never_goes_through_the_receptionist_client() -> None:
@@ -260,7 +270,7 @@ async def test_a_refused_or_failed_save_gives_line_8_and_one_attempt(behaviour: 
     assert site.saved == {}
 
 
-async def test_a_lost_answer_after_the_commit_is_replayed_with_the_same_key_and_gives_line_5() -> None:
+async def test_a_lost_answer_after_a_commit_replays_the_key_and_gives_line_5() -> None:
     site = CallbackSite(plan=["commit_then_timeout"])
     tools = make(site)
     await confirmed(tools)
@@ -307,7 +317,7 @@ async def test_operation_in_progress_past_the_bound_gives_line_8() -> None:
     assert len({a.key for a in attempts}) == 1
 
 
-async def test_a_save_past_the_time_bound_is_unknown_and_gives_line_8_without_another_send() -> None:
+async def test_a_save_past_the_time_bound_is_unknown_gives_line_8_and_sends_nothing_more() -> None:
     site = CallbackSite(plan=["hold"])
     tools = make(site, budget_s=0.05)
     await confirmed(tools)
@@ -329,7 +339,7 @@ async def test_a_second_save_of_the_same_ticket_under_a_new_key_is_refused() -> 
     assert len(site.saved) == 1
 
 
-# --- two calls at once, stop, cancellation ----------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def _until_attempt(site: CallbackSite, count: int = 1) -> None:
@@ -384,7 +394,7 @@ async def test_a_cancelled_send_keeps_its_key_and_sends_nothing_more() -> None:
     assert len(site.methods(TRUSTED_PRINCIPAL, SET_METHOD)) == 1
 
 
-# --- line 9, the one message, line 10 and 11 --------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def _saved(site: CallbackSite) -> ct.CallbackTools:
@@ -477,7 +487,7 @@ async def test_no_line_9_and_no_message_after_a_save_that_was_not_committed() ->
     assert site.methods(RECEPTIONIST_PRINCIPAL, ESCALATE_METHOD) == []
 
 
-# --- canary: nothing of the caller's values in a result, a log record or a repr ---------------------
+# --------------------------------------------------------------------------------------------------
 
 
 async def test_the_canary_is_in_no_result_no_log_record_and_no_repr(

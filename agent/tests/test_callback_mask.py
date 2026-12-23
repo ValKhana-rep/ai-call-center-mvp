@@ -221,3 +221,43 @@ def test_the_placeholder_is_one_of_the_stored_redaction_kinds() -> None:
     kind = cm.KIND
     assert kind == "code"
     assert f"[redacted:{cm.KIND}]" == PLACE
+
+
+# -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("held_name", "said"),
+    [
+        ("José", "my name is Jose"),
+        ("José", "my name is JOSÉ"),
+        ("Jose", "my name is José"),
+        ("Núñez", "it is Nunez"),
+        ("Nunez", "it is Núñez"),
+        ("Zoë", "it is Zoe"),
+        ("Zoe", "it is Zoë"),
+        (
+            "Jose\u0301",
+            "it is José",
+        ),  # a decomposed accent in the held value, a precomposed one said
+        ("O'Brien", "it is O\u2019Brien"),  # a curly apostrophe said
+        ("O\u2019Brien", "it is O'Brien"),
+    ],
+)
+def test_a_name_matches_with_and_without_accents_and_both_apostrophes(
+    held_name: str, said: str
+) -> None:
+    out = mask_text(said, held(held_name, None))
+    assert PLACE in out, (held_name, said)
+
+
+@pytest.mark.parametrize(
+    ("held_name", "text"),
+    [
+        ("José", "Josephine is here"),  # not inside another word
+        ("Jose", "Josefina called"),
+        ("Zoe", "Zoella wrote"),
+    ],
+)
+def test_an_accent_match_is_still_a_whole_word(held_name: str, text: str) -> None:
+    assert mask_text(text, held(held_name, None)) == text
