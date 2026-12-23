@@ -213,7 +213,8 @@ async def test_p9_a_correction_during_the_save_gives_line_9_with_the_saved_resul
     site.release.set()
     text = parsed(await task)
     assert text["status"] == "saved"
-    assert cd.LINE_5 in text["instruction"] and cd.LINE_9 in text["instruction"]
+    # stage 2e, ruling: line 9 alone, never line 5 and line 9 together
+    assert text["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_9))
     assert _saves(site) == 1
 
 

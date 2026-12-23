@@ -376,11 +376,11 @@ async def test_two_confirms_and_a_propose_during_a_send_send_one_request_only() 
     during = parsed(await tools.propose_callback_details("Ada Lovelace", None))
     assert second["status"] == "refused" and during["status"] == "refused"
     site.release.set()
-    # stage 2d, polish 9: a value said during the save is a correction, so line 9 comes with the
-    # saved result (line 5 alone would hide it); still one request only
+    # stage 2e, ruling: a different value said during the save is a correction, so line 9 ALONE
+    # comes with the saved result (no promise, never line 5 beside it); still one request only
     saved = parsed(await first)
     assert saved["status"] == "saved"
-    assert cd.LINE_5 in saved["instruction"] and cd.LINE_9 in saved["instruction"]
+    assert saved["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_9))
     attempts = site.methods(TRUSTED_PRINCIPAL, SET_METHOD)
     assert len(attempts) == 1
 
