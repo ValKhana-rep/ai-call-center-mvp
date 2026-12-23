@@ -218,9 +218,7 @@ async def test_a_provider_error_is_not_applied_after_the_window_when_staff_took_
     assert shutdowns == []
 
 
-async def test_a_provider_error_still_ends_the_call_when_the_lock_is_held_and_it_still_applies() -> (
-    None
-):
+async def test_a_provider_error_still_ends_the_call_when_the_lock_held_past_the_window() -> None:
     ports = Ports()
     sup = _supervisor(ports)
     model = Model(LogSession(ports.log))

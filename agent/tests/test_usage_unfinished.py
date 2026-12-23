@@ -95,7 +95,7 @@ async def test_a_shutdown_that_cancels_a_close_waiting_at_the_limit_still_record
 
 
 async def test_an_expectation_for_a_session_already_counted_is_ignored() -> None:
-    # Review round 2, P6: the snapshot arrived first; a late expectation must not unmeasure the call.
+    # Review round 2, P6: the snapshot arrived first; a late expectation does not unmeasure it.
     ledger = _ledger()
     counted = object()
     ledger.add(_llm(100, 40), counted)

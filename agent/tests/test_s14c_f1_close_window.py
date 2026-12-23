@@ -1,8 +1,8 @@
-"""S1-4c F1 (review round 2, P4): the two close windows. The output stays on until the silence window;
-past the silence window (AI_SILENCE_AFTER_MS) the input and output are silenced and the
-state machine goes on while the close runs in its tracked task; only a close still open at the
-limit (AI_CLOSE_LIMIT_MS, in total) counts as missing. The windows are scaled down in these tests;
-the constants themselves are pinned at the end."""
+"""S1-4c F1 (review round 2, P4): the two close windows. The output stays on until the silence
+window. Past it (AI_SILENCE_AFTER_MS) the input and output are silenced and the state machine goes
+on while the close runs in its tracked task. Only a close still open at the limit
+(AI_CLOSE_LIMIT_MS, in total) counts as missing. The windows are scaled down in these tests; the
+constants themselves are pinned at the end."""
 
 from __future__ import annotations
 
