@@ -549,18 +549,19 @@ The key must differ from `ACC_CALL_ADMISSION_KEY` and from `LIVEKIT_API_SECRET`.
 
 ### Make the two files
 
-Under rootless Docker the host sees the subordinate UIDs, not 1000 and 10001, so the owners must be set from inside a container. This one command runs once, with the receptionist image you already built (`RECEPTIONIST_IMAGE`, a Debian-based image with `sh` and the coreutils). Its entrypoint is the worker's, so `--entrypoint sh` replaces it. The command uses no network, sets `umask 077`, refuses to overwrite either file, and prints nothing of the key:
+Under rootless Docker the host sees the subordinate UIDs, not 1000 and 10001, so the owners must be set from inside a container. This one command runs once, with the receptionist image you already built (`RECEPTIONIST_IMAGE`, a Debian-based image with `sh` and the coreutils). Its entrypoint is the worker's, so `--entrypoint sh` replaces it. The command uses no network, sets `umask 077`, refuses to overwrite either file, stops if a directory does not exist (`--mount` never creates one), and prints nothing of the key:
 
 ```bash
 docker run --rm --network none --user 0 --entrypoint sh \
-  -v "<RECEPTIONIST_SECRETS_DIR>:/worker" \
-  -v "<FRAPPE_KEY_DIR>:/frappe" \
+  --mount type=bind,source="<RECEPTIONIST_SECRETS_DIR>",target=/worker \
+  --mount type=bind,source="<FRAPPE_KEY_DIR>",target=/frappe \
   <RECEPTIONIST_IMAGE> -eu -c '
     umask 077
     for f in /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key; do
       if [ -e "$f" ]; then echo "refused: $f already exists" >&2; exit 1; fi
     done
     key="$(head -c 32 /dev/urandom | base64 | tr "+/" "-_" | tr -d "=\n")"
+    [ "${#key}" -eq 43 ] || { echo "refused: key generation failed" >&2; exit 1; }
     printf "%s" "$key" > /worker/ACC_CALL_ACTION_KEY
     printf "%s" "$key" > /frappe/acc_call_action_key
     chown 10001:0 /worker/ACC_CALL_ACTION_KEY
@@ -573,8 +574,8 @@ If the command stops part way, remove whatever it wrote (see Turning off, step 4
 
 ```bash
 docker run --rm --network none --user 0 --entrypoint stat \
-  -v "<RECEPTIONIST_SECRETS_DIR>:/worker:ro" \
-  -v "<FRAPPE_KEY_DIR>:/frappe:ro" \
+  --mount type=bind,source="<RECEPTIONIST_SECRETS_DIR>",target=/worker,readonly \
+  --mount type=bind,source="<FRAPPE_KEY_DIR>",target=/frappe,readonly \
   <RECEPTIONIST_IMAGE> -c '%u:%g %a %n' /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key
 ```
 
@@ -602,17 +603,17 @@ Each step must pass before the next one starts. Run the Frappe and worker comman
 ### Turning off
 
 1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed: Frappe reads the flag on each request.
-2. In the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values, then run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
-3. Remove the site config key `ai_call_center_call_action_key_file`: with `bench --site <site> set-config --delete` if your Bench supports that flag, otherwise by hand from the site's `site_config.json` (never print that file). Remove `-f deploy/compose/compose.call-action.yaml` from the Frappe file list, and recreate `backend` with `up -d --no-deps --force-recreate backend`.
+2. In the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values, then, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
+3. Remove the site config key (the value `None` deletes it): `"${FRAPPE_COMPOSE[@]}" exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Then remove `-f deploy/compose/compose.call-action.yaml` from the Frappe file list, and recreate `backend` with `up -d --no-deps --force-recreate backend`.
 4. Delete both files with a container, the same way they were made:
-   `docker run --rm --network none --user 0 --entrypoint rm -v "<RECEPTIONIST_SECRETS_DIR>:/worker" -v "<FRAPPE_KEY_DIR>:/frappe" <RECEPTIONIST_IMAGE> -f /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key`
+   `docker run --rm --network none --user 0 --entrypoint rm --mount type=bind,source="<RECEPTIONIST_SECRETS_DIR>",target=/worker --mount type=bind,source="<FRAPPE_KEY_DIR>",target=/frappe <RECEPTIONIST_IMAGE> -f /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key`
 
 ### New key
 
 There is no overlap: a new key is never accepted next to the old one.
 
-1. Set `call_hold_recovery_enabled` to 0 in AI Settings. Wait at least 60 seconds, the lifetime of a capability, before you replace any file.
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed.
 2. Delete both files (Turning off, step 4). The command in "Make the two files" refuses to overwrite, so the old files must go first.
 3. Make the two files again with the same command.
-4. Recreate both containers: `backend` (`up -d --no-deps --force-recreate backend`) and the worker (`up -d`, with the same `--env-file`).
+4. Recreate both containers: `backend` (`up -d --no-deps --force-recreate backend`) and, with no call running, the worker (`docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d --force-recreate`). `--force-recreate` is required: the settings did not change, so a plain `up -d` would leave the worker running with the old key.
 5. Check as in step 6 of the operator order, then set `call_hold_recovery_enabled` to 1 last.
