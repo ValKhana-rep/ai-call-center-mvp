@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import threading
 from typing import Any
 from unittest.mock import patch
 
@@ -33,6 +34,7 @@ from ai_call_center.tests.support import (
 	Principal,
 	assert_native_mcp_refused,
 	http,
+	set_enable_mcp,
 	unique,
 )
 from ai_call_center.tests.test_nod02c_management import ManagementTestCase
@@ -394,6 +396,40 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		response, corr = self.mcp(headers, rpc("tools/list"))
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
+
+	def test_a_request_never_reads_a_stale_system_settings_copy(self) -> None:
+		"""``set_single_value`` clears only Redis. This process's copy of System Settings is dropped by
+		the invalidator thread a moment later, so a request sent at once could still see the old
+		``enable_mcp``. Here that thread is held back for the whole block: the copy stays stale, the old
+		way of switching on still answers 404 (the control that proves the fault), and
+		``set_enable_mcp`` answers 403 at once."""
+		plain = self.residue.user("stale-plain", ["Desk User"], keys=False)
+		headers = self.bearer(plain)
+		cc = frappe.client_cache
+		self.assertIsNotNone(cc)
+		self.assertTrue(cc.healthy)  # a switched-off copy would make the test prove nothing
+		self.assertTrue(cc.invalidator_thread.is_alive())
+		real_pop = cc._pop
+
+		def held_back(key: bytes) -> None:
+			if threading.current_thread() is not cc.invalidator_thread:
+				real_pop(key)
+
+		with patch.object(cc, "_pop", new=held_back):
+			set_enable_mcp(0)
+			response, corr = self.mcp(headers, rpc("tools/list"))  # also fills the copy with "off"
+			self.assertEqual(response.status, 404, response.body)
+			self.no_rows(corr)
+			frappe.db.set_single_value("System Settings", "enable_mcp", 1)  # old way: copy not cleared
+			frappe.db.commit()
+			response, corr = self.mcp(headers, rpc("tools/list"))
+			self.assertEqual(response.status, 404, response.body)  # control: the copy is still stale
+			self.no_rows(corr)
+			set_enable_mcp(1)
+			response, corr = self.mcp(headers, rpc("tools/list"))
+			self.assertEqual(response.status, 403, response.body)
+			self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
+		set_enable_mcp(1)  # the copy may be stale again once the patch is gone: clear it for the next test
 
 	def test_native_mcp_is_refused_for_every_caller_without_a_nod_role(self) -> None:
 		"""I3, default deny (docs/12 §2.5): Desk users with any ordinary role, Agent, Sales User and System Manager,
