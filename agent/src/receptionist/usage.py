@@ -201,6 +201,18 @@ class CallUsage:
         if self._guard is not None:
             self._guard.close()
 
+    def emit_unavailable(self, missing: int, model_sessions: int) -> None:
+        """The whole-call line when a session's usage is missing: no measured fields, so the line
+        is never read as a full measurement. Logged once, like :meth:`emit`."""
+        if self._emitted:
+            return
+        self._emitted = True
+        logger.info(
+            "call usage: unavailable=1 missing_sessions=%d model_sessions=%d",
+            missing,
+            model_sessions,
+        )
+
     def emit(self, usage: _UsageArg) -> None:
         """Log the usage line once per call; later calls do nothing. A single usage, or a list
         summed over every session of the call."""
@@ -238,7 +250,10 @@ class CallUsageLedger:
 
     def expect(self, token: object) -> None:
         """A session whose close went past the limit: its snapshot is missing until it arrives.
-        Until then the aggregate is not measured, so the reservation settles at its full value."""
+        Until then the aggregate is not measured, so the reservation settles at its full value. A
+        session already counted (its snapshot arrived first) is not expected again (review P6)."""
+        if any(item is token for item in self._counted):
+            return
         if not any(item is token for item in self._expected):
             self._expected.append(token)
 
@@ -274,6 +289,10 @@ class CallUsageLedger:
         aggregate = self.aggregate()
         line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
         logger.info("usage.aggregate: %s model_sessions=%d", line, aggregate.model_sessions)
+        if self._expected:
+            # A session is still missing (review P7): the line says so and gives no measured fields.
+            self._collector.emit_unavailable(len(self._expected), len(self._usages))
+            return
         # The harness's whole-call line (call usage:, with the guard fields) over every session.
         self._collector.emit(list(self._usages))
 

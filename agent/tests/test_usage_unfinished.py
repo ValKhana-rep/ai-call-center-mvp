@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+
+import pytest
 
 from receptionist import call_contract as cc
 from receptionist.call_state import Event
@@ -89,3 +92,29 @@ async def test_a_shutdown_that_cancels_a_close_waiting_at_the_limit_still_record
     await settle()
     assert "session.close" in ports.log
     assert GUEST  # the guest identity is the call's
+
+
+async def test_an_expectation_for_a_session_already_counted_is_ignored() -> None:
+    # Review round 2, P6: the snapshot arrived first; a late expectation must not unmeasure the call.
+    ledger = _ledger()
+    counted = object()
+    ledger.add(_llm(100, 40), counted)
+    ledger.expect(counted)
+    assert _measured(ledger.aggregate())
+    assert ledger.aggregate().fields["llm_in"] == "100"
+
+
+def test_the_final_usage_line_says_unavailable_while_a_session_is_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Review round 2, P7: a partial total is never printed as a full call usage line.
+    ledger = _ledger()
+    ledger.add(_llm(100, 40), object())
+    ledger.expect(object())
+    with caplog.at_level(logging.INFO, logger="receptionist.usage"):
+        ledger.emit()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("call usage:")]
+    assert len(lines) == 1
+    assert "unavailable=1" in lines[0]
+    assert "missing_sessions=1" in lines[0]
+    assert "llm_in=" not in lines[0]
