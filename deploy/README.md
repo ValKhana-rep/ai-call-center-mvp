@@ -531,3 +531,88 @@ Enforce only after `$remote_addr` is shown to be the real client. If it is a pro
 nginx drops the inherited `add_header` lines in any block that has its own. A location that adds a header must also `include /etc/nginx/snippets/security_headers.conf;`, or its responses lose the headers above. The image build checks this on the rendered server template: its only such location (the attachment rule for `/files/`) includes the snippet, and the pages under `/azure-haven/` are served by locations that inherit it.
 
 The build cannot see what is added on a host. **The Hub's hand-added `^~ /azure-haven/` location is Hub-only: it must include `security_headers.conf`.** The same applies to a bind-mounted template copy. After a change, check the response headers of a page under `/azure-haven/` and of an uploaded `/files/` file.
+
+## 16. Staff call actions: the call-action key (S1-4c E)
+
+Staff Hold, Resume, Return to AI and Hang up on a live call are signed by Frappe and verified offline by the voice worker. The contract is [`docs/receptionist/contracts/hold-capability.md`](../docs/receptionist/contracts/hold-capability.md). This section sets up the key and the switches. Nothing here runs in CI, and the feature stays off until the last step.
+
+### Two files, one key
+
+The key is 32 random bytes, written as base64url text without padding (43 characters). Two files hold the same text, each with mode 400:
+
+- `ACC_CALL_ACTION_KEY` in `RECEPTIONIST_SECRETS_DIR`, owned by the worker's user (UID 10001). The worker reads it at `/run/secrets/ACC_CALL_ACTION_KEY`. The entrypoint does not load it into the environment.
+- `acc_call_action_key` in a host directory you choose (`<FRAPPE_KEY_DIR>`), owned by Frappe's user (UID 1000). The overlay `compose.call-action.yaml` mounts it read-only at `/run/secrets/acc_call_action_key`, in the `backend` service only.
+
+Why two files: the worker refuses a key file that group or others can read, and the two sides run as different users, so one file cannot serve both at mode 400. Why text: the worker's checks can refuse a raw 32-byte file, so the key is stored as base64url text, which both sides read the same way (they strip whitespace and use the file's text bytes, at least 32 bytes).
+
+The key must differ from `ACC_CALL_ADMISSION_KEY` and from `LIVEKIT_API_SECRET`. The worker refuses a call-action key equal to either. Never print the key, never commit it, and never paste it into a chat or an issue.
+
+### Make the two files
+
+Under rootless Docker the host sees the subordinate UIDs, not 1000 and 10001, so the owners must be set from inside a container. This one command runs once, with the receptionist image you already built (`RECEPTIONIST_IMAGE`, a Debian-based image with `sh` and the coreutils). Its entrypoint is the worker's, so `--entrypoint sh` replaces it. The command uses no network, sets `umask 077`, refuses to overwrite either file, and prints nothing of the key:
+
+```bash
+docker run --rm --network none --user 0 --entrypoint sh \
+  -v "<RECEPTIONIST_SECRETS_DIR>:/worker" \
+  -v "<FRAPPE_KEY_DIR>:/frappe" \
+  <RECEPTIONIST_IMAGE> -eu -c '
+    umask 077
+    for f in /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key; do
+      if [ -e "$f" ]; then echo "refused: $f already exists" >&2; exit 1; fi
+    done
+    key="$(head -c 32 /dev/urandom | base64 | tr "+/" "-_" | tr -d "=\n")"
+    printf "%s" "$key" > /worker/ACC_CALL_ACTION_KEY
+    printf "%s" "$key" > /frappe/acc_call_action_key
+    chown 10001:0 /worker/ACC_CALL_ACTION_KEY
+    chown 1000:1000 /frappe/acc_call_action_key
+    chmod 400 /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key
+  '
+```
+
+If the command stops part way, remove whatever it wrote (see Turning off, step 4) before you run it again. Check owners and modes, which shows names, numbers and modes only, never content:
+
+```bash
+docker run --rm --network none --user 0 --entrypoint stat \
+  -v "<RECEPTIONIST_SECRETS_DIR>:/worker:ro" \
+  -v "<FRAPPE_KEY_DIR>:/frappe:ro" \
+  <RECEPTIONIST_IMAGE> -c '%u:%g %a %n' /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key
+```
+
+Expect `10001:0 400` for the worker file and `1000:1000 400` for Frappe's file. A host-side `stat` shows the subordinate UIDs and is not the check.
+
+### Operator order
+
+Each step must pass before the next one starts. Run the Frappe and worker commands from the repository root.
+
+1. **Versions.** Deploy the server and the worker versions that contain S1-4c A, B, C, D and F1. Server first, worker second.
+2. **Files.** Make the two files (above).
+3. **Frappe.** Add `-f deploy/compose/compose.call-action.yaml` to the Frappe stack's file list (the `FRAPPE_COMPOSE` array in section 3). Set `ACC_CALL_ACTION_FRAPPE_KEY_FILE=<FRAPPE_KEY_DIR>/acc_call_action_key` in the file given to that stack's `--env-file`. Then recreate `backend` only, because a plain restart adds no mount:
+   `"${FRAPPE_COMPOSE[@]}" up -d --no-deps --force-recreate backend`
+   Then set the site config key, which holds the path inside the container (not a secret):
+   `"${FRAPPE_COMPOSE[@]}" exec backend bench --site <site> set-config ai_call_center_call_action_key_file /run/secrets/acc_call_action_key`
+4. **Worker variables.** In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d` with no call running. Use `up -d`: a changed Compose variable reaches the container only when Compose recreates it. A plain `restart` keeps the old environment. Put the two variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`: the `environment:` block sets them from `--env-file` first, so a value in `RECEPTIONIST_ENV_FILE` is replaced by the empty value.
+   `<desk-origin>` is the HTTPS origin the staff Desk is served from: scheme, host and port, with no path and no trailing slash. It is the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md). The placeholder form is `https://<hub-name>:<acc-https-port>`.
+5. **HTTPS mount.** Add the `/acc-worker` mount by following [`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md) (sections 3a to 4), with `WORKER_HANDOFF_PATH=/acc-worker`. That one mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix. If the handoff mount was added at another path before, remove it first with the runbook's rollback helper.
+6. **Checks.** The handoff listener must be running (`HANDOFF_ENDPOINT_ENABLED=true`, section 12). Both checks are POSTs to the loopback port. The first, with a Desk origin and a token that is not valid, must print `401`. The second, with a foreign origin, must print `403`:
+   `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: <desk-origin>' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
+   `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://foreign.invalid' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
+   Any other code stops the rollout. Do not continue to step 7.
+7. **Last: the switch.** In the Desk, open AI Settings and set the Check field `call_hold_recovery_enabled` to 1, then save. Nothing before this step may enable it.
+
+### Turning off
+
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed: Frappe reads the flag on each request.
+2. In the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values, then run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
+3. Remove the site config key `ai_call_center_call_action_key_file`: with `bench --site <site> set-config --delete` if your Bench supports that flag, otherwise by hand from the site's `site_config.json` (never print that file). Remove `-f deploy/compose/compose.call-action.yaml` from the Frappe file list, and recreate `backend` with `up -d --no-deps --force-recreate backend`.
+4. Delete both files with a container, the same way they were made:
+   `docker run --rm --network none --user 0 --entrypoint rm -v "<RECEPTIONIST_SECRETS_DIR>:/worker" -v "<FRAPPE_KEY_DIR>:/frappe" <RECEPTIONIST_IMAGE> -f /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key`
+
+### New key
+
+There is no overlap: a new key is never accepted next to the old one.
+
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings. Wait at least 60 seconds, the lifetime of a capability, before you replace any file.
+2. Delete both files (Turning off, step 4). The command in "Make the two files" refuses to overwrite, so the old files must go first.
+3. Make the two files again with the same command.
+4. Recreate both containers: `backend` (`up -d --no-deps --force-recreate backend`) and the worker (`up -d`, with the same `--env-file`).
+5. Check as in step 6 of the operator order, then set `call_hold_recovery_enabled` to 1 last.

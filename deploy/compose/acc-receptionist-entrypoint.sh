@@ -9,6 +9,8 @@ set -eu
 
 SECRETS_DIR="${RECEPTIONIST_SECRETS_DIR:-/run/secrets}"
 
+# Not in this list on purpose: the worker reads its call-action key file itself (deploy/README.md section 16).
+
 for name in \
   LIVEKIT_API_KEY \
   LIVEKIT_API_SECRET \
