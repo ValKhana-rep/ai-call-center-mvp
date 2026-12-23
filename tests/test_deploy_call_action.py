@@ -48,7 +48,7 @@ RECREATE_RE = re.compile(r"force-recreate([^\n`]*)")
 HTTPS_HOST_RE = re.compile(r"https://([^/\s'\"`,)<>]+)")
 PLACEHOLDER_OR_RESERVED_RE = re.compile(
     r"^(localhost|127\.0\.0\.1|CHANGE_ME.*|HUB_TAILNET_NAME.*|[a-z0-9.-]+\.(invalid|test|example))"
-    r"(:\d+|:[A-Z_<>\w-]+)?$"
+    r"(:\d+|:[\w<>-]+)?$"
 )
 
 
