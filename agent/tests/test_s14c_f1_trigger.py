@@ -10,6 +10,7 @@ stop queued behind an event that moved the call's clock on is applied, not refus
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,7 @@ from tests.test_s14c_f1_endings import (
 from tests.test_supervisor import SECOND, settle
 
 
-def _trigger(sup, shutdowns: list[str], audits: list[str]) -> CallEndTrigger:
+def _trigger(sup: Any, shutdowns: list[str], audits: list[str]) -> CallEndTrigger:
     return CallEndTrigger(
         supervisor=lambda: sup,
         shutdown=shutdowns.append,
@@ -136,7 +137,7 @@ async def test_a_provider_error_ends_the_call_once_in_every_open_session_state(s
     model = Model(LogSession(ports.log))
     await reach(sup, ports, state, model)
     model = Model(LogSession(ports.log))  # the open session of the state (the transfer closed one)
-    sup.attach_ai_session(model)  # type: ignore[arg-type]
+    sup.attach_ai_session(model)
     shutdowns: list[str] = []
     trigger = _trigger(sup, shutdowns, [])
     trigger.request(cc.EVENT_SESSION_LOST, when=_lost_when(sup, model))

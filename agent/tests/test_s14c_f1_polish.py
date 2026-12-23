@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,7 +24,6 @@ from receptionist.model_session import ModelSession
 from receptionist.say_lines import LINE_RECOVERY, LineSpeaker
 from receptionist.spend import CallSpendGuard
 from tests.test_s14c_f1_endings import (
-    STAFF,
     LogSession,
     Model,
     Ports,
@@ -31,7 +31,7 @@ from tests.test_s14c_f1_endings import (
     reach,
 )
 from tests.test_spend_guard import spend_settings
-from tests.test_supervisor import SECOND, settle
+from tests.test_supervisor import SECOND, STAFF, settle
 
 
 class _IO:
@@ -89,6 +89,11 @@ def test_silencing_switches_input_and_output_and_raises_the_first_error_after_bo
     assert log == ["input:False", "output:False"]  # both switched off, the error raised after
 
 
+def _holding(sup: Any) -> Callable[[], Any]:
+    """The supervisor supplier of a trigger (read on each request, so the test holds one)."""
+    return lambda: sup
+
+
 async def test_a_line_waiting_for_the_callback_record_is_not_spoken_once_the_call_stops() -> None:
     release = asyncio.Event()
     audits: list[str] = []
@@ -100,12 +105,12 @@ async def test_a_line_waiting_for_the_callback_record_is_not_spoken_once_the_cal
 
     speaker = LineSpeaker(
         current_ai=lambda: None,  # a speaking session would record say.no_session otherwise
-        submit_line_done=lambda: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        submit_line_done=lambda: asyncio.sleep(0),
         reason_of=lambda: "unanswered",
         floor_is_ai=lambda: True,
         audit=audits.append,
         promise=promise,
-        stopping=lambda: stopping["value"],  # type: ignore[call-arg]
+        stopping=lambda: stopping["value"],
     )
     await speaker(f"ai.say:{LINE_RECOVERY}")  # the line waits for the callback record
     stopping["value"] = True  # the call stops while the line waits
@@ -204,7 +209,7 @@ async def test_a_stop_in_escalation_requested_and_in_returned_to_ai_ends_each_on
         from receptionist.call_wiring import CallEndTrigger
 
         CallEndTrigger(
-            supervisor=lambda sup=sup: sup,
+            supervisor=_holding(sup),
             shutdown=lambda _reason: None,
             tasks=set(),
             audit=lambda _name: None,
