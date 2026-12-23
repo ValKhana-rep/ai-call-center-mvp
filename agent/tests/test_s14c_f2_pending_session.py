@@ -339,7 +339,10 @@ async def test_a_start_effect_silences_a_session_that_still_waits(sdk: Sdk) -> N
         sdk.start_gate.set()
         await settle()
         assert not sdk.started[1].silent
+        numbered = call.sup._recovery_seq
         await call.sup._run_effect("ai.session_start:seeded")
+        # numbered and silenced in the step itself, before the new start's task has run
+        assert call.sup._recovery_seq == numbered + 1
         assert sdk.started[1].silent
     adopted = await retry_adopted(call, sdk)
     assert adopted is sdk.started[2]
