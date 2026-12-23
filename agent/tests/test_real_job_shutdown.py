@@ -159,6 +159,8 @@ async def test_a_call_that_ends_runs_our_shutdown_once_with_a_shutdown_reason(ca
     assert call.job.proc._shutdown_fut.result().reason == "call ended"
     call.assert_shut_down_once()
     assert call.count(STORE) == 1
+    # One request: the shutdown sends none for a room a step has deleted.
+    assert call.job.api.room.delete_room.await_count == 1
 
 
 async def test_a_job_shutdown_with_no_reason_runs_our_shutdown_once(call: Call) -> None:
@@ -251,11 +253,15 @@ async def test_a_lost_room_ends_the_call_with_one_reason(
     _one_of_each(call)
 
 
+@pytest.mark.parametrize(
+    ("deletion", "requests"), [("never_answers", 3), ("answers", 1), ("fails_once", 2)]
+)
 @pytest.mark.parametrize("how", ["planned_restart", "our_code_crashes"])
 async def test_the_records_are_written_before_the_room_is_deleted(
-    call: Call, monkeypatch: pytest.MonkeyPatch, how: str
+    call: Call, monkeypatch: pytest.MonkeyPatch, how: str, deletion: str, requests: int
 ) -> None:
-    """A deletion that never answers holds up none of them and loses none of them."""
+    """A deletion that never answers holds up none of them and loses none of them. Only a
+    deletion that failed is tried again."""
     monkeypatch.setattr(room_adapter, "DELETE_LIMIT_S", 1.0)
     made = _supervisor(monkeypatch)
     call.job.cut_entrypoint_wait(monkeypatch, 0.05)
@@ -263,12 +269,15 @@ async def test_the_records_are_written_before_the_room_is_deleted(
     written: list[tuple[int, int, int]] = []  # end_log, end_session, transcript at the deletion
     began: list[float] = []
 
-    async def stalled(*_args: Any, **_kwargs: Any) -> None:
+    async def delete(*_args: Any, **_kwargs: Any) -> None:
         began.append(loop.time())
         written.append((call.count(END_LOG), call.count(END), call.count(STORE)))
-        await asyncio.sleep(3600)
+        if deletion == "never_answers":
+            await asyncio.sleep(3600)
+        if deletion == "fails_once" and len(began) == 1:
+            raise TimeoutError("synthetic")
 
-    call.job.api.room.delete_room.side_effect = stalled
+    call.job.api.room.delete_room.side_effect = delete
     crash = asyncio.Event()
     if how == "our_code_crashes":
 
@@ -289,6 +298,7 @@ async def test_the_records_are_written_before_the_room_is_deleted(
         crash.set()
     await call.job.finished()
     assert written[0] == (1, 1, 1) and began[0] - since < 0.8
+    assert len(began) == requests
     error = None if how == "planned_restart" else "synthetic crash in the middle of the call"
     call.assert_shut_down_once(entry_error=error)
     assert call.count(STORE) == 1

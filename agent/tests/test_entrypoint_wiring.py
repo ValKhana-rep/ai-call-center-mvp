@@ -602,7 +602,11 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     )
     ctx = _Ctx(CALL_KEY, probe.events)
     heard: dict[str, Any] = {}
-    # P-363: the adapter, the handoff and ``caller_present`` read the presence, not the room.
+
+    def listen(event: str, handler: Any) -> None:  # keeps the listeners, so a test can call them
+        heard.setdefault(event, handler)
+
+    ctx.room.on = listen  # type: ignore[method-assign]
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     (handoff,) = built
     (supervisor,) = probe.supervisors
