@@ -16,3 +16,4 @@
   host. One sentence now points to the Preview, then Demo rule in the project profile. The pull request rules
   add two lines: a lane change updates the verify-acc skill in the same PR, and a queued PR has its
   `PASS <full sha> round N` comment. No gate, clearance, Full Stop or merge rule changes.
+- AGENTS.md: the 400-line PR limit counts product code only; a larger PR gives its reason in one line.

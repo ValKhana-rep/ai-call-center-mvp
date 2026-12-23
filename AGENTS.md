@@ -80,8 +80,9 @@ The shared ValKhana rules read their project values from this table.
 
 ### PR scope and review flow
 
-- PR size: about 400 changed lines, excluding generated files and lockfiles, with one
-  acceptance criterion per PR. The implementation brief carries its acceptance criteria
+- PR size: about 400 changed lines of product code, with one acceptance criterion per PR.
+  Tests, documents, generated files and lockfiles do not count. A larger PR says why in one
+  line of its text (owner decision 2026-12-23). The implementation brief carries its acceptance criteria
   and any accepted limitations (L-n).
 - Start the exact-head review once the fast `root-checks` job passes on that head.
 - Round 1 lists all findings at once. Round 2 and later are delta reviews (prior findings
