@@ -970,6 +970,23 @@ class HandoffRuntime:
         if text is not None and self._notify is not None:
             self._notify(text)
 
+    def grant_confirmed(self) -> None:
+        """The worker's microphone grant was confirmed: a completion that was held back for it
+        starts its hold again (``may_complete``)."""
+        if not self._closed:
+            self._reevaluate()
+
+    def withdraw_ungranted(self) -> None:
+        """The worker's microphone grant failed during an admission: the admission is over and
+        nothing completes for it. The AI stays held, as the call is back in its hold: this
+        runtime gives up its own hold without releasing it. A new grant admits again."""
+        admission = self._admission
+        if admission is None or self.transferred:
+            return
+        self._cancel_hold(release=False)
+        self._held = False
+        self._withdraw(admission)
+
     def reopen(self) -> None:
         """After a committed transfer the call may return to the AI and escalate again: accept the
         next escalation. A no-op when the call was not transferred."""

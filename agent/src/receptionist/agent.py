@@ -1211,7 +1211,10 @@ async def receptionist_session(ctx: JobContext) -> None:
             caller_present=lambda: binding.guest_identity in ctx.room.remote_participants,
             admitting=supervisor.admitting,
             admit=supervisor.admit_staff,
-            may_complete=lambda: supervisor.machine.ctx.floor == cc.FLOOR_STAFF,
+            may_complete=supervisor.may_complete,
+        )
+        supervisor.watch_grants(
+            confirmed=handoff.grant_confirmed, failed=handoff.withdraw_ungranted
         )
         handoff.attach(ctx.room)
 

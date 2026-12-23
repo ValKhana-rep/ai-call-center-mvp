@@ -255,8 +255,8 @@ async def _staff_hold(
 
 
 async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -> None:
-    """The resume with every LiveKit call stalled, with the real limits: two grants, the revoke
-    of the way out, then T54's removal. 8 s of limits (10 s with a track to mute)."""
+    """The resume with every LiveKit call stalled, with the real limits: two grants, then the
+    revoke and the removal of the way out. 8 s of limits (10 s when the mute stalls too)."""
     room = SocketRoom()
     audits: list[str] = []
     sup, ports = await _staff_hold(server, room, audits)
@@ -269,15 +269,15 @@ async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -
     took = time.monotonic() - start
     assert 7.9 < took < 11.5, took
     assert "floor.grant_failed" in audits
-    # Still publishing after every call failed: the silence check ends the call (fail closed).
-    await _until(lambda: sup.machine.ended)
-    assert sup.machine.ctx.end_reason == "floor_unverifiable"
+    # The handoff is committed: the call stays a transfer, under the staff grace (T55).
+    assert sup.machine.state == cc.STATE_TRANSFERRED
+    assert cc.TIMER_STAFF_GRACE in sup.machine.ctx.timers
     await sup.aclose()
     await ports.settle_late_tries(0.1)
 
 
 @pytest.mark.usefixtures("short_limits")
-async def test_a_grant_that_fails_twice_on_resume_counts_as_staff_left(
+async def test_a_grant_that_fails_twice_on_resume_stays_a_transfer_with_the_grace(
     server: SocketServer,
 ) -> None:
     audits: list[str] = []
@@ -285,8 +285,8 @@ async def test_a_grant_that_fails_twice_on_resume_counts_as_staff_left(
     server.plan["UpdateParticipant"] = ["stall", "stall", "ok"]
     server.requests.clear()
     await sup.capability("cap.resume", sup.machine.ctx.epoch)
-    assert sup.machine.state in cc.RECOVERY_STATES
-    assert sup.machine.ctx.recovery_reason == "staff_left"
+    assert sup.machine.state == cc.STATE_TRANSFERRED
+    assert cc.TIMER_STAFF_GRACE in sup.machine.ctx.timers
     assert _permissions(server) == [True, True, False]  # granted twice, then revoked
     assert "RemoveParticipant" in server.methods()
     await sup.aclose()

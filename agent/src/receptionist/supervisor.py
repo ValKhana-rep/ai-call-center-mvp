@@ -269,6 +269,10 @@ class CallSupervisor:
         self._recovery_seq = 0
         # A microphone grant that failed: the staff leave the call after the step that asked.
         self._grant_failed = False
+        # A microphone grant sent and not confirmed: no handoff completes meanwhile.
+        self._grant_open = False
+        self._grant_confirmed: Callable[[], None] | None = None
+        self._grant_withdraw: Callable[[], None] | None = None
         # A staff member whose failed grant was never undone for certain (neither the revoke nor
         # the removal got its answer): no AI audio until they are shown to be silent.
         self._unshown: str | None = None
@@ -378,6 +382,25 @@ class CallSupervisor:
         if role == cc.ROLE_STAFF:
             return self._machine.ctx.staff.identity
         return None
+
+    def may_complete(self) -> bool:
+        """Whether the handoff may be completed: the staff have the floor and the server has
+        confirmed their microphone grant. Live audio is no proof of it."""
+        return self._machine.ctx.floor == cc.FLOOR_STAFF and not self._grant_open
+
+    def watch_grants(self, *, confirmed: Callable[[], None], failed: Callable[[], None]) -> None:
+        """The handoff runtime's two hooks: a grant was confirmed (a completion that waited for
+        it may run), or an admission's grant failed (the admission is withdrawn). Both are called
+        under the call's lock and must not wait."""
+        self._grant_confirmed, self._grant_withdraw = confirmed, failed
+
+    def _call_hook(self, hook: Callable[[], None] | None) -> None:
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception as exc:
+            logger.warning("handoff hook failed (%s)", type(exc).__name__)
 
     # -- inputs --------------------------------------------------------------------------------
 
@@ -539,15 +562,19 @@ class CallSupervisor:
         return result
 
     async def _drop_ungranted_staff(self) -> None:
-        """The microphone grant failed: the staff member counts as having left (T54, T75; T45
-        during an admission). A request that was cut off may still have worked, so the microphone
-        is revoked, and the rows that remove nobody get a removal here. Runs under the lock, as
-        the next step after the one that asked for the grant."""
+        """The microphone grant failed. A request that was cut off may still have worked, so the
+        microphone is revoked and the person removed. During an admission it is a failed admission
+        (T45: back to the hold) and nothing was committed. After the handoff committed it stays a
+        transfer, and the staff grace applies (T55, then T57): the person may come back. Runs
+        under the lock, as the next step after the one that asked for the grant."""
         identity = self._machine.ctx.staff.identity
         if identity is None or self._closed or self._machine.ended:
             return
         self._ports.audit("floor.grant_failed")
         sid = self._machine.ctx.staff.sid
+        committed = self._machine.state in STAFF_CALL_STATES
+        if not committed:
+            self._call_hook(self._grant_withdraw)  # before any await: it completes nothing
         confirmed = False
         try:
             await self._floor.revoke(cc.ROLE_STAFF)
@@ -555,13 +582,12 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("staff microphone not revoked (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
-        if self._machine.state not in STAFF_CALL_STATES:  # T54 and T75 remove by their row
-            try:
-                await self._ports.remove_participant(identity, self._ports.now_ms())
-                confirmed = True
-            except Exception as exc:
-                logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
-                self._ports.audit("effect.failed")
+        try:
+            await self._ports.remove_participant(identity, self._ports.now_ms())
+            confirmed = True
+        except Exception as exc:
+            logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
         if not confirmed:
             self._unshown = identity
         if self._closed or self._machine.ended:
@@ -574,7 +600,7 @@ class CallSupervisor:
                 cc.EVENT_STAFF_DISCONNECTED,
                 at_ms=self._machine.ctx.now,
                 sid=sid,
-                reason=cc.REASON_CLIENT_INITIATED,
+                reason=cc.REASON_TRANSIENT if committed else cc.REASON_CLIENT_INITIATED,
             )
         )
 
@@ -643,6 +669,7 @@ class CallSupervisor:
                 self._shown_silent(self._identity_for(arg))
         elif head == "lk.grant_publish":
             # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
+            self._grant_open = True
             try:
                 await self._floor.restore(arg.partition(":")[0])
             except FloorError:
@@ -650,6 +677,9 @@ class CallSupervisor:
             except Exception:
                 self._grant_failed = True
                 raise
+            self._grant_open = False
+            self._shown_silent(self._identity_for(cc.ROLE_STAFF))  # admitted again
+            self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
             if identity is not None:
