@@ -368,3 +368,78 @@ async def test_b5_a_bound_that_passes_before_the_first_send_is_8a() -> None:
     text = parsed(await tools.confirm_callback_details())
     assert text == {"status": "not_saved", "instruction": _said(cd.LINE_8A)}
     assert site.attempts == []
+
+
+# --- stage 2f ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["store_then_500", "error"])
+async def test_2f_a_500_on_the_first_send_is_8b(answer: str) -> None:
+    site = CallbackSite(plan=[answer])
+    tools = tools_for(site)
+    await _read_back(tools)
+    text = parsed(await tools.confirm_callback_details())
+    assert text == {"status": "not_saved", "instruction": _said(cd.LINE_8B)}
+
+
+@pytest.mark.parametrize("code", ["internal_error", "unavailable"])
+def test_2f_a_failure_is_not_a_refusal(code: str) -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_started()
+    c.confirm()
+    c.begin_send()
+    assert c.sent(code, maybe_landed=False).line == cd.LINE_8B
+
+
+@pytest.mark.parametrize(
+    ("args", "names", "numbers"),
+    [
+        (("Zedmarker", 7700900123), ["Zedmarker"], ["7700900123", "07700900123"]),
+        ((["Zedmarker"], "+44 7700 900123"), ["Zedmarker"], ["+447700900123"]),
+        ((4155550123, None), [], ["4155550123", "04155550123"]),
+    ],
+)
+async def test_2f_a_wrong_type_reaches_the_mask_and_no_result_or_log(
+    args: tuple[Any, ...],
+    names: list[str],
+    numbers: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tools = tools_for(CallbackSite())
+    tools.offer(callback_committed=True, unanswered=False)
+    with caplog.at_level(logging.DEBUG):
+        result = await tools.propose_callback_details(*args)
+    assert parsed(result)["status"] == "invalid_arguments"
+    held_names, held_numbers = tools.collection.masking_values()
+    assert [v.reveal() for v in held_names] == names
+    assert [v.reveal() for v in held_numbers] == numbers
+    seen = result + "".join(repr(r.__dict__) for r in caplog.records)
+    for marker in ("Zedmarker", "900123", "5550123"):
+        assert marker not in seen
+
+
+@pytest.mark.parametrize("args", [(None, None), ("1", None), ("", "")])
+async def test_2f_no_usable_value_after_a_save_gives_no_line_9(args: tuple[Any, ...]) -> None:
+    tools = tools_for(CallbackSite())
+    await _read_back(tools)
+    await tools.confirm_callback_details()
+    text = parsed(await tools.propose_callback_details(*args))
+    assert text == {"status": "refused", "reason": "sent"}
+
+
+async def test_2f_the_same_values_written_differently_after_a_save_are_the_saved_answer() -> None:
+    tools = tools_for(site := CallbackSite())
+    await _read_back(tools)
+    await tools.confirm_callback_details()
+    text = parsed(await tools.propose_callback_details(f"  {NAME} ", "+447700900777"))
+    assert text == {"status": "saved", "instruction": cd.LINE_5}
+    assert _saves(site) == 1
+
+
+async def test_2f_a_first_value_of_a_wrong_type_does_not_ask_for_both() -> None:
+    tools = tools_for(CallbackSite())
+    tools.offer(callback_committed=True, unanswered=False)
+    text = parsed(await tools.propose_callback_details(None, 447700900777))  # type: ignore[arg-type]
+    assert "as text" in text["instruction"] and "both" not in text["instruction"]

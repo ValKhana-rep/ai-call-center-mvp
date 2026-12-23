@@ -264,7 +264,8 @@ async def test_the_save_never_goes_through_the_receptionist_client() -> None:
     assert len(site.methods(TRUSTED_PRINCIPAL, SET_METHOD)) == 1
 
 
-@pytest.mark.parametrize("behaviour", ["refuse", "invalid", "conflict", "error"])
+# stage 2f: "error" (a 500) left this list: the write can remain, so it is 8b (test_callback_stage2e)
+@pytest.mark.parametrize("behaviour", ["refuse", "invalid", "conflict"])
 async def test_a_refused_or_failed_save_gives_line_8a_and_one_attempt(behaviour: str) -> None:
     site = CallbackSite(plan=[behaviour])
     tools = make(site)
@@ -463,7 +464,8 @@ async def test_the_fixed_message_text_is_the_spec_text_and_names_no_value() -> N
     )
     site = CallbackSite()
     tools = await _saved(site)
-    await tools.propose_callback_details(NAME, NUMBER)
+    # stage 2f: line 9 only for a value that differs (this proposed the saved values again)
+    await tools.propose_callback_details("Ada Lovelace", None)
     tools.caller_turn_started()
     await tools.confirm_callback_details()
     message = site.methods(RECEPTIONIST_PRINCIPAL, ESCALATE_METHOD)[0].body["summary"]
