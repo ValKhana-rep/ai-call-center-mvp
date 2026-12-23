@@ -58,6 +58,7 @@ Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visi
 | `acc-call-hangup` | button | opens `acc-call-hangup-confirm`; shown in `transferred` and `staff_hold` |
 | `acc-call-hangup-confirm` | dialog | "End the call for the guest?" with `acc-call-hangup-confirm-yes` (requests `hang_up`) and `acc-call-hangup-confirm-no` |
 | `acc-call-hold-timer` | text | hold elapsed and the time left before the AI takes the call back |
+| `acc-call-limit-warning` | text, `role="status"` | "This call will end soon. Offer the caller a callback."; empty until 120 s or less are left by the metadata clock's `max_call_in_ms`; from the admission on, once per Join, then it stays until the staff member is out of the call; a missing or null limit shows nothing |
 | `acc-call-voice` | element | guest level meter, `aria-hidden="true"` |
 | `acc-call-audio-sink` | div | remote audio elements |
 | `acc-call-ended` | text | end or hand-back message, `aria-live="assertive"` |
