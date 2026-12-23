@@ -474,7 +474,13 @@ def test_the_private_sdk_names_the_cleanup_relies_on_are_still_there() -> None:
 
     async def check() -> None:
         session: AgentSession[None] = AgentSession()
-        for name in ("_room_io", "_activity", "_next_activity", "_forward_audio_atask"):
+        for name in (
+            "_room_io",
+            "_activity",
+            "_next_activity",
+            "_forward_audio_atask",
+            "_started",
+        ):
             assert hasattr(session, name), name
         room_io = RoomIO(
             agent_session=session,
