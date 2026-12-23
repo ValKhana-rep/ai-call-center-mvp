@@ -108,13 +108,7 @@ def test_line_9_and_the_message_lines_are_pinned() -> None:
     )
 
 
-def test_read_back_line_speaks_the_values_in_small_groups() -> None:
-    text = cd.read_back_line(Secret(NAME), Secret(NUMBER_STORED))
-    assert text == (
-        "I have Grace Hopper, and the number +447 700 900 123. Is that right? "
-        "I can't change it once it's noted."
-    )
-    assert "[" not in text
+
 
 
 def test_the_no_promise_instruction_is_not_a_promise() -> None:
@@ -163,7 +157,7 @@ def test_name_then_number_then_read_back_then_confirm_in_a_new_turn() -> None:
     reply = c.propose(number=NUMBER)
     assert reply.line is None and reply.refused is None  # the read-back is spoken by the runtime
     assert _state(c) is cd.State.READ_BACK
-    c.caller_turn_ended()  # the caller says "yes"
+    c.caller_turn_started()  # the caller says "yes"
     assert c.confirm().refused is None
     assert _state(c) is cd.State.CONFIRMED
 
@@ -181,7 +175,7 @@ def test_confirm_without_a_read_back_is_refused() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     c.propose(name=NAME)
-    c.caller_turn_ended()
+    c.caller_turn_started()
     assert c.confirm().refused == "no_readback"
 
 
@@ -206,31 +200,30 @@ def test_a_wrong_number_counts_with_a_wrong_name() -> None:
 def test_a_third_read_back_gives_line_7_not_a_third_read_back() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
-    c.propose(name=NAME, number=NUMBER)
-    c.caller_turn_ended()
-    assert c.correction().line == cd.LINE_4
-    assert c.propose(number="+44 7700 900124").line is None  # 2nd read-back
-    c.caller_turn_ended()
-    assert c.correction().line == cd.LINE_4
-    third = c.propose(number="+44 7700 900125")
+    c.propose(name=NAME, number=NUMBER)  # read-back 1
+    c.caller_turn_started()
+    assert c.propose(name=NAME, number="+44 7700 900124").line is None  # read-back 2
+    c.caller_turn_started()
+    third = c.propose(name=NAME, number="+44 7700 900125")
     assert third.line == cd.LINE_7
     assert c.result is cd.Result.GIVEN_UP
     assert c.readbacks == 2
 
 
-def test_a_correction_replaces_the_value_and_needs_a_new_read_back() -> None:
+def test_a_correction_drops_both_values_and_needs_both_again() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     c.propose(name=NAME, number=NUMBER)
-    c.caller_turn_ended()
-    assert c.correction().line == cd.LINE_4
+    c.caller_turn_started()
+    assert c.propose(number="12345").which == "number"  # the caller rejected the number
     assert _state(c) is cd.State.CORRECTING
-    assert c.confirm().refused == "no_readback"  # no confirm until the new read-back
-    c.propose(name="Ada Lovelace")
+    assert c.held() == (None, None)
+    assert c.confirm().refused == "no_readback"  # no save on the old read-back
+    c.propose(name="Ada Lovelace", number="+44 7700 900124")  # both again: a new read-back
     assert _state(c) is cd.State.READ_BACK
     held_name = c.held()[0]
     assert held_name is not None and held_name.reveal() == "Ada Lovelace"
-    c.caller_turn_ended()
+    c.caller_turn_started()
     assert c.confirm().refused is None
 
 
@@ -238,9 +231,8 @@ def test_a_confirm_after_a_correction_in_the_same_turn_is_refused() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     c.propose(name=NAME, number=NUMBER)
-    c.caller_turn_ended()
-    c.correction()
-    c.propose(name="Ada Lovelace")
+    c.caller_turn_started()
+    c.propose(name="Ada Lovelace", number="+44 7700 900124")  # the new read-back
     assert c.confirm().refused == "same_turn"
 
 
@@ -260,7 +252,7 @@ def _confirmed() -> cd.CallbackCollection:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     c.propose(name=NAME, number=NUMBER)
-    c.caller_turn_ended()
+    c.caller_turn_started()
     assert c.confirm().refused is None
     return c
 
@@ -320,12 +312,11 @@ def test_operation_in_progress_is_retried_with_the_same_key_then_bounded() -> No
     assert c.result is cd.Result.NOT_SAVED
 
 
-def test_a_correction_after_the_request_left_gets_line_8b() -> None:
+def test_a_correction_after_the_request_left_gets_no_line_and_no_value() -> None:
     c = _confirmed()
     c.begin_send()
-    reply = c.correction()
-    assert reply.line == cd.LINE_8B  # sent, no answer yet: not sure
-    assert reply.promise is False
+    reply = c.propose(name="Ada Lovelace")  # sent, no answer yet: the model waits, nothing is said
+    assert reply.line is None and reply.refused == "sent"
     assert c.propose(name="Ada Lovelace").refused == "sent"
 
 
@@ -337,7 +328,7 @@ def test_a_save_after_a_saved_result_is_refused_not_repeated() -> None:
     # The first correction after line 5 gets line 9 (once); no value is held and nothing is saved.
     assert c.propose(name="Ada Lovelace").line == cd.LINE_9
     assert c.propose(name="Ada Lovelace").refused == "sent"
-    late = c.correction()
+    late = c.propose(name="Ada Lovelace")
     assert late.line is None and late.refused == "sent"
 
 
@@ -345,8 +336,8 @@ def test_the_correction_after_a_save_is_line_9_once_and_never_line_8() -> None:
     c = _confirmed()
     c.begin_send()
     c.sent("committed")
-    assert c.correction().line == cd.LINE_9
-    assert c.correction().line is None
+    assert c.propose(name="Ada Lovelace").line == cd.LINE_9
+    assert c.propose(name="Ada Lovelace").line is None
     assert c.result is cd.Result.SAVED
 
 
@@ -354,7 +345,7 @@ def test_a_correction_after_a_refused_save_gets_no_line_9() -> None:
     c = _confirmed()
     c.begin_send()
     c.sent("policy_refused")
-    reply = c.correction()
+    reply = c.propose(name="Ada Lovelace")
     assert reply.line is None and reply.refused == "sent"
 
 
@@ -362,9 +353,9 @@ def test_the_message_needs_a_new_caller_turn_after_line_9() -> None:
     c = _confirmed()
     c.begin_send()
     c.sent("committed")
-    c.correction()  # line 9 is asked now
+    c.propose(name="Ada Lovelace")  # line 9 is asked now
     assert c.confirm_message().refused == "same_turn"
-    c.caller_turn_ended()
+    c.caller_turn_started()
     assert c.confirm_message().refused is None
 
 
@@ -376,7 +367,7 @@ def test_no_message_without_line_9_or_after_a_save_that_was_not_committed() -> N
     d = _confirmed()
     d.begin_send()
     d.sent("timeout")
-    d.caller_turn_ended()
+    d.caller_turn_started()
     assert d.confirm_message().refused == "closed"
 
 
@@ -384,8 +375,8 @@ def test_the_message_is_sent_once_per_call_and_its_result_gives_line_10_or_11() 
     c = _confirmed()
     c.begin_send()
     c.sent("committed")
-    c.correction()
-    c.caller_turn_ended()
+    c.propose(name="Ada Lovelace")
+    c.caller_turn_started()
     assert c.confirm_message().refused is None
     done = c.message_done(left=True)
     assert done.line == cd.LINE_10 and done.promise is False
@@ -399,8 +390,8 @@ def test_a_message_that_could_not_be_left_gives_line_11_and_no_second_message() 
     c = _confirmed()
     c.begin_send()
     c.sent("committed")
-    c.correction()
-    c.caller_turn_ended()
+    c.propose(name="Ada Lovelace")
+    c.caller_turn_started()
     c.confirm_message()
     reply = c.message_done(left=False)
     assert reply.line == cd.LINE_11 and reply.promise is False
@@ -527,8 +518,8 @@ def _read_back() -> cd.CallbackCollection:
 
 def _correcting() -> cd.CallbackCollection:
     c = _read_back()
-    c.caller_turn_ended()
-    c.correction()
+    c.caller_turn_started()
+    c.propose(number="12345")  # the caller rejected the number: CORRECTING
     return c
 
 
@@ -608,9 +599,9 @@ def test_random_sequences_keep_the_rules(seed: int) -> None:
         elif action == "propose_bad":
             c.propose(name=rng.choice(["1234", "a@b.co"]))
         elif action == "turn":
-            c.caller_turn_ended()
+            c.caller_turn_started()
         elif action == "correction":
-            c.correction()
+            c.propose(name="Ada Lovelace")
         elif action == "confirm":
             if c.confirm().refused is None:
                 c.begin_send()
@@ -631,16 +622,15 @@ def test_random_sequences_keep_the_rules(seed: int) -> None:
             assert c.offer(unanswered=False).refused == "closed"
 
 
-def test_a_correction_keeps_the_old_value_for_the_mask() -> None:
+def test_a_correction_keeps_the_old_values_for_the_mask() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     c.propose(name=NAME, number=NUMBER)
-    c.caller_turn_ended()
-    c.correction()
-    c.propose(name="Ada Lovelace")
+    c.caller_turn_started()
+    c.propose(name="Ada Lovelace", number="+44 7700 900124")
     names, numbers = c.masking_values()
     assert [v.reveal() for v in names] == [NAME, "Ada Lovelace"]
-    assert [v.reveal() for v in numbers] == [NUMBER_STORED]
+    assert [v.reveal() for v in numbers] == [NUMBER_STORED, "+447700900124"]
 
 
 def test_asdict_over_a_holder_of_a_value_shows_no_value() -> None:

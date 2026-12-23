@@ -251,10 +251,12 @@ def test_no_other_end_allows_a_reopen(end: End) -> None:
     assert w.open("HD-0001", callback_committed=True, verified=False) is False
 
 
-def test_a_different_ticket_gets_its_own_window() -> None:
+def test_a_different_ticket_gets_no_second_window_in_the_same_call() -> None:
     clock = FakeClock()
-    opened(clock, "HD-0001")
-    assert window(clock).open("HD-0002", callback_committed=True, verified=False) is True
+    window = CallbackWindow(clock=clock, scheduler=clock)
+    assert window.open("HD-0001", callback_committed=True, verified=False) is True
+    window.close(End.ESCALATION)
+    assert window.open("HD-0002", callback_committed=True, verified=False) is False
 
 
 # -------------------------------------------------------------------------------------------------
