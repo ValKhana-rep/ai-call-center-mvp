@@ -482,6 +482,7 @@ async def test_a_booking_settled_before_the_close_keeps_todays_line(
         assert (await answer(r, ref))["result"] == "confirmed"
         await agent._booking.tools.book(SLOT_1400)  # settled: the server answered
         ms = model_session(agent)
+        assert ms.action_unsettled()  # not read before the close, even with nothing in flight
         await ms.aclose()
         assert not ms.action_unsettled()
         seed = await seed_of(
