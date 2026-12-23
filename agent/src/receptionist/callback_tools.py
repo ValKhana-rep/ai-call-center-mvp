@@ -138,6 +138,7 @@ class CallbackTools:
         window: CallbackWindow | None = None,
         may_collect: Callable[[], bool] = lambda: True,
         budget_s: float = SAVE_BUDGET_S,
+        message_budget_s: float = MESSAGE_BUDGET_S,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
         backoff_s: float = RETRY_BACKOFF_S,
     ) -> None:
@@ -151,6 +152,7 @@ class CallbackTools:
         self.outcome: CallOutcome | None = None
         self._may_collect = may_collect
         self._budget_s = budget_s
+        self._message_budget_s = message_budget_s
         self._sleep = sleep
         self._backoff_s = backoff_s
         self._save_key: str | None = None  # made once, on the first send
@@ -165,6 +167,22 @@ class CallbackTools:
         return (
             window is not None and self.collection.result is cd.Result.NONE and not window.is_open
         )
+
+    def decline_callback_details(self) -> str:
+        """The caller does not want the name and number noted (no arguments, no server call).
+
+        It acts only while the window is open and nothing has been sent. Otherwise it does nothing
+        and says so. Then the held values are dropped (kept for the mask) and no offer is made
+        again."""
+        window = self.window
+        if window is not None and not window.is_open:
+            return _out("nothing_to_do")
+        reply = self.collection.decline()
+        if reply.refused is not None:
+            return _out("nothing_to_do")
+        if window is not None:
+            window.close(End.DECLINED)
+        return _out("declined", instruction=cd.instruction_for(reply))
 
     def caller_turn_ended(self) -> None:
         self.collection.caller_turn_ended()
@@ -265,12 +283,14 @@ class CallbackTools:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._budget_s
         reply = cd.Reply()
+        sends = 0  # the sends of this save so far: an earlier one may have landed
         try:
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     reply = self.collection.sent(_NO_CODE)  # the time bound: unknown
                     break
+                sends += 1
                 try:
                     outcome = await asyncio.wait_for(
                         self.trusted.call(SET_METHOD, body, idempotency_key=key), remaining
@@ -278,7 +298,10 @@ class CallbackTools:
                 except TimeoutError:
                     outcome = CallOutcome(method=SET_METHOD, status="unknown")
                 self.outcome = outcome
-                reply = self.collection.sent(_verdict(outcome, self.ticket_id))
+                maybe_landed = sends > 1 or outcome.attempts > 1
+                reply = self.collection.sent(
+                    _verdict(outcome, self.ticket_id), maybe_landed=maybe_landed
+                )
                 if not reply.retry:
                     break
                 await self._sleep(self._backoff_s)
@@ -315,7 +338,7 @@ class CallbackTools:
                 escalate(
                     self.frappe, self.ledger, "message", self._summary(), category=MESSAGE_CATEGORY
                 ),
-                MESSAGE_BUDGET_S,
+                self._message_budget_s,
             )
             left = _status_of(text) == "committed"
         except TimeoutError:
