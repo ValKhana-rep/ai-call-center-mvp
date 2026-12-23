@@ -13,7 +13,8 @@ from livekit import api, rtc
 
 class SocketServer:
     """``plan[method]`` is a list of behaviours taken one per request: "stall" (accept, never
-    answer), "fail" (HTTP 500), "ok", or a number (answer after that many seconds). The last one
+    answer), "fail" (HTTP 500),
+    "missing" (not found), "ok", or a number (answer after that many seconds). The last one
     stays for every further request; a method with no plan is answered at once."""
 
     def __init__(self) -> None:
@@ -70,11 +71,12 @@ class SocketServer:
                 if isinstance(how, float):
                     await asyncio.sleep(how)
                 status, body = "200 OK", b""
+                if how == "missing":
+                    status, body = "404 Not Found", b'{"code":"not_found","msg":"x"}'
                 if how == "fail":
                     status, body = "500 Internal Server Error", b'{"code":"internal","msg":"x"}'
-                writer.write(
-                    f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
-                )
+                reply = f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                writer.write(f"{reply}Content-Length: {len(body)}\r\n\r\n".encode() + body)
                 await writer.drain()
         except asyncio.IncompleteReadError, ConnectionError:
             return
@@ -97,6 +99,7 @@ class SocketRoom:
             source=rtc.TrackSource.SOURCE_MICROPHONE,
             subscribed=True,
             muted=False,
+            track=object(),
         )
         self.remote_participants[identity] = SimpleNamespace(
             identity=identity, track_publications={publication.sid: publication}
