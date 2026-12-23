@@ -19,9 +19,9 @@ README = ROOT / "deploy" / "README.md"
 HUB_DIR = ROOT / "deploy" / "hub-https"
 HUB_ENV_EXAMPLE = HUB_DIR / "hub-https.env.example"
 HUB_RUNBOOK = HUB_DIR / "RUNBOOK.md"
-CONFIG_PY = ROOT / "agent" / "src" / "receptionist" / "config.py"
+WORKER_SRC = ROOT / "agent" / "src" / "receptionist"
+WORKER_SETTING_FILES = (WORKER_SRC / "config.py", WORKER_SRC / "hold_capability.py")
 CONTRACT_PY = ROOT / "apps" / "ai_call_center" / "ai_call_center" / "hold_capability_contract.py"
-CHANGELOG_ENTRY = ROOT / "changelog.d" / "air-s1-4c-e.md"
 
 WORKER_ACTION_VARS = ("ACC_CALL_ACTION_KEY_FILE", "ACC_CALL_ACTION_ORIGIN")
 FRAPPE_VAR = "ACC_CALL_ACTION_FRAPPE_KEY_FILE"
@@ -126,7 +126,6 @@ def test_touched_text_holds_no_key_value_and_no_real_address() -> None:
         COMPOSE_ENV_EXAMPLE: _text(COMPOSE_ENV_EXAMPLE),
         HUB_ENV_EXAMPLE: _text(HUB_ENV_EXAMPLE),
         HUB_RUNBOOK: _text(HUB_RUNBOOK),
-        CHANGELOG_ENTRY: _text(CHANGELOG_ENTRY),
         README: _section_16(),
     }
     for path, text in checked.items():
@@ -134,20 +133,21 @@ def test_touched_text_holds_no_key_value_and_no_real_address() -> None:
             assert match.group(0) in ALLOWED_IPV4, f"{path.name}: an address is written out"
         for match in SECRET_LIKE_RE.finditer(text):
             assert not _looks_like_key(match.group(0)), f"{path.name}: a key-like value"
-    for path in (OVERLAY, CHANGELOG_ENTRY, README):
+    for path in (OVERLAY, README):
         for match in HTTPS_HOST_RE.finditer(checked[path]):
             host = match.group(1)
             assert PLACEHOLDER_OR_RESERVED_RE.match(host), f"{path.name}: a real-looking host"
 
 
-# Goes green only once PR D (S1-4c D: the worker's call-action route and its settings) is on main.
-# Until then the worker has no such settings, so this test fails. It is not skipped or xfailed.
+# The key file name is in hold_capability.py (KEY_FILE_ENV). The origin is in config.py only once PR D
+# is on main, so this test fails until then. It is not skipped or xfailed.
+# The quoted name is matched, so a docstring alone does not pass.
 def test_every_call_action_variable_given_to_the_worker_is_a_worker_setting() -> None:
     names = set(re.findall(r"^      (ACC_CALL_ACTION_[A-Z_]+):", _worker_environment(), re.M))
     assert names == set(WORKER_ACTION_VARS), "the worker environment block was not read"
-    config = _text(CONFIG_PY)
+    source = "\n".join(_text(path) for path in WORKER_SETTING_FILES)
     for name in names:
-        assert name in config, name
+        assert f'"{name}"' in source, name
 
 
 def test_section_16_names_match_the_files() -> None:
