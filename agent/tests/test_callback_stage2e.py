@@ -278,7 +278,8 @@ async def test_p4_the_retry_pause_is_limited_to_the_time_left(which: str) -> Non
     async def record(seconds: float) -> None:
         pauses.append(seconds)
 
-    site = CallbackSite(**{"plan" if which == "save" else "escalate_plan": ["timeout_before"]})
+    site = CallbackSite()
+    (site.plan if which == "save" else site.escalate_plan).append("timeout_before")
     tools = tools_for(site, sleep=record)
     tools._backoff_s, tools._budget_s, tools._message_budget_s = 30.0, 1.0, 1.0
     await _read_back(tools)
