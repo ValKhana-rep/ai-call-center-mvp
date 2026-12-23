@@ -501,8 +501,12 @@ class _Stub:
 
 
 def _register(router: HandoffRouter, call: _Call, room: str = CALL_KEY) -> None:
-    async def action(token: str, now: float, key: Secret) -> tuple[int, str | None]:
-        return await call.sup.capability_token(token, key=key, now=now, live_of=call.live)
+    async def action(
+        token: str, now: float, key: Secret, claim: Any = None
+    ) -> tuple[int, str | None]:
+        return await call.sup.capability_token(
+            token, key=key, now=now, live_of=call.live, claim=claim
+        )
 
     router.register(_Stub(), room=room, capability=action)  # type: ignore[arg-type]
 
