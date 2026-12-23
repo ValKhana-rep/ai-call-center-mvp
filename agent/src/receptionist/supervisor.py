@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
+# The one row that accepts a recovery.ready and keeps its session (call-state.md, T62).
+ADOPT_ROW = "T62"
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
 # pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
 # activity: a speech that does not stop on interruption is cancelled by the SDK after
@@ -256,6 +258,11 @@ class CallSupervisor:
         self._floor = FloorController(ports.floor, self._identity_for)
         self._lock = asyncio.Lock()
         self._ai: AISession | None = None
+        # S1-4c F2: started sessions the machine has not accepted yet. Each leaves this table
+        # exactly once: adopted, or closed by the one that took it out. And those the SDK closed
+        # while they waited, which are never adopted.
+        self._pending: dict[int, AISession] = {}
+        self._pending_lost: set[int] = set()
         self._recovery_seq = 0
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -379,6 +386,7 @@ class CallSupervisor:
         *,
         when: Callable[[], bool] | None = None,
         recheck: bool = False,
+        adopt: Callable[[], None] | None = None,
     ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
@@ -387,7 +395,9 @@ class CallSupervisor:
         pass is an input too: its time is read here, before the lock, so a pass queued behind a
         slow step never runs a timer that an input waiting behind it was in time for. With
         ``recheck`` the same ``when`` is read once more after the due timers have run and before
-        the input is dispatched (S1-4c F2, P-327); it must have no side effects."""
+        the input is dispatched (S1-4c F2, P-327); it must have no side effects. ``adopt`` makes a
+        pending session the call's AI when the input is accepted as ``recovery.ready`` (row T62),
+        before the transition's effects run."""
         arrived = self._ports.now_ms() if event is None else event.at_ms
         async with self._lock:
             if self._closed:  # shut down: no input changes the call or starts anything
@@ -402,7 +412,7 @@ class CallSupervisor:
                 return None
             result: Transition | Refused | None = None
             if event is not None:
-                result = await self._dispatch(event)
+                result = await self._dispatch(event, adopt=adopt)
             self._rearm()
             return result
 
@@ -460,6 +470,7 @@ class CallSupervisor:
         self,
         event: Event,
         on_commit: Callable[[tuple[int, str | None]], None] | None = None,
+        adopt: Callable[[], None] | None = None,
     ) -> Transition | Refused:
         before = self._machine.state
         at_ms = event.at_ms
@@ -472,6 +483,8 @@ class CallSupervisor:
         effect_ms = max(self._ports.now_ms(), at_ms)
         event = replace(event, at_ms=at_ms, effect_ms=effect_ms)
         result = self._machine.step(event)
+        if adopt is not None and isinstance(result, Transition) and result.row_id == ADOPT_ROW:
+            adopt()  # no await between the accepted ready and the adoption
         if isinstance(result, Refused) and result.reason == "time_backwards":
             # Not possible for an input of the supervisor after the clamp: loud, never silent.
             logger.warning("input refused as time_backwards (%s)", event.name)
@@ -545,7 +558,11 @@ class CallSupervisor:
             await self._close_ai_session()
         elif head == "ai.session_start":
             if not self._closed:  # nothing starts a session after the shutdown
-                self._spawn(self._start_recovery_session())
+                # The newer start supersedes every older one from here, not only once its task
+                # runs, and an older session still waiting is silent before it can begin.
+                self._recovery_seq += 1
+                self._silence_pending()
+                self._spawn(self._start_recovery_session(self._recovery_seq))
         elif head == "floor.verify_silent":
             if not self._closed:  # the rest of a row may run after the shutdown: no new task
                 self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
@@ -650,10 +667,30 @@ class CallSupervisor:
                 logger.warning("session keep-alive failed (%s)", type(exc).__name__)
                 self._ports.audit("keepalive.failed")
 
+    def _silence_pending(self) -> None:
+        for pending in self._pending.values():
+            self._silence_session(pending)
+
     async def _close_ai_session(self) -> None:
+        """Close the adopted session and every pending one: a step that closes the AI session
+        (a timeout, an end, the shutdown) comes before a pending session could be adopted."""
         session, self._ai = self._ai, None
+        self._silence_pending()  # before any await
+        claimed = list(self._pending.values())
+        self._pending.clear()
+        self._pending_lost.clear()
+        late: list[asyncio.Task[None]] = []
+        for pending in claimed:
+            self._ports.audit("recovery.late_session_closed")
+            # Its own task: a cancel of this step does not cancel the close.
+            closing = asyncio.ensure_future(self._close_bounded(pending, silence_now=True))
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
+            late.append(closing)
         if session is not None:
             await self._close_bounded(session)
+        if late:
+            await asyncio.wait(late)
         # RoomIO.aclose does not unpublish the agent's audio track: do it here, then the floor
         # check reads the room (no local audio publication may remain).
         await self._ports.unpublish_ai_audio()
@@ -761,8 +798,18 @@ class CallSupervisor:
                 logger.warning("unfinished session charge failed (%s)", type(exc).__name__)
 
     def attach_ai_session(self, session: AISession) -> None:
-        """Adopt the first session (started by the entrypoint) so it is closed on transfer."""
+        """Adopt the first session (started by the entrypoint) so it is closed on transfer. One
+        whose start returned after the call ended or shut down is silenced and closed."""
+        if self._closed or self._machine.ended:
+            self._ports.audit("ai.late_session_closed")
+            self._silence_session(session)
+            self._spawn(self._close_late_first(session))
+            return
         self._ai = session
+
+    async def _close_late_first(self, session: AISession) -> None:
+        await self._close_bounded(session, silence_now=True)
+        await self._ports.unpublish_ai_audio()
 
     async def _release_hold(self) -> None:
         """ai.release_hold (T31, T61). The release runs in the serial step; the recovery signal
@@ -803,9 +850,7 @@ class CallSupervisor:
         self._release_token = None
         return True
 
-    async def _start_recovery_session(self) -> None:
-        self._recovery_seq += 1
-        seq = self._recovery_seq
+    async def _start_recovery_session(self, seq: int) -> None:
         _START_SEQ.set(seq)  # this task's own context
         if self._blocked:
             # P-309: an old session that could not be silenced may still speak. No second AI
@@ -835,35 +880,67 @@ class CallSupervisor:
             if self.start_current():
                 await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
             return
-        if not self.start_current() or self._blocked:
-            # A start that finished after its timeout (T66), a refusal, a stop or the call's end:
-            # it is never adopted and never speaks.
-            self._ports.audit("recovery.late_session_closed")
-            # The same windows as any close (review P1); silenced at its start (review round 3).
-            await self._close_bounded(session, silence_now=True)
-            # Unpublish only when no newer AI can own the track on the room: no session is adopted,
-            # and either this is the newest start or the state is not a recovery state (STAFF holds
-            # the call, or it ended). In a recovery state a newer start may be pending: leave it.
-            if self._ai is None and (
-                seq == self._recovery_seq or self._machine.state not in cc.RECOVERY_STATES
-            ):
-                await self._ports.unpublish_ai_audio()
-            if self._blocked and self.start_current():
-                await self._start_skipped()
-            return
-        self._ai = session
-        # S1-4c F2 (P-327): bound to this start. A timeout that closes the session just adopted
-        # (T66) takes it away first, and then no recovery.ready may move the call on.
-        await self.submit(
-            self._event(cc.EVENT_RECOVERY_READY),
-            when=lambda: self._claim_start(session),
-            recheck=True,
-        )
+        # S1-4c F2: PENDING until the machine accepts its recovery.ready inside the lock. Nothing
+        # sees it as the call's AI before that; whatever comes first makes it late.
+        self._pending[id(session)] = session
+        try:
+            if self._claim_start(session):
+                await self.submit(
+                    self._event(cc.EVENT_RECOVERY_READY),
+                    when=lambda: self._claim_start(session),
+                    recheck=True,
+                    adopt=lambda: self._adopt(session),
+                )
+        except Exception as exc:
+            logger.warning("recovery session not adopted (%s)", type(exc).__name__)
+            self._ports.audit("recovery.start_failed")
+        finally:  # also on a cancel: never left neither adopted nor closed
+            await self._close_unadopted(session, seq)
 
     def _claim_start(self, session: AISession) -> bool:
-        """Read inside the lock: the session of this start is still the adopted one, and this is
-        still the newest start of a live recovery."""
-        return self._ai is session and self.start_current()
+        """Read inside the lock, with no side effects: this session still waits, it did not close
+        by itself, its start is still the newest of a live recovery, and no unsilenced session
+        forbids a second one."""
+        return (
+            id(session) in self._pending
+            and id(session) not in self._pending_lost
+            and self.start_current()
+            and not self._blocked
+        )
+
+    def _adopt(self, session: AISession) -> None:
+        del self._pending[id(session)]
+        self._ai = session
+
+    def session_closed_early(self, agent_session: object) -> None:
+        """An AgentSession that closed by itself. If it is still pending it is never adopted."""
+        for key, pending in self._pending.items():
+            if getattr(pending, "session", None) is agent_session:
+                self._pending_lost.add(key)
+
+    async def _close_unadopted(self, session: AISession, seq: int) -> None:
+        """The late path of a started session that was not adopted: it never speaks. Nothing to do
+        when it was adopted, or when a step that closed the AI session took it."""
+        if self._pending.pop(id(session), None) is None:
+            return
+        lost = id(session) in self._pending_lost
+        self._pending_lost.discard(id(session))
+        self._ports.audit("recovery.late_session_closed")
+        # The same windows as any close (review P1); silenced at its start (review round 3).
+        await self._close_bounded(session, silence_now=True)
+        # Unpublish only when no newer AI can own the track on the room: no session is adopted,
+        # and either this is the newest start or the state is not a recovery state (STAFF holds
+        # the call, or it ended). In a recovery state a newer start may be pending: leave it.
+        if self._ai is None and (
+            seq == self._recovery_seq or self._machine.state not in cc.RECOVERY_STATES
+        ):
+            await self._ports.unpublish_ai_audio()
+        if self._blocked and self.start_current():
+            await self._start_skipped()
+        elif lost and self.start_current():  # it died while it waited: as a start that failed
+            await self.submit(
+                self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
+            )
 
     async def _start_skipped(self) -> None:
         """No session for this start. A standing block on a wanted start fails the recovery (the

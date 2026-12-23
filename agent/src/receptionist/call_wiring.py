@@ -653,6 +653,8 @@ def close_wiring(
         # A late close of an OLD session must not record its reason over the newer session's, nor
         # stop the silence keeper of the held session (review polish 6). Only the current
         # session's close, or a close with no current session (the worker's own), counts.
+        # A session the SDK closed while it waited to be adopted is never adopted (S1-4c F2).
+        supervisor_ref.session_closed_early(session)
         current = supervisor_ref.ai_session
         if current is None or agent_session_of(current) is session:
             closing(event)
