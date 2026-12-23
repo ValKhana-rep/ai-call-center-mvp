@@ -87,6 +87,9 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   ticket of this session), `session_verified` (the session was verified at any time), `not_requested_callback`
   (`ai_callback` is not 1, `ai_handoff_type` is not `callback`, or `ai_handoff_status` is not `requested`),
   `ticket_not_open` (resolved or closed), `callback_details_already_saved`.
+  The ticket's status, callback flags and `acc_callback_details_at` are read in the locking read itself (`SELECT ...
+  FOR UPDATE`), so a change committed while the request waited for the lock is seen with `innodb_snapshot_isolation`
+  OFF; with it ON the same case answers a retryable `409 operation_in_progress`, and the retry is then refused.
 - **One save per ticket, ever.** Any earlier committed save on the ticket, in any session and with any values, refuses
   every later save with `callback_details_already_saved`, including a save of the same values under a new key. The
   worker retries a lost response with the SAME key. A reopened ticket does not get the values back.
@@ -122,24 +125,24 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   is refused with 403 (`ticket_guard`: the stale copy of the read-only fields differs from the stored values) until the
   form is reloaded; the save is not lost silently. This applies to every save of that ticket, not only to a callback
   change. Not tested by a bench test in G1.
-- Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket) empties
-  the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved ticket is
-  one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or `modified` when
-  that is empty). Per ticket: the expiry is re-checked by a locking read with `FOR UPDATE NOWAIT`, so a ticket reopened
-  after the listing is kept; a ticket that cannot be locked at once is skipped, logged by exception class only, and
-  caught by the next run; the job commits once per ticket cleared. A deadlock or "record has changed" (MariaDB 1213 or
-  1020, Frappe `QueryDeadlockError`) rolls back the whole transaction and stops the run without failing the job: the
-  tickets already cleared stay cleared, and the rest are caught by the next run. For each ticket cleared, the erasure
+- Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket)
+  empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved
+  ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or
+  `modified` when that is empty). Per ticket: the expiry is re-checked by a locking read with `FOR UPDATE NOWAIT`, so a
+  ticket reopened after the listing is kept; a ticket that cannot be locked at once is skipped, logged by exception
+  class only, and caught by the next run; the job commits once per ticket cleared. For each ticket cleared, the erasure
   and one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared` = 1, no
-  ticket name, no value) are written in ONE transaction and committed together: a row exists exactly when its ticket
-  was erased, and a rolled-back ticket has neither.
-  Outcomes per due ticket: erased; kept (no longer due when re-checked); locked (MariaDB answers `NOWAIT` with error
-  1205, raised by Frappe as `QueryTimeoutError`: skipped, a WARNING line, caught by the next run); any other failure
-  (rolled back alone, counted). When any other failure happened, one ERROR line is written with the counts and the
-  exception class name only. When tickets were due and NONE was erased, the job raises `PurgeFailed` (no cause, no
-  ticket name, no value in the message), so the scheduler marks the run Failed; a locked-only run does not raise. Log
-  lines carry no ticket name and no value. With developer mode on, the stored error of a failed run also holds local
-  variables, so ticket numbers (never a name or number of a caller) appear in it.
+  ticket name, no value) are written in ONE transaction and committed together: a row exists exactly when its ticket was
+  erased, and a rolled-back ticket has neither. Outcomes per due ticket: erased; kept (no longer due when re-checked);
+  locked (MariaDB answers `NOWAIT` with error 1205, raised by Frappe as `QueryTimeoutError`; a deadlock or "record has
+  changed", 1213 or 1020, `QueryDeadlockError`, counts the same): that ticket's transaction is rolled back, a WARNING
+  line is written, the run goes on with the next ticket, and the next run catches it; any other failure (rolled back
+  alone, counted). When any other failure happened, one ERROR line is written with the counts and the exception class
+  name only, and if NONE was erased the job raises `PurgeFailed` (no cause, no ticket name, no value in the message), so
+  the scheduler marks the run Failed. When tickets were due, NONE was erased and only locks or deadlocks happened, one
+  ERROR line with counts only is written and the job does not raise. Log lines carry no ticket name and no value. With
+  developer mode on, the stored error of a failed run also holds local variables, so ticket numbers (never a name or
+  number of a caller) appear in it.
 
 | Check | Where | Test |
 |---|---|---|

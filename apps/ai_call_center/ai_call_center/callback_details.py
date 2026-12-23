@@ -180,20 +180,23 @@ def _lock_refused(exc: BaseException) -> bool:
 def purge() -> int:
 	"""Daily job (hooks.py ``scheduler_events``): empty the three fields of every ticket past its limit.
 
-	Follows ``management.sweep_proposals``: a fresh transaction per ticket, the expiry re-checked under the ticket's
-	row lock (``NOWAIT``). For each ticket cleared, the erasure and its audit row are written in ONE transaction and
-	committed together. The audit row is count-only: details ``{"tickets_cleared": 1}``, no ticket name, no value.
-	A plain field update (``update_modified=False``): no ``doc.save``, so no Version row and no notification.
+	Follows ``management.sweep_proposals``: a fresh transaction per ticket, the expiry re-checked under the
+	ticket's row lock (``NOWAIT``). For each ticket cleared, the erasure and its audit row are written in ONE
+	transaction and committed together. The audit row is count-only: details ``{"tickets_cleared": 1}``, no
+	ticket name, no value. A plain field update (``update_modified=False``): no ``doc.save``, so no Version
+	row and no notification.
 
-	Outcomes per due ticket: erased; no longer due (kept); locked (skipped, caught by the next run, a WARNING line);
-	deadlock or "record has changed" (MariaDB 1213 or 1020, ``QueryDeadlockError``), which rolls the whole transaction
-	back and stops the run without failing it; any other failure (rolled back alone, counted, an ERROR line with the
-	exception class name and counts only). When tickets were due and some failed for another reason, one ERROR line
-	is written. When none was erased, the job raises :class:`PurgeFailed`, so the scheduler marks it Failed. Returns
-	the number of tickets erased."""
+	Outcomes per due ticket: erased; no longer due (kept); locked, which covers a lock that could not be taken
+	at once and a deadlock or "record has changed" (MariaDB 1213 or 1020, ``QueryDeadlockError``): that
+	ticket's transaction is rolled back, a WARNING line is written, the run goes on with the next ticket, and
+	the next run catches it; any other failure (rolled back alone, counted). When any other failure happened,
+	one ERROR line is written with counts and the exception class name only, and if nothing was erased the job
+	raises :class:`PurgeFailed`, so the scheduler marks it Failed. When tickets were due, none was erased and
+	only locks or deadlocks happened, one ERROR line with counts only is written and nothing is raised.
+	Returns the number of tickets erased."""
 	now = now_datetime()
 	due = _expired_names(now)
-	cleared = failed = 0
+	cleared = failed = locked = 0
 	failure = ""
 	for name in due:
 		frappe.db.rollback()  # fresh snapshot per ticket
@@ -210,13 +213,10 @@ def purge() -> int:
 				details={"tickets_cleared": 1},
 			)
 			frappe.db.commit()
-		except frappe.QueryDeadlockError as exc:
-			frappe.db.rollback()  # MariaDB has rolled back the whole transaction: this ticket and its row are undone
-			_purge_logger().warning({"event": "callback_details_purge_stopped", "error": type(exc).__name__})
-			break
 		except Exception as exc:
-			frappe.db.rollback()
-			if _lock_refused(exc):
+			frappe.db.rollback()  # this ticket's erasure and its audit row are undone together
+			if isinstance(exc, frappe.QueryDeadlockError) or _lock_refused(exc):
+				locked += 1
 				_purge_logger().warning(
 					{"event": "callback_details_purge_locked", "error": type(exc).__name__}
 				)
@@ -239,4 +239,9 @@ def purge() -> int:
 			raise PurgeFailed(
 				f"callback details purge: {failed} of {len(due)} due ticket(s) failed ({failure})"
 			) from None
+	elif locked and not cleared:
+		# every due ticket that was tried is blocked: not a failed job, but it must not pass in silence
+		_purge_logger().error(
+			{"event": "callback_details_purge_blocked", "due": len(due), "cleared": 0, "locked": locked}
+		)
 	return cleared

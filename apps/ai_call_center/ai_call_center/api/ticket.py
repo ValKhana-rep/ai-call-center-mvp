@@ -782,15 +782,18 @@ def set_callback_details(ticket_id: str, name: str, number: str) -> Outcome:
 	def execute(op: Any) -> journal.DomainResult:
 		if _ever_verified(session_id):
 			raise PolicyRefused("session_verified")
-		handoff.lock_ticket_row(ticket_id)
-		row = frappe.db.get_value(
-			TICKET,
+		# The gate fields are read IN the locking read: an ordinary read after the lock can answer from this
+		# transaction's older snapshot (innodb_snapshot_isolation OFF), for example after staff resolved the
+		# ticket while this request waited. Same row and same place in the lock order as
+		# handoff.lock_ticket_row.
+		rows = handoff._lock_row(
+			f"""SELECT status, ai_callback, ai_handoff_type, ai_handoff_status, acc_callback_details_at
+			FROM `tab{TICKET}` WHERE name = %s FOR UPDATE""",
 			ticket_id,
-			["status", "ai_callback", "ai_handoff_type", "ai_handoff_status"],
-			as_dict=True,
 		)
-		if row is None:
+		if not rows:
 			raise NotFound("not_found")
+		row = rows[0]
 		if frappe.db.get_value("HD Ticket Status", row.status, "category") == CLOSED_CATEGORY:
 			raise PolicyRefused("ticket_not_open")
 		requested = (
@@ -800,7 +803,7 @@ def set_callback_details(ticket_id: str, name: str, number: str) -> Outcome:
 		)
 		if not requested:
 			raise PolicyRefused("not_requested_callback")
-		if _callback_details_saved(ticket_id):
+		if row.acc_callback_details_at or _callback_details_saved(ticket_id):
 			raise PolicyRefused("callback_details_already_saved")
 		with ticket_guard.ai_ticket_write():
 			frappe.db.set_value(

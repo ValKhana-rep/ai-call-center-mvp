@@ -491,23 +491,39 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		canary_free(stored, "the stored traceback")
 		canary_free(str(failure), "the exception message")
 
-	def test_only_locked_tickets_do_not_raise(self) -> None:
+	def test_only_locks_and_deadlocks_write_one_error_line_and_do_not_raise(self) -> None:
 		session = self.new_session()
 		tickets = [self.escalate(session) for _ in range(2)]
 		for name in tickets:
 			self._saved(name, days_ago=31)
+		real = callback_details._expired_names
+
+		def blocked(now, name=None, lock=False):
+			if lock and name == tickets[0]:
+				raise frappe.QueryTimeoutError("locked")
+			if lock:
+				raise frappe.QueryDeadlockError("(1213, 'Deadlock found when trying to get lock')")
+			return real(now, name=name, lock=lock)
+
 		logger = MagicMock()
 		with patch.object(callback_details, "_purge_logger", return_value=logger):
-			with self._fail_lock_checks(None, frappe.QueryTimeoutError("locked")):
+			with patch.object(callback_details, "_expired_names", side_effect=blocked):
 				self.assertEqual(callback_details.purge(), 0)  # no raise
-		logger.error.assert_not_called()
+		logger.error.assert_called_once()
+		payload = logger.error.call_args.args[0]
+		self.assertEqual(set(payload), {"event", "due", "cleared", "locked"})  # counts only
+		self.assertEqual((payload["event"], payload["cleared"]), ("callback_details_purge_blocked", 0))
+		self.assertEqual(payload["due"], payload["locked"])
+		self.assertGreaterEqual(payload["locked"], 2)
+		self.assertEqual(logger.warning.call_count, payload["locked"])
+		canary_free(repr(payload), "the ERROR log line")
 		for name in tickets:
+			self.assertNotIn(name, repr(payload))
 			self.assertFalse(self.empty(name))
 
-	def test_a_deadlock_on_the_second_ticket_keeps_the_first_and_stops_the_run(self) -> None:
-		"""MariaDB 1213 or 1020 surfaces as QueryDeadlockError and rolls back the whole transaction. The first ticket
-		was committed by its own transaction and stays cleared; the run stops without raising; the rest are caught by
-		the next run."""
+	def test_a_deadlock_on_the_second_ticket_does_not_stop_the_run(self) -> None:
+		"""MariaDB 1213 or 1020 surfaces as QueryDeadlockError and rolls back that ticket's transaction. The
+		run goes on: the first and third tickets are cleared, the second is caught by the next run."""
 		session = self.new_session()
 		first, second, third = (self.escalate(session) for _ in range(3))
 		for name in (first, second, third):
@@ -522,23 +538,49 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 					raise frappe.QueryDeadlockError("(1213, 'Deadlock found when trying to get lock')")
 			return real(now, name=name, lock=lock)
 
-		with patch.object(callback_details, "_expired_names", side_effect=deadlock_on_second):
-			cleared_by_run = callback_details.purge()
-		self.assertEqual(len(locks), 2)  # the run stopped at the second lock: no third attempt
+		logger = MagicMock()
+		with patch.object(callback_details, "_purge_logger", return_value=logger):
+			with patch.object(callback_details, "_expired_names", side_effect=deadlock_on_second):
+				cleared_by_run = callback_details.purge()
+		self.assertEqual(len(locks), 3)  # every due ticket was tried
 		self.assertTrue(self.empty(first))
 		self.assertFalse(self.empty(second))
-		self.assertFalse(self.empty(third))
-		self.assertEqual(cleared_by_run, 1)
-		self.assertEqual(
-			frappe.db.count(
-				"AI Action Log",
-				{"action": callback_details.PURGE_ACTION, "creation": [">=", self.started_at]},
-			),
-			1,  # the first ticket's erasure and its row were committed together; the second's were rolled back
-		)
-		self.assertGreaterEqual(callback_details.purge(), 2)  # the next run clears the rest
-		self.assertTrue(self.empty(second))
 		self.assertTrue(self.empty(third))
+		self.assertEqual(cleared_by_run, 2)
+		logger.error.assert_not_called()  # tickets were erased: a WARNING only
+		logger.warning.assert_called_once()
+		self.assertEqual(self._purge_rows(), 2)
+		self.assertGreaterEqual(callback_details.purge(), 1)  # the next run clears the rest
+		self.assertTrue(self.empty(second))
+
+	def _purge_rows(self) -> int:
+		"""The purge audit rows of this test (they carry no ticket name). Read after a purge in this
+		connection."""
+		return frappe.db.count(
+			"AI Action Log",
+			{"action": callback_details.PURGE_ACTION, "creation": [">=", self.started_at]},
+		)
+
+	def test_a_deadlock_after_the_erasure_rolls_back_the_value_and_its_audit_row_together(self) -> None:
+		session = self.new_session()
+		first, second, third = (self.escalate(session) for _ in range(3))
+		for name in (first, second, third):
+			self._saved(name, days_ago=31)
+		real = boundary.log_action
+		writes: list[str] = []
+
+		def deadlock_on_second_row(**kwargs):
+			writes.append(kwargs["action"])
+			if len(writes) == 2:  # the second ticket's fields are already emptied in this transaction
+				raise frappe.QueryDeadlockError("(1213, 'Deadlock found when trying to get lock')")
+			return real(**kwargs)
+
+		with patch.object(boundary, "log_action", side_effect=deadlock_on_second_row):
+			self.assertEqual(callback_details.purge(), 2)
+		self.assertTrue(self.empty(first))
+		self.assertFalse(self.empty(second))  # its erasure was rolled back with its row
+		self.assertTrue(self.empty(third))
+		self.assertEqual(self._purge_rows(), 2)
 
 	def test_a_ticket_reopened_after_the_listing_is_kept(self) -> None:
 		session = self.new_session()
@@ -700,6 +742,107 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		)
 		self.assertEqual(committed, 1)
 		self.assertEqual(self.row(ticket)[NAME], CANARY_NAME)
+
+	def _save_while_the_ticket_changes(self, session, ticket, *, key: str, setting: str, change: dict):
+		"""Sends the save while THIS connection holds the ticket row (``change`` written, not committed),
+		commits once the request waits for that row, and returns ``(response, settings)``. ``settings`` is
+		``innodb_snapshot_isolation`` as read on the web worker's own connection. The variable is set on that
+		one new connection before its first statement; the connection is closed with the request."""
+		import threading
+		import time
+
+		database = type(frappe.local.db)  # the class itself: ``frappe.db`` is a proxy
+		connect = database.get_connection
+		settings: list[int] = []
+		results: dict[str, Any] = {}
+		worker_name = "g1-lock-waiter"
+
+		def connect_with_setting(db):
+			connection = connect(db)
+			if threading.current_thread().name == worker_name:
+				cursor = connection.cursor()
+				cursor.execute(f"SET SESSION innodb_snapshot_isolation = {setting}")
+				cursor.close()
+			return connection
+
+		def checkpoint(name: str) -> None:
+			if name == "claimed" and threading.current_thread().name == worker_name:
+				settings.append(int(frappe.db.sql("SELECT @@session.innodb_snapshot_isolation")[0][0]))
+
+		def name_worker(thread: threading.Thread) -> None:
+			thread.name = worker_name
+
+		def run() -> None:
+			try:
+				results["response"] = self.set_details(session, ticket, key=key, on_worker=name_worker)
+			except BaseException as exc:  # surfaced in the test thread
+				results["error"] = exc
+
+		runner = threading.Thread(target=run)
+		waiting = False
+		frappe.db.rollback()
+		with patch.object(database, "get_connection", connect_with_setting):
+			with patch.object(journal, "_checkpoint", side_effect=checkpoint):
+				try:
+					frappe.db.set_value(TICKET, ticket, change, update_modified=False)  # holds the row lock
+					runner.start()
+					deadline = time.monotonic() + 30
+					while not waiting and runner.is_alive() and time.monotonic() < deadline:
+						# no rollback here: it would release the row lock
+						waiting = bool(
+							frappe.db.sql(
+								"""SELECT COUNT(*) FROM information_schema.PROCESSLIST
+								WHERE INFO LIKE %s AND ID != CONNECTION_ID()""",
+								("%tabHD Ticket%FOR UPDATE%",),
+							)[0][0]
+						)
+						time.sleep(0.1)
+					frappe.db.commit()
+				finally:
+					frappe.db.rollback()  # releases the lock if anything above failed
+					if runner.ident is not None:
+						runner.join(timeout=240)
+		self.assertNotIn("error", results)
+		self.assertTrue(waiting, "the request never waited for the ticket row lock")
+		return results["response"], settings
+
+	def test_a_change_during_the_lock_wait_is_seen_with_snapshot_isolation_off_and_on(self) -> None:
+		"""Staff resolve the ticket, or another save lands on it, while the runtime waits for the row lock.
+		Nothing is saved over it. OFF: the locking read sees the current row. ON: that, or a retryable 409
+		(MariaDB 1020)."""
+		for setting, value in (("OFF", 0), ("ON", 1)):
+			for label, reason in (
+				("resolved", "ticket_not_open"),
+				("saved", "callback_details_already_saved"),
+			):
+				with self.subTest(setting=setting, change=label):
+					session = self.new_session()
+					ticket = self.escalate(session)
+					change = (
+						{"status": resolved_status()} if label == "resolved" else {SAVED_AT: now_datetime()}
+					)
+					key = unique("g1-lock")
+					response, settings = self._save_while_the_ticket_changes(
+						session, ticket, key=key, setting=setting, change=change
+					)
+					self.assertEqual(
+						settings, [value]
+					)  # the setting applied to the connection that ran the method
+					allowed = [(403, "policy_refused")]
+					if setting == "ON":
+						allowed.append((409, "operation_in_progress"))
+					self.assertIn((response.status, response.message.get("code")), allowed, response.body)
+					if response.status == 403:
+						self.assertIn(reason, self.refusals_for(response.message["correlation_id"]))
+					row = self.row(ticket)
+					self.assertFalse(row[NAME] or row[NUMBER])
+					retry = self.set_details(session, ticket, key=key)  # the same key
+					self.assert_refused(retry, "policy_refused")
+					self.assertIn(reason, self.refusals_for(retry.message["correlation_id"]))
+					row = self.row(ticket)
+					self.assertFalse(row[NAME] or row[NUMBER])
+					committed = {"kind": callback_details.KIND, "target_name": ticket, "status": "committed"}
+					self.assertEqual(frappe.db.count("AI Operation", committed), 0)
 
 	def test_missed_runs_are_caught_by_the_next_run(self) -> None:
 		session = self.new_session()
