@@ -359,16 +359,17 @@ async def test_a_stranger_who_cannot_be_removed_holds_nothing(server: SocketServ
     await call.close()
 
 
-async def test_while_the_worker_reconnects_a_listed_person_needs_an_answer_to_be_silent(
+async def test_while_the_worker_reconnects_only_a_listed_live_person_needs_an_answer(
     server: SocketServer,
 ) -> None:
-    """Absent from the list is silent, as with the connection up."""
+    """Absent or muted in the list is silent, as with the connection up."""
     call = Call(server)
     call.room.publish_audio(STAFF)
-    call.room.remote_participants[STAFF].track_publications[f"TR_{STAFF}"].muted = True
     call.room.connection_state = DOWN  # type: ignore[attr-defined]
     assert call.ports.floor.staff_silent(OTHER_STAFF)
-    assert not call.ports.floor.staff_silent(STAFF)  # a cached mute proves nothing
+    assert not call.ports.floor.staff_silent(STAFF)  # listed and live, nothing answered
+    call.room.remote_participants[STAFF].track_publications[f"TR_{STAFF}"].muted = True
+    assert call.ports.floor.staff_silent(STAFF)
     await call.close()
 
 
@@ -629,4 +630,21 @@ async def test_a_refused_joiner_with_no_failed_grant_changes_nothing_later(
     call.sup.arm_timers()
     await until(lambda: "ai.release_hold" in call.log or call.sup.machine.ended, 15)
     assert "ai.release_hold" in call.log
+    await call.close()
+
+
+async def test_a_cached_mute_does_not_end_the_call_in_a_short_reconnect(
+    server: SocketServer,
+) -> None:
+    """Listed, cached as muted, nothing answered, back after 2.3 s."""
+    call = Call(server)
+    await call.transferred()
+    call.room.publish_audio(STAFF)
+    call.room.remote_participants[STAFF].track_publications[f"TR_{STAFF}"].muted = True
+    server.down(2.3)
+    call.room.connection_state = DOWN  # type: ignore[attr-defined]
+    asyncio.get_running_loop().call_later(2.3, setattr, call.room, "connection_state", UP)
+    await _left_t52(call)
+    await until(lambda: call.state == cc.STATE_AI_ACTIVE or call.sup.machine.ended, 12)
+    assert call.state == cc.STATE_AI_ACTIVE, call.sup.machine.ctx.end_reason
     await call.close()
