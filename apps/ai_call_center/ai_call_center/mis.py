@@ -340,7 +340,8 @@ METRICS: tuple[Metric, ...] = (
 		"percent",
 		"AI Session",
 		"completed sessions with outcome resolved_by_ai / completed sessions with a known final "
-		"outcome (resolved_by_ai, escalated, unresolved, abandoned)",
+		"outcome (resolved_by_ai, escalated, unresolved, abandoned). abandoned: the caller left before "
+		"anything was finished, also after a plain question",
 	),
 	Metric(
 		"escalation_rate",

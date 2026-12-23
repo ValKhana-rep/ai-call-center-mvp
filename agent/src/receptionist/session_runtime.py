@@ -85,6 +85,7 @@ class SessionEvidence:
     whose outcome is still open → ``unknown``; else a business call that failed or a KB search
     without an answer → ``unresolved``; else a committed booking change or a KB answer →
     ``resolved_by_ai``; else ``abandoned`` when the caller left, otherwise ``unknown``.
+    ``abandoned``: the caller left before anything was finished, also after a plain question.
     """
 
     def __init__(self) -> None:

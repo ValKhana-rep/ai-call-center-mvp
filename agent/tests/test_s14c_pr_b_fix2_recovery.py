@@ -95,7 +95,6 @@ class Rig:
             binding=cast(Any, SimpleNamespace(reservation_id="res", call_key=CALL_KEY)),
             lifecycle=cast(Any, None),
             runtime=None,
-            closing=SimpleNamespace(disconnected=False),
             end_flush_ms=500,
             audit=self.audits.append,
             silence=SilenceKeepalive(),

@@ -44,13 +44,17 @@ def real_shutdown(
     tests do not exercise (supervisor, usage, transcript, lifecycle, clients) are stubs."""
     idle = Idle()
     return CallShutdown(
-        supervisor=idle,
+        supervisor=SimpleNamespace(
+            aclose=idle.aclose,
+            machine=SimpleNamespace(
+                ctx=SimpleNamespace(end_reason="guest_hangup" if disconnected else None)
+            ),
+        ),
         usage_ledger=idle,
         binder=None,
         binding=SimpleNamespace(reservation_id="res"),  # type: ignore[arg-type]
         lifecycle=idle,  # type: ignore[arg-type]
         runtime=h.call.runtime,
-        closing_watch=SimpleNamespace(disconnected=disconnected),
         trusted=idle,
         frappe=idle,
         handoff=lambda: h.handoff,

@@ -85,7 +85,6 @@ def wire(
         binding=binding,
         lifecycle=cast(Any, None),
         runtime=None,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=500,
         audit=ports.audit,
         silence=SilenceKeepalive(),

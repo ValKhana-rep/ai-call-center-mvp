@@ -377,6 +377,17 @@ async def route_left(supervisor: Any, ports: Any, guest_identity: str, participa
         await supervisor.staff_left(identity, participant.sid, name)
 
 
+# A6: the end reasons that mean the caller left, by hang-up or by a lost connection. The call log's
+# status still tells them apart (``guest_hangup`` is Completed, ``guest_lost`` is Failed).
+CALLER_LEFT_REASONS: Final = frozenset({"guest_hangup", "guest_lost"})
+
+
+def caller_left(supervisor: Any) -> bool:
+    """Whether the call ended because the caller left, from the state machine's end reason. A
+    shutdown without an end is not."""
+    return supervisor.machine.ctx.end_reason in CALLER_LEFT_REASONS
+
+
 def spawn_tracked(tasks: set[asyncio.Task[Any]], work: Awaitable[Any]) -> None:
     """Run a room callback's work as a task kept until it ends (room callbacks are synchronous)."""
     task = asyncio.ensure_future(work)
@@ -621,7 +632,6 @@ class CloseWiring:
 def close_wiring(
     *,
     supervisor_ref: Any,
-    closing: Callable[[Any], None],
     silence_stop: Callable[[], None],
     voice_error: Callable[[Any], bool],
     trigger: Any,
@@ -629,17 +639,16 @@ def close_wiring(
     guard: Any,
     ledger: Any,
 ) -> CloseWiring:
-    """Build the close hooks of one call. ``closing`` records the close reason, ``silence_stop``
+    """Build the close hooks of one call. ``silence_stop``
     stops the silence keeper of the held session, ``voice_error`` logs a voice error and says
     whether there was one, and ``trigger`` takes the provider error (S1-4c F1, rows C15 and T03)."""
 
     def on_close(event: Any, session: Any) -> None:
-        # A late close of an OLD session must not record its reason over the newer session's, nor
+        # A late close of an OLD session must not
         # stop the silence keeper of the held session (review polish 6). Only the current
         # session's close, or a close with no current session (the worker's own), counts.
         current = supervisor_ref.ai_session
         if current is None or agent_session_of(current) is session:
-            closing(event)
             silence_stop()  # the session that was holding is closing
         if not voice_error(event):
             return
@@ -941,7 +950,6 @@ def build_effects(
     binding: CallBinding,
     lifecycle: LifecycleEvents,
     runtime: Any,
-    closing: Any,
     end_flush_ms: int,
     audit: Callable[[str], None],
     silence: SilenceKeepalive,
@@ -1007,12 +1015,12 @@ def build_effects(
 
     async def call_log_end(name: str) -> None:
         del name
-        await call_log.end(disconnected=closing.disconnected)  # raises only to ask for a retry
+        await call_log.end(disconnected=caller_left(supervisor))  # raises only to ask for a retry
 
     async def end_session(name: str) -> None:
         del name
         await lifecycle.flush()
-        await runtime.close(disconnected=closing.disconnected)
+        await runtime.close(disconnected=caller_left(supervisor))
 
     async def end_session_if_started(name: str) -> None:
         del name
@@ -1020,7 +1028,7 @@ def build_effects(
             lifecycle.discard()
             return
         await lifecycle.flush()
-        await runtime.close(disconnected=closing.disconnected)
+        await runtime.close(disconnected=caller_left(supervisor))
 
     async def ai_say(name: str) -> None:
         await speaker(name)
@@ -1357,7 +1365,6 @@ class CallShutdown:
         binding: CallBinding,
         lifecycle: LifecycleEvents,
         runtime: Any,
-        closing_watch: Any,
         trusted: Any,
         frappe: Any,
         handoff: Callable[[], Any],
@@ -1375,7 +1382,6 @@ class CallShutdown:
         self._binding = binding
         self._lifecycle = lifecycle
         self._runtime = runtime
-        self._closing_watch = closing_watch
         self._trusted = trusted
         self._frappe = frappe
         self._handoff = handoff
@@ -1400,7 +1406,7 @@ class CallShutdown:
         await self._step("transcript", self._transcript.store_at_shutdown())
         await self._step(
             "call_log",
-            self._call_log.end_at_shutdown(disconnected=self._closing_watch.disconnected),
+            self._call_log.end_at_shutdown(disconnected=caller_left(self._supervisor)),
         )
         try:
             self._usage_ledger.emit()
@@ -1412,7 +1418,7 @@ class CallShutdown:
         await self._step("flush", self._lifecycle.flush())
         await self._step(
             "end_session",
-            self._runtime.close(disconnected=self._closing_watch.disconnected),
+            self._runtime.close(disconnected=caller_left(self._supervisor)),
         )
         handoff = self._handoff()
         if handoff is not None:

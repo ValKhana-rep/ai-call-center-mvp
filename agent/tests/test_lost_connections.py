@@ -1,7 +1,8 @@
-"""A lost connection is never ignored (A3).
+"""A lost connection is never ignored (A3) and who hung up is recorded (A6).
 
-The real disconnect mapping, route functions, state machine and supervisor run here, with the
-SDK's own ``DisconnectReason`` enum. The room ports are fakes. Row ids are those of docs/receptionist/contracts/call-state.md.
+The real disconnect mapping, route functions, state machine, supervisor, effect handlers, session
+runtime and call log run here, with the SDK's own ``DisconnectReason`` enum. The room ports and
+Frappe are fakes. Row ids are those of docs/receptionist/contracts/call-state.md.
 """
 
 from __future__ import annotations
@@ -9,19 +10,30 @@ from __future__ import annotations
 import copy
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import pytest
 from livekit.protocol.models import DisconnectReason  # type: ignore[attr-defined]
 
 from receptionist import call_contract as cc
+from receptionist.call_log import CallLogWriter
 from receptionist.call_state import CallStateMachine, Event, Refused, Transition
 from receptionist.call_wiring import (
+    CallShutdown,
+    CurrentSession,
+    EscalationMap,
+    build_effects,
     route_joined,
     route_left,
 )
+from receptionist.config import ApiCredential
+from receptionist.keepalive import SilenceKeepalive
 from receptionist.supervisor import CallSupervisor, disconnect_reason
 from tests import test_call_state_vectors as vectors
+from tests.contract_fake import FakeSite
+from tests.session_support import END, END_LOG, open_call
 from tests.test_supervisor import (
+    CALL_KEY,
     GUEST,
     STAFF,
     FakePorts,
@@ -265,3 +277,144 @@ def test_the_late_notice_of_our_own_removal_changes_nothing_in_any_row(
     assert failures == []
     rows = {row["id"] for row in table["transitions"] if _removes(row["effects"])}
     assert rows - checked == set()
+
+
+# --- A6: who hung up, through the real supervisor, runtime and call log --------------------------
+
+
+class _Wired(_Ports):
+    def __init__(self) -> None:
+        super().__init__()
+        self.handlers: dict[str, Any] = {}
+
+    async def effect(self, name: str) -> None:
+        handler = self.handlers.get(name.partition(":")[0])
+        if handler is None:
+            await super().effect(name)
+        else:
+            await handler(name)
+
+
+async def _guest_hangs_up(sup: CallSupervisor, ports: _Wired) -> None:
+    await _leaves(sup, ports, GUEST, "g1", "CLIENT_INITIATED")
+
+
+async def _guest_is_lost(sup: CallSupervisor, ports: _Wired) -> None:
+    await _leaves(sup, ports, GUEST, "g1", "SIGNAL_CLOSE")
+    ports.now += 25 * SECOND
+    await sup.submit(None)
+
+
+async def _max_duration(sup: CallSupervisor, ports: _Wired) -> None:
+    ports.now += 1_000 * SECOND
+    await sup.submit(None)
+
+
+async def _staff_hangs_up(sup: CallSupervisor, ports: _Wired) -> None:
+    await sup.capability("cap.hang_up", sup.machine.ctx.epoch)
+
+
+async def _job_shutdown(sup: CallSupervisor, ports: _Wired) -> None:
+    return None
+
+
+LEFT = "caller disconnect"
+
+
+@pytest.mark.parametrize(
+    ("end", "evidence", "transferred", "outcome", "ended_by", "status"),
+    [
+        (_guest_hangs_up, None, False, "abandoned", LEFT, "Completed"),
+        (_guest_is_lost, None, False, "abandoned", LEFT, "Failed"),
+        (_guest_hangs_up, "resolved", False, "resolved_by_ai", LEFT, "Completed"),
+        (_guest_hangs_up, "handed_off", False, "escalated", LEFT, "Completed"),
+        (_guest_hangs_up, "handed_off", True, "escalated", LEFT, "Completed"),
+        (
+            _staff_hangs_up,
+            "handed_off",
+            True,
+            "escalated",
+            "completed human handoff",
+            "Completed",
+        ),
+        (_max_duration, None, False, "unknown", "call close", "Completed"),
+        (_job_shutdown, None, False, "unknown", "call close", "Failed"),
+    ],
+)
+async def test_the_record_says_the_caller_left_only_when_the_call_ended_that_way(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    end: Any,
+    evidence: str | None,
+    transferred: bool,
+    outcome: str,
+    ended_by: str,
+    status: str,
+) -> None:
+    ports = _Wired()
+    sup = _supervisor(ports)
+    async with open_call(site, credential, trusted_credential) as call:
+        writer = CallLogWriter(
+            call.trusted,
+            call.runtime,
+            call_key="room-synthetic-0001",
+            clock=lambda: site.now,
+            end_reason=lambda: sup.machine.ctx.end_reason,
+        )
+        effects = build_effects(
+            hold=SimpleNamespace(hold=lambda: None, release=lambda: None),
+            speaker=mock.AsyncMock(),
+            current=CurrentSession(lambda: None),
+            supervisor=sup,
+            usage_ledger=None,
+            binder=None,
+            binding=SimpleNamespace(reservation_id="res", call_key=CALL_KEY),  # type: ignore[arg-type]
+            lifecycle=mock.AsyncMock(),
+            runtime=call.runtime,
+            end_flush_ms=500,
+            audit=ports.audit,
+            silence=SilenceKeepalive(),
+            transcript=None,
+            call_log=writer,
+            trusted=call.trusted,
+            escalations=EscalationMap(),
+        )
+        wanted = ("frappe.call_log_start", "frappe.call_log_end", "frappe.end_session")
+        ports.handlers = {name: effects[name] for name in wanted}
+        await _connected(sup, ports)
+        await writer._await_start()
+        if transferred:
+            await _at(sup, ports, 10, cc.EVENT_AI_ESCALATE, live=True, recipients=2)
+            await _at(sup, ports, 13, cc.EVENT_AI_LINE_DONE)
+            ports.now = 20 * SECOND
+            await _staff_joins(sup)
+            await settle()
+            await _at(sup, ports, 22, cc.EVENT_ADMISSION_COMPLETED)
+        if evidence is not None:
+            setattr(call.runtime.evidence, evidence, True)
+        call.runtime.evidence.human_took_over = transferred  # a committed handoff.complete
+        await end(sup, ports)
+        await settle()
+        assert sup.machine.ended or end is _job_shutdown
+        shutdown = CallShutdown(
+            supervisor=sup,
+            usage_ledger=mock.MagicMock(settle=mock.AsyncMock()),
+            binder=None,
+            binding=mock.Mock(reservation_id="res"),
+            lifecycle=mock.AsyncMock(),
+            runtime=call.runtime,
+            trusted=mock.AsyncMock(),
+            frappe=mock.AsyncMock(),
+            handoff=lambda: None,
+            endpoint=lambda: None,
+            silence=SilenceKeepalive(),
+            transcript=mock.AsyncMock(),
+            call_log=writer,
+        )
+        await shutdown()
+    (log,) = [r.params for r in site.requests if r.path == END_LOG]
+    assert (log["outcome"], log["status"]) == (outcome, status)
+    assert f"Ended by: {ended_by}." in log["summary"]
+    (ended,) = [r.params for r in site.requests if r.path == END]
+    assert ended["outcome"] == outcome

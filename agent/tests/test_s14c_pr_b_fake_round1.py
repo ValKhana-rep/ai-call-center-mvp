@@ -328,11 +328,6 @@ class _Binding:
     reservation_id: str = "res"
 
 
-@dataclass
-class _Closing:
-    disconnected: bool = False
-
-
 async def test_window_control_before_t31_the_same_grant_is_admitted(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
@@ -418,7 +413,6 @@ async def test_window_reset_keeps_one_key_and_commits_when_frappe_returns(
             binding=cast(Any, _Binding(REF_A)),
             lifecycle=cast(Any, None),
             runtime=None,
-            closing=_Closing(),
             end_flush_ms=500,
             audit=audits.append,
             silence=SilenceKeepalive(),

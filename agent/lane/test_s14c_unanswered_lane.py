@@ -120,7 +120,6 @@ def _handlers(
         binding=cast(Any, SimpleNamespace(reservation_id="lane", call_key=call_key)),
         lifecycle=cast(Any, lifecycle),
         runtime=runtime,
-        closing=SimpleNamespace(disconnected=False),
         end_flush_ms=0,
         audit=lambda _name: None,
         silence=SilenceKeepalive(),

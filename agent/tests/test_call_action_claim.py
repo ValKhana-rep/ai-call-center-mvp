@@ -632,7 +632,6 @@ async def test_c5_aclose_through_the_real_call_shutdown_ends_the_call_once() -> 
         binding=mock.Mock(reservation_id="res"),
         lifecycle=mock.AsyncMock(),
         runtime=runtime,
-        closing_watch=mock.Mock(disconnected=False),
         trusted=mock.AsyncMock(),
         frappe=mock.AsyncMock(),
         handoff=lambda: None,
