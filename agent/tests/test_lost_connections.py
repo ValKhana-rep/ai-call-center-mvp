@@ -13,7 +13,7 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from livekit.protocol.models import DisconnectReason  # type: ignore[attr-defined]
+from livekit.protocol.models import DisconnectReason
 
 from receptionist import call_contract as cc
 from receptionist.call_log import CallLogWriter
@@ -42,7 +42,6 @@ from tests.test_supervisor import (
     _supervisor,
     settle,
 )
-
 
 
 class _Ports(FakePorts):

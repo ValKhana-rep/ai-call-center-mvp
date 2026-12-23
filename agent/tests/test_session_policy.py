@@ -207,7 +207,9 @@ def test_the_caller_left_comes_from_the_state_machines_end_reason() -> None:
         ("provider_error", False),
         (None, False),  # a shutdown without an end
     ):
-        supervisor = SimpleNamespace(machine=SimpleNamespace(ctx=SimpleNamespace(end_reason=reason)))
+        supervisor = SimpleNamespace(
+            machine=SimpleNamespace(ctx=SimpleNamespace(end_reason=reason))
+        )
         assert caller_left(supervisor) is left, reason
 
 
