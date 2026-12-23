@@ -366,10 +366,10 @@ async def test_nobody_joins_and_the_call_ends_by_itself(
     assert call.ends == ["T02"] and call.sup.machine.ctx.end_reason == "no_show"
     assert call.session_ends == int(started)  # end_session only for a started session
     assert call.ctx.shutdown_reasons == ["call ended"]
-    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown
-    # settles and deletes the room too (CallShutdown), so without this look a missing settlement or
-    # deletion would be repaired and go unseen. The second, after the shutdown, aclose and a short
-    # wait, catches a late second settlement or deletion.
+    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown settles
+    # too (CallShutdown), so without this look it would repair a missing settlement unseen. The
+    # second, after the shutdown, aclose and a short wait, catches a late second settlement or
+    # deletion.
     _assert_once(call)
     await _let_the_job_end(call)
     _assert_once(call)
@@ -406,10 +406,10 @@ async def test_the_connect_timeout_ends_a_call_whose_first_session_is_still_star
     assert call.session_ends == 1  # end_session runs once, for the started runtime
     assert call.ctx.shutdown_reasons == ["call ended"]  # the job ends with its normal shutdown
     assert call.sup.ai_session is None  # the late session is never adopted as the call's AI
-    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown
-    # settles and deletes the room too (CallShutdown), so without this look a missing settlement or
-    # deletion would be repaired and go unseen. The second, after the shutdown, aclose and a short
-    # wait, catches a late second settlement or deletion.
+    # Two looks. The first is the ending's own work, before the job's shutdown: the shutdown settles
+    # too (CallShutdown), so without this look it would repair a missing settlement unseen. The
+    # second, after the shutdown, aclose and a short wait, catches a late second settlement or
+    # deletion.
     _assert_once(call)
     await _let_the_job_end(call)
     _assert_once(call)
