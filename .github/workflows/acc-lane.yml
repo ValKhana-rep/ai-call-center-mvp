@@ -344,8 +344,18 @@ jobs:
             '{receptionist: {api_key: $rk, api_secret: $rs}, trusted_runtime: {api_key: $tk, api_secret: $ts}, administrator: {api_key: $ak, api_secret: $as}, test_inbox: {user: $iu, api_key: $ik, api_secret: $is}, staff_agent: {user: $su, api_key: $sk, api_secret: $ss}}' > "${creds}"
           chmod 600 "${creds}"
 
+          # The signing-key file for the call-action capability (S1-4c PR D). Only an empty mode-600 file is
+          # made here; the lane test writes a key into it at run time. The rollback flag of the call actions
+          # is switched on for this job's disposable site only.
+          call_action_key="${RUNNER_TEMP}/acc-lane-call-action.key"
+          : > "${call_action_key}"
+          chmod 600 "${call_action_key}"
+          bench --site "${TEST_SITE}" set-config ai_call_center_call_action_key_file "${call_action_key}" > /dev/null
+          bench --site "${TEST_SITE}" execute frappe.db.set_single_value --args '["AI Settings","call_hold_recovery_enabled",1]' > /dev/null
+
           echo "ACC_LANE_FRAPPE_URL=http://${TEST_SITE}:8000" >> "${GITHUB_ENV}"
           echo "ACC_LANE_CREDS_FILE=${creds}" >> "${GITHUB_ENV}"
+          echo "ACC_LANE_CALL_ACTION_KEY_FILE=${call_action_key}" >> "${GITHUB_ENV}"
           echo "ACC_LANE_VERDICT_PATH=${RUNNER_TEMP}/lane-verdict.json" >> "${GITHUB_ENV}"
 
       - name: Start the Frappe web server and wait until both service principals answer
@@ -452,14 +462,14 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           test "${status}" = "PASS"
 
-      - name: Stop the Frappe web server (saved PID only) and remove the credentials file
+      - name: Stop the Frappe web server (saved PID only) and remove the credential files
         if: always() && steps.scope.outputs.docs_only != 'true'
         run: |
           pid_file="${RUNNER_TEMP}/gunicorn.pid"
           if [ -f "${pid_file}" ]; then
             kill "$(cat "${pid_file}")" 2>/dev/null || true
           fi
-          rm -f "${RUNNER_TEMP}/acc-lane-creds.json"
+          rm -f "${RUNNER_TEMP}/acc-lane-creds.json" "${RUNNER_TEMP}/acc-lane-call-action.key"
 
   # Advisory EVIDENCE for the PR head (lane PR 2). It never gates anything: its own result reflects only
   # whether the commit status and the comment were posted. Job-scoped write permissions only.
