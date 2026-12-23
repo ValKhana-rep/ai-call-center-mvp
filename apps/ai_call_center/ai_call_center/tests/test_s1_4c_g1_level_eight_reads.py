@@ -547,8 +547,8 @@ class LevelEightReadTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 				self.assert_portal_reads_carry_no_values(principal, ticket, customer, message)
 				for label, response in portal_other_reads(principal, customer, subject).items():
 					self.assert_no_callback_values(response, f"{role} {label}")
-					if label == "doctype_meta":  # names of the fields, no values: the meta must have answered
-						self.assertEqual(response.status, 200, response.body)
+					# P-319: every read here answers data (the meta names the fields, no values), so each must be 200
+					self.assertEqual(response.status, 200, (label, response.body))
 				self.assert_portal_field_requests_give_nothing(principal, ticket, customer)
 				with patch("frappe.sendmail"):
 					close = portal_post(  # H shared/src/utils.ts:447 (close; rating uses the same call)
