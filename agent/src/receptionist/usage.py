@@ -225,6 +225,10 @@ class CallUsageLedger:
     def __init__(self, collector: CallUsage) -> None:
         self._collector = collector
         self._usages: list[AgentSessionUsage] = []
+        # Sessions whose close went past the limit and whose snapshot has not arrived (S1-4c F1,
+        # review B2), and the sessions already counted (a late snapshot is counted once).
+        self._expected: list[object] = []
+        self._counted: list[object] = []
         self._settled = False
         self._emitted = False
 
@@ -232,11 +236,26 @@ class CallUsageLedger:
     def model_sessions(self) -> int:
         return len(self._usages)
 
-    def add(self, usage: AgentSessionUsage) -> None:
-        """Keep one session's finalized usage. Usages are never replaced or removed."""
+    def expect(self, token: object) -> None:
+        """A session whose close went past the limit: its snapshot is missing until it arrives. Until
+        then the aggregate is not measured, so the reservation settles at its full value."""
+        if not any(item is token for item in self._expected):
+            self._expected.append(token)
+
+    def add(self, usage: AgentSessionUsage, token: object | None = None) -> None:
+        """Keep one session's finalized usage. Usages are never replaced or removed. A snapshot of a
+        session that was expected clears the expectation; a session already counted adds nothing."""
+        if token is not None:
+            if any(item is token for item in self._counted):
+                return
+            self._counted.append(token)
+            self._expected = [item for item in self._expected if item is not token]
         self._usages.append(usage)
 
     def aggregate(self) -> UsageAggregate:
+        if self._expected:
+            # A session's usage is missing: not measured (no fields), so the full reservation settles.
+            return UsageAggregate(fields={}, model_sessions=len(self._usages))
         return UsageAggregate(
             fields=self._collector.fields(list(self._usages)),
             model_sessions=len(self._usages),

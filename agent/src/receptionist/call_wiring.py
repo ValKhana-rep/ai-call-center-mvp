@@ -552,6 +552,15 @@ def _always() -> bool:
     return True
 
 
+def close_timed_out(session: Any, guard: Any, ledger: Any) -> None:
+    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing, so the
+    call's aggregate is not measured until its snapshot arrives (the reservation settles at its full
+    value), and the guard charges it at its worst case, once."""
+    ledger.expect(session)
+    if guard is not None:
+        guard.charge_unfinished(agent_session_of(session))
+
+
 @dataclass
 class _Span:
     """The per-floor and per-hold time sums of one call, read from the machine between steps."""

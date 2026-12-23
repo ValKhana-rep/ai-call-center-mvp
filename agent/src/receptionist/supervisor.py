@@ -441,9 +441,18 @@ class CallSupervisor:
         the close itself goes on in a tracked task, and its usage is charged once by the worker's
         hook. If the silencing fails too, no second AI session may start (see _start_recovery)."""
         closing = asyncio.ensure_future(self._aclose_one(session))
-        await asyncio.wait({closing}, timeout=self._close_limit_ms / 1000)
+        try:
+            await asyncio.wait({closing}, timeout=self._close_limit_ms / 1000)
+        except asyncio.CancelledError:
+            # A shutdown cancels the input that waits here. The close goes on in its task, and the
+            # session is recorded as one past the limit, so its usage is never lost unrecorded.
+            self._past_the_limit(session, closing)
+            raise
         if closing.done():
             return
+        self._past_the_limit(session, closing)
+
+    def _past_the_limit(self, session: AISession, closing: asyncio.Task[None]) -> None:
         self._ports.audit("ai.close_timeout")
         self._closing.add(closing)
         closing.add_done_callback(self._closing.discard)

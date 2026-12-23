@@ -59,6 +59,7 @@ from receptionist.call_wiring import (
     build_effects,
     build_first_seed,
     make_callback_promise,
+    close_timed_out,
     provider_error_ends_call,
     route_joined,
     route_left,
@@ -1100,9 +1101,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_transition=observe_transition,
         before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
         # P-309: a session that did not close in time is charged at the guard's worst case, once.
-        on_close_timeout=lambda session: (
-            guard.charge_unfinished(agent_session_of(session)) if guard is not None else None
-        ),
+        on_close_timeout=lambda session: close_timed_out(session, guard, usage_ledger),
     )
     supervisor_ref.set(supervisor)
     gate = SupervisorEscalationGate(supervisor, ports, escalations)

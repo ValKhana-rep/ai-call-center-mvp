@@ -26,9 +26,10 @@ if TYPE_CHECKING:
 
 
 class UsageSink(Protocol):
-    """Receives each closed session's usage snapshot once (the call's usage ledger)."""
+    """Receives each closed session's usage snapshot once (the call's usage ledger), with the
+    ModelSession that produced it (the ledger's identity for it)."""
 
-    def __call__(self, usage: AgentSessionUsage) -> None: ...
+    def __call__(self, usage: AgentSessionUsage, token: object | None = None) -> None: ...
 
 
 HistorySink = Callable[[llm.ChatContext], None]
@@ -76,7 +77,7 @@ class ModelSession:
             await self._session.aclose()
         finally:
             # After the close, before any later start can reset the collector.
-            self._usage_sink(self._session.usage)
+            self._usage_sink(self._session.usage, self)
 
 
 class ModelSessionFactory:

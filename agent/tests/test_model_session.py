@@ -87,7 +87,8 @@ def factory(
     def on_close(event: Any, session: Any) -> None:
         return None
 
-    def usage_sink(usage: Any) -> None:
+    def usage_sink(usage: Any, token: Any = None) -> None:
+        del token
         rec.usage.append(usage)
 
     return ModelSessionFactory(
