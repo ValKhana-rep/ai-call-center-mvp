@@ -16,7 +16,7 @@ from typing import Any, cast
 from receptionist import callback_details as cd
 from receptionist import callback_mask as cm
 from receptionist import callback_tools as ct
-from receptionist.callback_window import CallbackWindow, End
+from receptionist.callback_window import BACKSTOP_S, LIMIT_TOTAL_S, CallbackWindow, End
 from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
@@ -353,7 +353,9 @@ async def test_interface_a_time_limit_during_a_send_says_nothing() -> None:
         if site.methods(TRUSTED_PRINCIPAL, SET_METHOD):
             break
         await asyncio.sleep(0)
-    clock.advance(100)
+    assert tools.window is not None and tools.window.is_open
+    clock.advance(LIMIT_TOTAL_S + BACKSTOP_S)  # past the total limit: it really fires here
+    assert tools.window.is_open is False and tools.window.end is End.TIME_LIMIT
     assert said == []
     site.release.set()
     assert parsed(await task)["status"] == "saved"
