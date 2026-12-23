@@ -139,8 +139,8 @@ def test_touched_text_holds_no_key_value_and_no_real_address() -> None:
             assert PLACEHOLDER_OR_RESERVED_RE.match(host), f"{path.name}: a real-looking host"
 
 
-# The key file name is in hold_capability.py (KEY_FILE_ENV). The origin is in config.py only once PR D
-# is on main, so this test fails until then. It is not skipped or xfailed.
+# The key file name is in hold_capability.py (KEY_FILE_ENV). The origin is in config.py only once
+# PR D is on main, so this test fails until then. It is not skipped or xfailed.
 # The quoted name is matched, so a docstring alone does not pass.
 def test_every_call_action_variable_given_to_the_worker_is_a_worker_setting() -> None:
     names = set(re.findall(r"^      (ACC_CALL_ACTION_[A-Z_]+):", _worker_environment(), re.M))
