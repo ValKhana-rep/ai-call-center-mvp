@@ -1102,6 +1102,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         spend_blocked=guard.refuses_new_session if guard is not None else None,
     )
     supervisor_ref.set(supervisor)
+    supervisor.arm_timers()  # the connect timeout runs from the start, not from the first input
     gate = SupervisorEscalationGate(supervisor, ports, escalations)
     shutdown = CallShutdown(
         supervisor=supervisor,

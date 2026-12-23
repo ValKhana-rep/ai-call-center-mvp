@@ -307,6 +307,11 @@ class CallSupervisor:
 
     # -- timers --------------------------------------------------------------------------------
 
+    def arm_timers(self) -> None:
+        """Arm the next timer before any input: the connect timeout must fire when nobody ever
+        joins. The entrypoint calls it once; every input re-arms from then on."""
+        self._rearm()
+
     def _rearm(self) -> None:
         if self._timer is not None:
             self._timer.cancel()

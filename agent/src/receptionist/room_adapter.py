@@ -163,6 +163,8 @@ class LiveKitSupervisorPorts:
         self._revoke_grants = revoke_grants
         self._audit_sink = audit
         self._tool_refusals: set[str] = set()
+        # The call clock's zero: the state machine arms its timers as times on this clock.
+        self._clock_zero = time.monotonic()
         self.floor = LiveKitFloorPorts(api_client, room_name, room)
 
     # -- the gate's read side --------------------------------------------------------------
@@ -174,7 +176,8 @@ class LiveKitSupervisorPorts:
     # -- clock and audit -------------------------------------------------------------------
 
     def now_ms(self) -> int:
-        return int(time.monotonic() * 1000)
+        """Milliseconds since this call's adapter was made (never the host's uptime)."""
+        return int((time.monotonic() - self._clock_zero) * 1000)
 
     def audit(self, name: str) -> None:
         if self._audit_sink is not None:

@@ -135,6 +135,9 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
             self.done.set()  # the call is over as soon as the wiring has run
 
+        def arm_timers(self) -> None:
+            return None
+
         def start_keepalive(self) -> None:
             events.append("keepalive")
 
