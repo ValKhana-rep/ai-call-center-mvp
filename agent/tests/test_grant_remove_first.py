@@ -231,3 +231,33 @@ async def test_the_ai_is_released_after_a_removal_that_heals(
         assert hold.held
         await until(lambda: not hold.held, 8)
         assert server.methods().count("RemoveParticipant") >= 3
+
+
+async def test_room_events_while_a_release_is_owed_do_not_hold_again(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with _case(site, credential, trusted_credential, "refused") as c:
+        await asyncio.wait_for(c.removal.asked.wait(), 5)
+        held = list(c.h.holds)
+        for _ in range(3):
+            c.h.room.touch()
+        assert c.h.holds == held
+        c.removal.answer.set()
+
+
+async def test_an_earlier_commit_is_not_read_for_a_new_admission(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    """P-356: the supervisor takes the person before the runtime records the admission."""
+    async with handoff_call(site, credential, trusted_credential) as h:
+        seen: list[bool] = []
+
+        async def admit(staff_user: str) -> bool:
+            seen.append(h.handoff.server_committed)
+            return False  # and nothing is minted, so no later reset either
+
+        h.handoff._admit_staff = admit
+        h.handoff.server_committed = True  # left by an earlier admission
+        ticket = await h.escalate()
+        assert await h.handoff.present(await request_grant(site, ticket)) is None
+        assert seen == [False]
