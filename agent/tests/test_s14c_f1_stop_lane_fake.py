@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from lane.test_s14c_f1_stop_lane import STOP_CHECKS, STOP_ORDER, stop_scenario
+from lane.test_s14c_f1_stop_lane import STOP_CHECKS, STOP_ORDER, collapse_repeats, stop_scenario
 from lane.test_s14c_unanswered_lane import RecoveryLedger
 
 from tests.session_support import open_call
@@ -42,3 +42,11 @@ async def test_a_wrong_expected_order_fails_the_order_check_on_the_fake_site(
     )
     assert ledger.results["stop.order_run"] is False
     assert "stop.order_run" in ledger.failures(STOP_CHECKS)
+
+
+def test_a_retried_write_is_one_step_of_the_order_and_a_wrong_order_still_fails() -> None:
+    # Review round 3, item 5: a write retried in a row is one step; any other order is not.
+    retried = ("frappe.mark_unanswered_if_pending", "frappe.mark_unanswered_if_pending")
+    assert collapse_repeats(retried + STOP_ORDER[1:]) == STOP_ORDER
+    assert collapse_repeats(tuple(reversed(STOP_ORDER))) != STOP_ORDER
+    assert collapse_repeats(STOP_ORDER[1:] + STOP_ORDER[:1]) != STOP_ORDER

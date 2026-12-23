@@ -18,7 +18,8 @@ from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
 from receptionist.config import ConfigError
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
-from receptionist.usage import UsageAggregate
+from receptionist.usage import CallUsageLedger, UsageAggregate
+from tests.test_spend_guard import spend_settings
 
 CALL_KEY = "acc-call-" + "0" * 26
 
@@ -84,7 +85,7 @@ class _Ctx:
 def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Replaces every outside dependency of the entrypoint with a recording fake."""
     events: list[str] = []
-    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[])
+    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[], supervisors=[])
 
     class FakeFrappe:
         def __init__(
@@ -123,6 +124,8 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class FakeSupervisor:
         def __init__(self, ports: Any, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            built.supervisors.append(self)
             self.done = asyncio.Event()
             # The machine as the call ended: a normal hang-up (the call log logs it Completed).
             self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
@@ -400,3 +403,49 @@ def test_the_effect_table_requires_the_call_log_and_has_no_silent_default() -> N
     # loudly; it never gets a silent no-op call log.
     parameter = inspect.signature(call_wiring.build_effects).parameters["call_log"]
     assert parameter.default is inspect.Parameter.empty
+
+
+async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review round 3, item 2: the real entrypoint hands this call's wiring to the factory, the
+    # supervisor and the hold. Each mutation of agent.py's wiring fails one of these checks.
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: spend_settings())
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    built: list[Any] = []
+    seen: list[dict[str, Any]] = []
+    real_close_wiring = agent.close_wiring
+
+    def recording_close_wiring(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        wiring = real_close_wiring(**kwargs)
+        built.append(wiring)
+        return wiring
+
+    monkeypatch.setattr(agent, "close_wiring", recording_close_wiring)
+    holds: list[dict[str, Any]] = []
+    real_hold = agent.ConversationHold
+
+    class RecordingHold(real_hold):  # type: ignore[valid-type,misc]
+        def __init__(self, session: Any, **kwargs: Any) -> None:
+            holds.append(kwargs)
+            super().__init__(session, **kwargs)
+
+    monkeypatch.setattr(agent, "ConversationHold", RecordingHold)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (wiring,) = built
+    (factory,) = probe.factories
+    (supervisor,) = probe.supervisors
+    assert factory.kwargs["on_close"] is wiring.on_close
+    assert supervisor.kwargs["on_close_timeout"] is wiring.on_close_timeout
+    assert supervisor.kwargs["on_close_open"] is wiring.on_close_open
+    (kwargs,) = seen
+    guard = kwargs["guard"]
+    assert guard is not None  # the call's own guard, the one the wiring charges
+    assert isinstance(kwargs["ledger"], CallUsageLedger)
+    (hold,) = holds
+    assert callable(hold["stopped"]) and hold["stopped"]() is False  # no stop has begun
+    before = guard._cum
+    wiring.on_close_timeout(SimpleNamespace(session=object()))  # a session past the limit
+    assert guard._cum > before  # charged on this call's guard

@@ -268,6 +268,7 @@ the SDK's own `AgentSession.usage` (per-model token counts by modality, fed by G
 metadata, `realtime_api.py:1806-1870`), the assistant messages' `e2e_latency` metric
 (`agent_activity.py:4651`) and the session's `error` events, classified into `rate_limit`,
 `auth`, `model_rejected`, `timeout`, `connection` or `other` (`(fatal)` when unrecoverable).
+When a session's usage is still missing at settlement (its close was still open after the silence window, S1-4c F1 review round 3), the same line is written instead as `call usage: room=<room> unavailable=1 missing_sessions=<n> model_sessions=<k>`, with no measured fields: the room is the same `room=` field as the normal line, so the harness reads it as its own record, and it never looks like a full measurement. The guard has charged each missing session once at its worst case before the line.
 Numbers and fixed labels only; never text. It stays in the worker log: `calls.end_call_log` accepts
 only its fixed fields, so nothing extra is sent to the server. The SDK reports no money, no
 remaining allowance and (Gemini) no time-to-first-audio (`RealtimeModelMetrics.ttft` is -1), so

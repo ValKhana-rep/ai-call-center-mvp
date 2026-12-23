@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
@@ -61,6 +61,16 @@ STOP_CHECKS = (
     "stop.transcript_stored",
     "stop.session_ended",
 )
+def collapse_repeats(names: Iterable[str]) -> tuple[str, ...]:
+    """The order of the writes with a write retried in a row counted once (review round 3, item 5).
+    Only consecutive repeats collapse: any other order still differs from the expected one."""
+    out: list[str] = []
+    for name in names:
+        if not out or out[-1] != name:
+            out.append(name)
+    return tuple(out)
+
+
 STOP_WINDOW_S = 60  # a hard limit on the whole scenario; the loop yields, so it can fire
 
 
@@ -238,7 +248,7 @@ async def stop_scenario(
         ledger.check("stop.order_in_row", row_order == STOP_ORDER)
 
         # The order the supervisor ran the frappe writes in, read from the ports (names only).
-        run = tuple(name for name in ports.run if name in STOP_ORDER)
+        run = collapse_repeats(name for name in ports.run if name in STOP_ORDER)
         ledger.check("stop.order_run", run == expected_order)
         entry = escalations.current()
         ledger.check("stop.mark_committed", entry is not None and entry.marked is True)
