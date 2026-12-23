@@ -8,6 +8,8 @@ D's revocation and answer when a close raises.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from receptionist import call_contract as cc
@@ -89,3 +91,28 @@ async def test_a_raised_close_keeps_the_revocation_the_timer_and_the_answer() ->
     assert call.sup.revocation_instant == WALL
     assert call.sup._timer is None
     assert call.sup.machine.ended
+
+
+async def test_the_revocation_is_recorded_before_the_effects_of_a_hang_up_run() -> None:
+    """_revoke() stays before the effects: while a held effect of the hang-up runs, the instant is
+    already recorded (a mutation that records it after the effects fails here)."""
+    from tests.test_call_action_claim import _gate_effects  # the held-effect helper
+
+    call = await _transferred_call()
+    gate, reached = asyncio.Event(), asyncio.Event()
+    _gate_effects(call.sup, "lk.remove_participant:staff", gate, reached)
+    router = HandoffRouter()
+    _register(router, call)
+    answer = asyncio.ensure_future(
+        router.call_action(
+            call.token(action="hang_up", epoch=call.epoch()),
+            now=float(WALL),
+            key=call.key,
+            timeout=5,
+        )
+    )
+    await asyncio.wait_for(reached.wait(), 2)
+    assert call.sup.revocation_instant == WALL
+    assert await asyncio.wait_for(answer, 2) == (200, None)
+    gate.set()
+    await call.sup.aclose()
