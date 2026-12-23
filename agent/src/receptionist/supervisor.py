@@ -374,14 +374,20 @@ class CallSupervisor:
         return self._event(name, **fields)
 
     async def submit(
-        self, event: Event | None = None, *, when: Callable[[], bool] | None = None
+        self,
+        event: Event | None = None,
+        *,
+        when: Callable[[], bool] | None = None,
+        recheck: bool = False,
     ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
         is false the input is dropped (nothing changes). An input keeps the time it arrived with:
         the clamp to the machine's own now is made in :meth:`_dispatch`, for every input. A timer
         pass is an input too: its time is read here, before the lock, so a pass queued behind a
-        slow step never runs a timer that an input waiting behind it was in time for."""
+        slow step never runs a timer that an input waiting behind it was in time for. With
+        ``recheck`` the same ``when`` is read once more after the due timers have run and before
+        the input is dispatched (S1-4c F2, P-327); it must have no side effects."""
         arrived = self._ports.now_ms() if event is None else event.at_ms
         async with self._lock:
             if self._closed:  # shut down: no input changes the call or starts anything
@@ -390,6 +396,9 @@ class CallSupervisor:
                 return None
             await self._advance_timers(arrived)
             if self._closed:  # shut down during a timer's effect: the input is not applied
+                return None
+            if recheck and when is not None and not when():
+                self._rearm()
                 return None
             result: Transition | Refused | None = None
             if event is not None:
@@ -846,7 +855,9 @@ class CallSupervisor:
         # S1-4c F2 (P-327): bound to this start. A timeout that closes the session just adopted
         # (T66) takes it away first, and then no recovery.ready may move the call on.
         await self.submit(
-            self._event(cc.EVENT_RECOVERY_READY), when=lambda: self._claim_start(session)
+            self._event(cc.EVENT_RECOVERY_READY),
+            when=lambda: self._claim_start(session),
+            recheck=True,
         )
 
     def _claim_start(self, session: AISession) -> bool:

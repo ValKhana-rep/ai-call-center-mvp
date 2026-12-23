@@ -286,19 +286,37 @@ class CallerChannel:
         return "CallerChannel()"
 
 
+class AdoptedAgent:
+    """The one lookup of the call's AI (S1-4c F2; PR G2 uses the same helper): the agent of the AI
+    session the supervisor has ADOPTED, or None while none is adopted (a session still starting, a
+    closed one, staff on the call, a hold, a recovery starting, the end).
+
+    ``session_of`` reads the supervisor's adopted session (its ``agent`` is the Receptionist).
+    """
+
+    def __init__(self, session_of: Callable[[], object | None]) -> None:
+        self._session_of = session_of
+
+    def agent(self) -> Any | None:
+        return getattr(self._session_of(), "agent", None)
+
+    def is_adopted(self, agent: object) -> bool:
+        """Whether ``agent`` is the adopted session's agent right now (read at the call)."""
+        return self.agent() is agent
+
+
 class CallerRoute:
     """The one registration of the caller's RPC methods for the whole call (S1-4c F2).
 
-    Each request looks up, once, the agent of the AI session the supervisor has ADOPTED (``adopted``
-    returns it, or None while none is adopted: a session still starting, a closed one, staff on the
-    call, a hold or a recovery starting). The request is answered by that agent's channel, used to
-    its end; a session that is not adopted never answers. Its channel is created once per agent
-    and keeps one answer lock, so answers to one proposal are serialized across requests.
+    Each request looks up, once, the adopted agent (:class:`AdoptedAgent`). The request is answered
+    by that agent's channel, used to its end; a session that is not adopted never answers. Its
+    channel is created once per agent and keeps one answer lock, so answers to one proposal are
+    serialized across requests, whichever request they come from.
     """
 
     def __init__(
         self,
-        adopted: Callable[[], Any | None],
+        adopted: AdoptedAgent,
         caller_identity: Callable[[], str | None],
         *,
         notify: Notify | None = None,
@@ -324,7 +342,7 @@ class CallerRoute:
         return handler
 
     def _channel(self) -> CallerChannel:
-        agent = self._adopted()  # the one lookup of this request
+        agent = self._adopted.agent()  # the one lookup of this request
         if agent is None:
             return self._empty
         last = self._last
@@ -342,7 +360,7 @@ class CallerRoute:
 
     def _is_adopted(self, agent: Any) -> bool:
         try:
-            return self._adopted() is agent
+            return self._adopted.is_adopted(agent)
         except Exception:
             return False
 

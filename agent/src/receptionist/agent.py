@@ -68,6 +68,7 @@ from receptionist.call_wiring import (
     spawn_tracked,
 )
 from receptionist.caller_channel import (
+    AdoptedAgent,
     CallerChannel,
     CallerRoute,
     Notify,
@@ -107,7 +108,7 @@ from receptionist.handoff_endpoint import (
 from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
-from receptionist.model_session import ModelSessionFactory
+from receptionist.model_session import ModelSessionFactory, worst_booking_record
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
@@ -423,13 +424,13 @@ class Receptionist(Agent):
         """The trusted keypad/form path for the caller's one-time code. Not a model tool."""
         return self._verification.entry
 
-    def action_unsettled(self) -> bool:
-        """Whether a booking, change or cancellation was sent and its outcome is not settled, or the
-        store cannot be read (S1-4c F2). The recovery seed then says it may already be made."""
+    def booking_record(self) -> str:
+        """What this session's bookings may be (S1-4c F2, :data:`booking.BookingRecord`). A store
+        that cannot be read is "unsettled": the seed then says the booking may already be made."""
         try:
-            return self._booking.store.unsettled()
+            return self._booking.store.record()
         except Exception:
-            return True
+            return "unsettled"
 
     def caller_channel(
         self, caller_identity: Callable[[], str | None], *, notify: Notify | None = None
@@ -1046,7 +1047,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         may_start=lambda: supervisor_ref.start_allowed(),
         ledger=usage_ledger,
         # S1-4c F2 (case 14): read after the earlier sessions have closed.
-        unsettled=lambda: any(m.action_unsettled() for m in factory.started),
+        booking=lambda: worst_booking_record(m.booking_record() for m in factory.started),
     )
 
     async def revoke_grants() -> None:
@@ -1171,12 +1172,10 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     # S1-4c F2: one registration for the whole call; each request reaches the adopted session only.
     # A call whose first start failed is ending: nothing is registered for it.
-    def adopted_agent() -> Receptionist | None:
-        return getattr(supervisor_ref.ai_session, "agent", None)
-
+    adopted = AdoptedAgent(lambda: supervisor_ref.ai_session)
     if started:
         route = CallerRoute(
-            adopted=adopted_agent, caller_identity=lambda: binding.guest_identity, notify=notify
+            adopted=adopted, caller_identity=lambda: binding.guest_identity, notify=notify
         )
         route.register(ctx.room.local_participant)
 

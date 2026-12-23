@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, llm
 from livekit.agents.voice.events import CloseEvent
 
+from receptionist.booking import BookingRecord
 from receptionist.session_policy import start_session
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,7 @@ class ModelSession:
         usage_sink: UsageSink,
         history_sink: HistorySink | None = None,
         *,
-        agent: Any = None,  # a Receptionist (action_unsettled, S1-4c F2)
+        agent: Any = None,  # a Receptionist (booking_record, S1-4c F2)
     ) -> None:
         self._session = session
         self._usage_sink = usage_sink
@@ -136,13 +137,14 @@ class ModelSession:
     def closed(self) -> bool:
         return self._closed
 
-    def action_unsettled(self) -> bool:
-        """Whether a booking action of this session may be in flight (S1-4c F2): its close has not
-        finished, or its agent holds an action sent and not settled, or that cannot be read. Read
-        by the recovery seed after the close."""
+    def booking_record(self) -> BookingRecord:
+        """What this session's bookings may be (S1-4c F2). Until its close has succeeded the answer
+        is "unsettled": a close that raised or was cancelled leaves the outcome open."""
         if not self._close_done:
-            return True
-        return self._agent is not None and self._agent.action_unsettled()
+            return "unsettled"
+        if self._agent is None:
+            return "none"
+        return cast(BookingRecord, self._agent.booking_record())
 
     def silence(self) -> None:
         """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
@@ -170,10 +172,8 @@ class ModelSession:
         # A close that raises, or a usage that cannot be read, hands over nothing: a partial
         # snapshot would read as measured (S1-4c F1, review round 4). The supervisor records the
         # session's usage as missing.
-        try:
-            await self._session.aclose()
-        finally:
-            self._close_done = True
+        await self._session.aclose()
+        self._close_done = True  # only a close that finished (not raised, not cancelled)
         # After the close, before any later start can reset the collector.
         self._usage_sink(self._session.usage, self)
 
@@ -234,13 +234,16 @@ class ModelSessionFactory:
             before_start(session)  # no await from here to the SDK start
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.
+        model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
         try:
             await start_session(session, agent, self._room, guest_identity=self._guest_identity)
         except BaseException:  # a raise, or the shutdown's cancel
+            # S1-4c F2: an action it sent cannot be ruled out. Its close never finishes, so its
+            # bookings read as "unsettled" for the rest of the call. F1's cleanup still runs.
+            self.started.append(model)
             await self._discard(session)
             raise
         self.starts += 1
-        model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
         self.started.append(model)
         return model
 
@@ -255,3 +258,11 @@ class ModelSessionFactory:
                 logger.warning("failed start not recorded (%s)", type(exc).__name__)
         if await close_failed_start(session) and self._on_start_gone is not None:
             self._on_start_gone(session)
+
+
+def worst_booking_record(records: Iterable[BookingRecord]) -> BookingRecord:
+    """The record of a call's sessions together: unsettled beats made beats none (S1-4c F2)."""
+    seen = set(records)
+    if "unsettled" in seen:
+        return "unsettled"
+    return "made" if "made" in seen else "none"

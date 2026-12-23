@@ -4,10 +4,12 @@
   the supervisor has adopted, and by no other: a session still starting, a closed one, staff on the call, a hold and a
   recovery that is starting get "nothing pending" with no server call.
 - A status about a code or a choice is not told to a session that is no longer the call's AI; "verified" still is.
-- The recovery seed says that availability must be checked again before a booking is proposed. When a booking, change or
-  cancellation was sent and not settled at the close (or its store cannot be read), the booking line says it may already
-  have been made and must be looked up first.
-- A recovery start that returns after its timeout can no longer move the call on without an AI (P-327).
+- The recovery seed says that availability must be checked again before a booking is proposed, and that bookings already
+  made still stand (look them up). A booking that committed earlier in the call, or was sent and whose outcome is not
+  settled at the close (or whose store cannot be read, or whose close raised or was cancelled), gets a booking line that
+  says so and asks for a look-up first. Only an offer that was never sent is "not confirmed; propose it again".
+- A recovery start that returns after its timeout can no longer move the call on without an AI: the claim is read again
+  after the due timers, inside the same input (P-327).
 - The silence keep-alive of a held session stops when that session's close begins, not only when its close event fires
   (P-329).
 - Spend guard: a generation opened after a held-back stop is interrupted again; the input and output switches are

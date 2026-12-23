@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from livekit.agents import llm
+from livekit.agents import Agent, llm
 
 from receptionist import recovery
 from receptionist.agent import Receptionist
@@ -36,7 +36,7 @@ from tests.session_support import CALLER_EMAIL, COMPLETE, Call, open_call, seed_
 from tests.test_caller_channel import CALLER, OTHER, SLOT_1400, SLOT_1500, FakeParticipant, wrong
 
 UNSETTLED_LINE = "A booking, change or cancellation may already have been made"
-NOT_CONFIRMED = "not confirmed"
+NOT_CONFIRMED = "(not confirmed; propose it again"
 CHECK_AVAILABILITY = "check availability again"
 CONFIRMED = STATUS_INSTRUCTIONS["confirmed"]
 VERIFIED = STATUS_INSTRUCTIONS["verified"]
@@ -81,7 +81,7 @@ class Rig:
 async def rig(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> AsyncIterator[Rig]:
-    from receptionist.caller_channel import CallerRoute
+    from receptionist.caller_channel import AdoptedAgent, CallerRoute
 
     seed_contacts(site)
     seed_booking(site)
@@ -89,7 +89,7 @@ async def rig(
     sup = Supervisor()
     async with open_call(site, credential, trusted_credential) as call:
         route = CallerRoute(
-            adopted=lambda: None if sup.ai_session is None else sup.ai_session.agent,
+            adopted=AdoptedAgent(lambda: sup.ai_session),
             caller_identity=lambda: CALLER,
             notify=notes.append,
         )
@@ -145,6 +145,9 @@ class FakeAgentSession:
         self.usage = "usage"
         self.closed = False
 
+    def on(self, event: str, handler: Any) -> None:
+        return None
+
     async def aclose(self) -> None:
         self.closed = True
 
@@ -153,10 +156,15 @@ def model_session(agent: Receptionist) -> ModelSession:
     return ModelSession(cast(Any, FakeAgentSession()), lambda usage, token=None: None, agent=agent)
 
 
+def record_of(agent: Receptionist) -> Callable[[], str]:
+    """The booking record of one session, as the recovery starter reads it."""
+    return lambda: agent.booking_record()
+
+
 async def seed_of(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    unsettled: Callable[[], bool] | None = None,
+    booking: Callable[[], str] | None = None,
     note: tuple[str, str, str | None] | None = None,
 ) -> str:
     """The text of the recovery seed a starter builds after this call's close."""
@@ -183,7 +191,7 @@ async def seed_of(
         reason_of=lambda: "unanswered",
         origin_of=lambda: "post",
         on_started=lambda session: None,
-        unsettled=unsettled,
+        booking=booking,
     )
     await starter.start()
     return str(cast(Any, seeds[0].items[0]).text_content)
@@ -419,7 +427,7 @@ async def test_the_code_the_ref_and_the_token_are_in_no_log_no_status_and_no_see
         await verify(r, old)
         ref = await propose(r, old)
         assert (await answer(r, ref))["result"] == "confirmed"
-        seed = await seed_of(monkeypatch, unsettled=lambda: False)
+        seed = await seed_of(monkeypatch, booking=lambda: "none")
     text = " ".join(rec.getMessage() for rec in caplog.records)
     for secret in (canary, ref):
         assert secret not in text and secret not in json.dumps(r.notes) and secret not in seed
@@ -446,6 +454,8 @@ async def test_the_first_session_without_a_recovery_answers_exactly_as_before(
 
 # --- the recovered AI and bookings whose outcome is not known --------------------------------
 
+MADE_LINE = "A booking, change or cancellation was made earlier in this call"
+
 
 async def test_a_booking_unsettled_at_the_close_is_looked_up_before_any_proposal(
     site: FakeSite,
@@ -460,38 +470,136 @@ async def test_a_booking_unsettled_at_the_close_is_looked_up_before_any_proposal
         assert (await answer(r, ref))["result"] == "confirmed"
         await book_cut_short(r, agent)
         ms = model_session(agent)
-        assert ms.action_unsettled()  # not read before the close
+        assert ms.booking_record() == "unsettled"  # not read before the close
         await ms.aclose()
-        assert ms.action_unsettled()  # the answer was lost: the outcome is not known
-        seed = await seed_of(monkeypatch, unsettled=ms.action_unsettled)
+        assert ms.booking_record() == "unsettled"  # the answer was lost: the outcome is not known
+        seed = await seed_of(monkeypatch, booking=record_of(agent))
         assert UNSETTLED_LINE in seed
         assert NOT_CONFIRMED not in seed  # never "not confirmed; propose it again"
         assert SLOT_1400 not in seed and OWN_APPOINTMENT not in seed
 
 
-async def test_a_booking_settled_before_the_close_keeps_todays_line(
+async def test_a_booking_committed_before_the_close_gets_the_made_line(
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Replaces the round-0 test that expected today's "not confirmed" line after a settled
+    booking (round 1, B2): a committed booking was made, whatever the proposal store still holds."""
     async with rig(site, credential, trusted_credential) as r:
         agent = r.recover()
         await verify(r, agent)
         ref = await propose(r, agent)
         assert (await answer(r, ref))["result"] == "confirmed"
-        await agent._booking.tools.book(SLOT_1400)  # settled: the server answered
+        await agent._booking.tools.book(SLOT_1400)  # committed: the server answered with it
         ms = model_session(agent)
-        assert ms.action_unsettled()  # not read before the close, even with nothing in flight
         await ms.aclose()
-        assert not ms.action_unsettled()
+        assert ms.booking_record() == "made"
         seed = await seed_of(
             monkeypatch,
             note=("warm_transfer", "Wants to rebook", "book"),
-            unsettled=ms.action_unsettled,
+            booking=record_of(agent),
         )
-        assert UNSETTLED_LINE not in seed
-        assert NOT_CONFIRMED in seed and "propose it again" in seed
+        assert MADE_LINE in seed
+        assert NOT_CONFIRMED not in seed and "propose it again" not in seed
+        assert SLOT_1400 not in seed
+
+
+async def test_a_booking_committed_while_a_real_agent_session_closes_gets_the_made_line(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 1, B2: the SDK waits for a running tool, it does not cancel it. A real AgentSession
+    closes while the booking this session sent is still held, and the booking commits afterwards.
+    The seed must say that a booking was made, never that nothing was."""
+    from livekit.agents import AgentSession
+
+    async with rig(site, credential, trusted_credential) as r:
+        agent = r.recover()
+        await verify(r, agent)
+        ref = await propose(r, agent)
+        assert (await answer(r, ref))["result"] == "confirmed"
+        sent, release = asyncio.Event(), asyncio.Event()
+        real = r.call.client.call
+
+        async def held(method: str, params: Any = None, **kwargs: Any) -> Any:
+            if method == "booking.book":
+                sent.set()
+                await release.wait()
+            return await real(method, params, **kwargs)
+
+        r.call.client.call = held  # type: ignore[method-assign]
+        booking = asyncio.ensure_future(agent._booking.tools.book(SLOT_1400))
+        await sent.wait()
+        ms = ModelSession(AgentSession(), lambda usage, token=None: None, agent=agent)
+        await ms.aclose()  # the real session closes while the booking is still sent
+        assert ms.booking_record() == "unsettled"  # the outcome is open when the close ends
+        release.set()  # the server commits the booking after the close
+        await booking
+        r.call.client.call = real  # type: ignore[method-assign]
+        assert ms.booking_record() == "made"
+        seed = await seed_of(monkeypatch, booking=record_of(agent))
+        assert MADE_LINE in seed and NOT_CONFIRMED not in seed
+
+
+async def test_a_close_that_raised_or_was_cancelled_leaves_the_outcome_open(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    class RaisingSession(FakeAgentSession):
+        async def aclose(self) -> None:
+            raise RuntimeError("MARKER-close")
+
+    class HangingSession(FakeAgentSession):
+        async def aclose(self) -> None:
+            await asyncio.Event().wait()
+
+    async with rig(site, credential, trusted_credential) as r:
+        agent = r.recover()
+        raised = ModelSession(cast(Any, RaisingSession()), lambda u, t=None: None, agent=agent)
+        with pytest.raises(RuntimeError):
+            await raised.aclose()
+        assert raised.booking_record() == "unsettled"
+        hung = ModelSession(cast(Any, HangingSession()), lambda u, t=None: None, agent=agent)
+        task = asyncio.ensure_future(hung.aclose())
+        await asyncio.sleep(0)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        assert hung.booking_record() == "unsettled"
+
+
+async def test_a_start_that_raised_is_kept_and_its_bookings_read_as_unsettled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 1, item 7: a start that raised may have left the SDK session running, so it stays in
+    the factory's list and reads as unsettled (its close never finished)."""
+    from receptionist import model_session as model_session_module
+    from receptionist.model_session import ModelSessionFactory
+
+    async def failing_start(session: Any, agent: Any, room: Any, **kwargs: Any) -> None:
+        raise RuntimeError("MARKER-start")
+
+    monkeypatch.setattr(model_session_module, "AgentSession", lambda **options: FakeAgentSession())
+    monkeypatch.setattr(model_session_module, "start_session", failing_start)
+    factory = ModelSessionFactory(
+        room=cast(Any, object()),
+        guest_identity=CALLER,
+        new_model=object,
+        make_agent=lambda model, seed: Agent(instructions="test"),
+        session_options={},
+        attach_usage=lambda session: None,
+        on_close=lambda event, session: None,
+        usage_sink=lambda usage, token=None: None,
+    )
+    with pytest.raises(RuntimeError):
+        await factory.start()
+    assert len(factory.started) == 1 and factory.starts == 0
+    assert factory.started[0].booking_record() == "unsettled"
 
 
 @pytest.mark.parametrize("kind", ["cancel", "reschedule"])
@@ -546,7 +654,7 @@ async def test_a_change_or_cancellation_unsettled_at_the_close_gets_the_same_lin
         r.call.client.call = real  # type: ignore[method-assign]
         ms = model_session(agent)
         await ms.aclose()
-        seed = await seed_of(monkeypatch, unsettled=ms.action_unsettled)
+        seed = await seed_of(monkeypatch, booking=record_of(agent))
         assert UNSETTLED_LINE in seed and NOT_CONFIRMED not in seed
 
 
@@ -566,8 +674,8 @@ async def test_a_store_that_cannot_be_read_gets_the_same_line(
             raise RuntimeError("MARKER-store")
 
         monkeypatch.setattr(agent._booking.store, "current", broken)
-        assert ms.action_unsettled()
-        seed = await seed_of(monkeypatch, unsettled=ms.action_unsettled)
+        assert ms.booking_record() == "unsettled"
+        seed = await seed_of(monkeypatch, booking=record_of(agent))
         assert UNSETTLED_LINE in seed and NOT_CONFIRMED not in seed
 
 
@@ -582,15 +690,55 @@ async def test_the_seed_tells_the_recovered_ai_to_check_availability_and_holds_n
         await verify(r, agent)
         ref = await propose(r, agent)
     seed = await seed_of(
-        monkeypatch, note=("warm_transfer", "Wants to rebook", "book"), unsettled=lambda: False
+        monkeypatch,
+        note=("warm_transfer", "Wants to rebook", "book"),
+        booking=lambda: "none",
     )
-    assert CHECK_AVAILABILITY in seed
+    assert CHECK_AVAILABILITY in seed.lower()
     assert "propose it again" in seed
     assert ref not in seed and "confirmation" not in seed and "token" not in seed.lower()
 
 
+async def test_the_preamble_keeps_committed_bookings_and_drops_only_the_offer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 1, B3: an unconfirmed offer is gone; bookings already made still stand, and the seed
+    says how to look them up. It must not contradict the booking lines."""
+    seed = await seed_of(monkeypatch, booking=lambda: "made")
+    assert "An offer that was not confirmed is gone" in seed
+    assert "still stand" in seed and "get_my_appointments" in seed
+    assert "carries over" not in seed and "Nothing booked" not in seed
+
+
 def test_the_unsettled_booking_line_names_no_slot_appointment_token_or_ref() -> None:
-    block, _kept = build_call_block(None, "unanswered", [], None, unsettled=True)
+    block, _kept = build_call_block(None, "unanswered", [], None, booking="unsettled")
     line = block.split("\n")[3]
     assert line.startswith(UNSETTLED_LINE)
     assert "slot" not in line and "APP-" not in line and "token" not in line
+
+
+def test_the_made_booking_line_names_no_slot_appointment_token_or_ref() -> None:
+    block, _kept = build_call_block(None, "unanswered", [], None, booking="made")
+    line = block.split("\n")[3]
+    assert line.startswith(MADE_LINE)
+    assert "slot" not in line and "APP-" not in line and "token" not in line
+
+
+async def test_two_answers_at_once_without_a_recovery_announce_at_most_one(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    """Round 1, item 4: one channel per session keeps one answer lock. Two requests for one
+    proposal with no recovery between them are announced once."""
+    async with rig(site, credential, trusted_credential) as r:
+        agent = r.recover()
+        await verify(r, agent)
+        ref = await propose(r, agent)
+        held = gate(agent.customer_confirmation, "record")
+        first = asyncio.ensure_future(answer(r, ref))
+        second = asyncio.ensure_future(answer(r, ref))
+        await settle()
+        held.set()
+        results = await asyncio.gather(first, second)
+        assert [res["result"] for res in results] == ["confirmed", "confirmed"]
+        assert r.notes.count(CONFIRMED) == 1
+        assert count(site, CONFIRM) == 1
