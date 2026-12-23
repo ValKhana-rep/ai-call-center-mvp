@@ -126,7 +126,6 @@ const ACC_MOUNTS = [
   ["/", "http://127.0.0.1:8101"],
   ["/azure", "http://127.0.0.1:8102"],
   ["/handoff", "http://127.0.0.1:8103"],
-  ["/hold", "http://127.0.0.1:8104"],
   ["/token", "http://127.0.0.1:8105"],
 ];
 
@@ -139,8 +138,6 @@ const ACC_ENTRIES = [
   ["AZURE_HAVEN_TARGET", "http://127.0.0.1:8102"],
   ["WORKER_HANDOFF_PATH", "/handoff"],
   ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103"],
-  ["WORKER_HOLD_PATH", "/hold"],
-  ["WORKER_HOLD_TARGET", "http://127.0.0.1:8104"],
   ["WORKER_TOKEN_PATH", "/token"],
   ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105"],
 ];
@@ -150,11 +147,10 @@ const SERVE_ENTRIES = ACC_ENTRIES.filter(([k]) => k !== "ACC_HTTPS_ORIGIN");
 
 const WORKER_ENTRIES = [
   ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8095"],
-  ["WORKER_HOLD_TARGET", "http://127.0.0.1:8096"],
   ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8097"],
 ];
 
-const LOOPBACK_LISTING = "LISTEN 0 128 127.0.0.1:8095 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8096 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8097 0.0.0.0:*\n";
+const LOOPBACK_LISTING = "LISTEN 0 128 127.0.0.1:8095 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8097 0.0.0.0:*\n";
 
 // ---- secure-context.mjs argument handling ------------------------------------------------------
 
@@ -292,6 +288,7 @@ test("check.sh rejects a malformed env line without echoing it", () => {
 });
 
 test("hub-https.env.example keys match the check.sh allowlist exactly and hold placeholders only", () => {
+  // WORKER_HANDOFF_PATH is the one fixed value: the shared /acc-worker mount, not a host detail.
   const example = readFileSync(join(HERE, "..", "hub-https.env.example"), "utf8");
   const exampleEntries = example
     .split("\n")
@@ -304,7 +301,8 @@ test("hub-https.env.example keys match the check.sh allowlist exactly and hold p
   const keys = exampleEntries.map((m) => m[1]).sort();
   assert.deepEqual(keys, allowed);
   for (const [, key, value] of exampleEntries) {
-    const ok = /CHANGE_ME/.test(value) || value === "" || /^(not-run|14)$/.test(value);
+    const fixed = key === "WORKER_HANDOFF_PATH" && value === "/acc-worker";
+    const ok = /CHANGE_ME/.test(value) || value === "" || /^(not-run|14)$/.test(value) || fixed;
     assert.ok(ok, `${key} must be a placeholder or a documented default`);
   }
 });
@@ -355,7 +353,7 @@ test("finding 1: --print-key refuses an invalid mount path, the root for a non-d
   for (const [key, value] of [
     ["AZURE_HAVEN_PATH", "/a/../b"],
     ["AZURE_HAVEN_PATH", "/"],
-    ["WORKER_HOLD_PATH", "/x/"],
+    ["WORKER_HANDOFF_PATH", "/x/"],
     ["WORKER_TOKEN_PATH", "/a//b"],
     ["WORKER_HANDOFF_TARGET", "http://public.example.test:8103"],
     ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:99999"],
@@ -469,15 +467,15 @@ test("finding 1: a successful add is journaled by appending; the earlier journal
 });
 
 test("finding 1: rollback skips blank and whitespace-only lines, offs only paths Serve still has, and never resets", () => {
-  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/hold": { Proxy: "http://127.0.0.1:8104" } } } } });
-  const journal = "/\n\n   \n/hold\n/gone\n";
+  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/token": { Proxy: "http://127.0.0.1:8105" } } } } });
+  const journal = "/\n\n   \n/token\n/gone\n";
   const h = helperRun("acc_remove_mounts", { journal, status });
   assert.equal(h.r.status, 0, h.r.stderr);
   const lines = h.log().split("\n").filter(Boolean);
   assert.ok(lines.filter((l) => l.startsWith("serve status")).every((l) => l === "serve status --json"), "only status reads are logged as status");
   assert.deepEqual(
     lines.filter((l) => !l.startsWith("serve status")).sort(),
-    ["serve --https=59871 --set-path / off", "serve --https=59871 --set-path /hold off"].sort(),
+    ["serve --https=59871 --set-path / off", "serve --https=59871 --set-path /token off"].sort(),
     "blank lines are skipped, /gone is absent so it is skipped, and each present path gets its own off",
   );
   assert.doesNotMatch(h.log(), /reset/);
@@ -485,10 +483,10 @@ test("finding 1: rollback skips blank and whitespace-only lines, offs only paths
 });
 
 test("finding 1: rollback keeps going after one off fails, and then reports the failure", () => {
-  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/hold": { Proxy: "http://127.0.0.1:8104" } } } } });
-  const h = helperRun("acc_remove_mounts", { journal: "/\n/hold\n", status, tsFail: "/" });
+  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/token": { Proxy: "http://127.0.0.1:8105" } } } } });
+  const h = helperRun("acc_remove_mounts", { journal: "/\n/token\n", status, tsFail: "/" });
   assert.notEqual(h.r.status, 0, "a failed off must make the rollback fail");
-  assert.match(h.log(), /set-path \/hold off/, "the later path is still attempted");
+  assert.match(h.log(), /set-path \/token off/, "the later path is still attempted");
 });
 
 test("finding 1: rollback stops with nothing removed when Serve status cannot be read", () => {
@@ -647,7 +645,7 @@ test("finding 3: the pinned 443 is not configurable: T3_HTTPS_PORT is an unknown
   assert.equal(r.stdout, "");
 });
 
-// ---- finding 4: worker ports come from the three worker targets, and every listener read must succeed ----
+// ---- finding 4: worker ports come from the two worker targets, and every listener read must succeed ----
 
 test("finding 4: an unreadable socket table fails every worker check", () => {
   const dir = envDir();
@@ -655,7 +653,7 @@ test("finding 4: an unreadable socket table fails every worker check", () => {
   const report = checkBefore(env, makeShim({ ssFail: true }));
   assert.equal(report.checks.listeners.ok, false);
   assert.equal(report.checks.listeners.details.socket_table_readable, false);
-  for (const j of [1, 2, 3]) assert.equal(report.checks.listeners.details[`worker_${j}_listening`], false);
+  for (const j of [1, 2]) assert.equal(report.checks.listeners.details[`worker_${j}_listening`], false);
 });
 
 test("finding 4: each worker target port needs a loopback listener, and passes when all are loopback", () => {
@@ -663,7 +661,7 @@ test("finding 4: each worker target port needs a loopback listener, and passes w
   const env = writeEnv(dir, WORKER_ENTRIES, "ss-ok.env");
   const report = checkBefore(env, makeShim({ ss: LOOPBACK_LISTING }));
   assert.equal(report.checks.listeners.ok, true);
-  for (const j of [1, 2, 3]) {
+  for (const j of [1, 2]) {
     assert.equal(report.checks.listeners.details[`worker_${j}_listening`], true);
     assert.equal(report.checks.listeners.details[`worker_${j}_loopback_only`], true);
   }
@@ -672,7 +670,7 @@ test("finding 4: each worker target port needs a loopback listener, and passes w
 test("finding 4: a non-loopback listener on a worker port fails that worker", () => {
   const dir = envDir();
   const env = writeEnv(dir, WORKER_ENTRIES, "ss-public.env");
-  const ss = LOOPBACK_LISTING + "LISTEN 0 128 0.0.0.0:8096 0.0.0.0:*\n";
+  const ss = LOOPBACK_LISTING + "LISTEN 0 128 0.0.0.0:8097 0.0.0.0:*\n";
   const report = checkBefore(env, makeShim({ ss }));
   assert.equal(report.checks.listeners.ok, false);
   assert.equal(report.checks.listeners.details.worker_2_loopback_only, false);
@@ -685,7 +683,7 @@ test("finding 4: a worker port with no listener fails", () => {
   const ss = LOOPBACK_LISTING.split("\n").filter((l) => !l.includes(":8097")).join("\n") + "\n";
   const report = checkBefore(env, makeShim({ ss }));
   assert.equal(report.checks.listeners.ok, false);
-  assert.equal(report.checks.listeners.details.worker_3_listening, false);
+  assert.equal(report.checks.listeners.details.worker_2_listening, false);
 });
 
 test("finding 4: WORKER_LOOPBACK_PORTS is removed, so an env file that still sets it is refused", () => {
@@ -771,7 +769,7 @@ test("before phase skips origin-dependent checks when the ACC origin is not acti
   const env = writeEnv(dir, [
     ["ACC_HTTPS_PORT", "59871"],
     ["ACC_HTTPS_ORIGIN", "https://acc-origin.invalid:59871"],
-    ["SAME_ORIGIN_PATHS", "/handoff|200,/hold|200"],
+    ["SAME_ORIGIN_PATHS", "/handoff|200,/token|200"],
   ]);
   const report = checkBefore(env);
   for (const name of ["certificate", "same_origin_paths", "socketio_https"]) {
@@ -911,7 +909,7 @@ test("a used ACC port fails the before phase (existing Serve handler)", () => {
 
 test("acc_plan requires distinct, normalised mount paths and a loopback origin matching the hub name", () => {
   const dir = envDir();
-  const dup = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_HOLD_PATH" ? [k, "/handoff"] : [k, v])), "dup.env"));
+  const dup = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_PATH" ? [k, "/handoff"] : [k, v])), "dup.env"));
   assert.equal(dup.checks.acc_plan.ok, false);
   assert.equal(dup.checks.acc_plan.details.mount_paths_distinct, false);
 
@@ -921,7 +919,7 @@ test("acc_plan requires distinct, normalised mount paths and a loopback origin m
   const otherHub = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "HUB_TAILNET_NAME" ? [k, "other.example.test"] : [k, v])), "hub.env"));
   assert.equal(otherHub.checks.acc_plan.details.origin_matches_hub, false);
 
-  const publicTarget = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_HOLD_TARGET" ? [k, "http://public.example.test:8104"] : [k, v])), "pub.env"));
+  const publicTarget = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_TARGET" ? [k, "http://public.example.test:8105"] : [k, v])), "pub.env"));
   assert.equal(publicTarget.checks.acc_plan.details.targets_loopback, false);
 });
 
@@ -1064,7 +1062,7 @@ test("the ACC mount map must equal the env mapping: exact paths and targets, no 
   assert.equal(match.checks.acc_serve_handlers.ok, true);
   assert.equal(match.checks.acc_serve_handlers.details.mounts_match_env, true);
 
-  const wrongTarget = ACC_MOUNTS.map(([p, t]) => (p === "/hold" ? [p, "http://127.0.0.1:9999"] : [p, t]));
+  const wrongTarget = ACC_MOUNTS.map(([p, t]) => (p === "/token" ? [p, "http://127.0.0.1:9999"] : [p, t]));
   const retarget = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: wrongTarget, t3: T3 }) }));
   assert.equal(retarget.checks.acc_serve_handlers.ok, false, "a changed target must fail");
 
@@ -1468,7 +1466,7 @@ test("round 4 item 2: after a failed append and a failed undo, the pasted mount 
   const batch = runbookBlock((b) => b.includes('acc_add_mount / "$PREVIEW_DESK_TARGET"'), "mount batch");
   const run = batchRun(batch, { home: homeWithMarker(), journalBad: true, tsFail: "/" });
   assert.doesNotMatch(run.log(), /--set-path \/azure /, "the batch stops at the first failure");
-  assert.doesNotMatch(run.log(), /--set-path \/(handoff|hold|token) /, "no later add runs");
+  assert.doesNotMatch(run.log(), /--set-path \/(handoff|token) /, "no later add runs");
 });
 
 test("round 4 item 2: the recovery line prints the validated port and path, not the literal ACC_HTTPS_PORT", () => {

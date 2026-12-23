@@ -4,7 +4,8 @@
 
 ## 0. What this changes and what it does not
 
-- **Adds:** tailnet-only HTTPS handlers on one separate port (`ACC_HTTPS_PORT`) for the Preview Desk, the connected Azure Haven path, and same-origin proxy paths to the voice worker's loopback endpoints (handoff, hold, call-token).
+- **Adds:** tailnet-only HTTPS handlers on one separate port (`ACC_HTTPS_PORT`) for the Preview Desk, the connected Azure Haven path, and same-origin proxy paths to the voice worker's loopback endpoints (handoff, which also carries the call-action route, and call-token).
+  The worker handoff mount is `WORKER_HANDOFF_PATH=/acc-worker`. This one mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix and the loopback target has no path.
 - **Does not:** change the T3 Code HTTPS handler on 443; use Funnel; add port forwarding or public DNS; close the plain-HTTP tailnet ports (they stay until acceptance); rename the machine.
 - **Port 443 is pinned.** It belongs to T3 Code. `check.sh` hard-codes it, `ACC_HTTPS_PORT` may never be 443, and no command in this runbook adds, changes or removes anything on 443. Rollback removes only the ACC mounts this runbook recorded.
 - **Tailnet-wide settings:** MagicDNS and HTTPS certificates apply to every device on the tailnet, not just this change.
@@ -23,7 +24,7 @@ mkdir -p -m 700 "$SNAP_DIR"
 envget() { bash deploy/hub-https/check.sh --env "$ENV_FILE" --print-key "$1"; }
 for k in HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN SITE_NAME \
          PREVIEW_DESK_TARGET AZURE_HAVEN_PATH AZURE_HAVEN_TARGET \
-         WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET WORKER_HOLD_PATH WORKER_HOLD_TARGET \
+         WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET \
          WORKER_TOKEN_PATH WORKER_TOKEN_TARGET; do
   if v="$(envget "$k")"; then printf -v "$k" '%s' "$v"; else echo "STOP: $k is missing or invalid (value not shown)"; PREFLIGHT_OK=0; fi
 done
@@ -249,7 +250,6 @@ Each helper call adds one handler on `ACC_HTTPS_PORT`, validates it first, and r
   acc_add_mount / "$PREVIEW_DESK_TARGET" &&                                 # Preview Desk at the root of the ACC port
   acc_add_mount "$AZURE_HAVEN_PATH" "$AZURE_HAVEN_TARGET" &&               # connected Azure Haven path
   acc_add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET" &&         # same-origin proxy to the worker (no direct exposure)
-  acc_add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET" &&
   acc_add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET" &&
   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/serve-after.json" -- tailscale serve status --json
 ```
