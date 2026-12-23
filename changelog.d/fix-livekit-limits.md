@@ -1,0 +1,10 @@
+## Unreleased: limits on LiveKit calls (R2b)
+
+- Every LiveKit API call of the call worker now has a time limit, so a stalled request can no
+  longer freeze a call for minutes: revoke and mute 2 s, microphone grant 2 s with one retry,
+  removal 2 s with three more tries outside the call's lock, room metadata 3 s, unpublishing the
+  worker's own track 2 s, deleting the room 5 s with two more tries outside the lock.
+- A microphone grant that fails twice counts as the staff member having left (during an admission:
+  a failed admission). The worker also revokes and removes, because a request that timed out may
+  have worked.
+- A late retry never removes or grants after a newer step for the same person.

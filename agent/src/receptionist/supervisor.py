@@ -33,7 +33,7 @@ from receptionist.call_state import (
     Refused,
     Transition,
 )
-from receptionist.floor import FloorController, FloorPorts
+from receptionist.floor import FloorController, FloorError, FloorPorts
 from receptionist.hold_capability import CapabilityAdmission, CapabilityRefused, Claims, LiveBinding
 from receptionist.secrets import Secret
 
@@ -264,6 +264,8 @@ class CallSupervisor:
         self._pending: dict[int, AISession] = {}
         self._pending_lost: set[int] = set()
         self._recovery_seq = 0
+        # A microphone grant that failed: the staff leave the call after the step that asked.
+        self._grant_failed = False
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
         self._release_token: int | None = None
@@ -525,7 +527,37 @@ class CallSupervisor:
                 await self._run_guarded(effect)
         if result.epoch_changed and not final:
             self._publish(result, effect_ms)
+        if self._grant_failed:
+            self._grant_failed = False
+            await self._drop_ungranted_staff()
         return result
+
+    async def _drop_ungranted_staff(self) -> None:
+        """The microphone grant failed: the staff member counts as having left (T54, T75; T45
+        during an admission). A request that was cut off may still have worked, so the microphone
+        is revoked, and the rows that remove nobody get a removal here. Runs under the lock, as
+        the next step after the one that asked for the grant."""
+        identity = self._machine.ctx.staff.identity
+        if identity is None or self._closed or self._machine.ended:
+            return
+        self._ports.audit("floor.grant_failed")
+        sid = self._machine.ctx.staff.sid
+        try:
+            await self._floor.revoke(cc.ROLE_STAFF)
+        except Exception as exc:
+            logger.warning("staff microphone not revoked (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
+        if self._machine.state not in STAFF_CALL_STATES:  # T54 and T75 remove by their row
+            try:
+                await self._ports.remove_participant(identity, self._ports.now_ms())
+            except Exception as exc:
+                logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
+                self._ports.audit("effect.failed")
+        if self._closed:
+            return
+        await self._dispatch(
+            self._event(cc.EVENT_STAFF_DISCONNECTED, sid=sid, reason=cc.REASON_CLIENT_INITIATED)
+        )
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
         """The worker's observer of each accepted transition, before its effects. Its failure is
@@ -570,7 +602,13 @@ class CallSupervisor:
             await self._floor.revoke(arg)
         elif head == "lk.grant_publish":
             # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
-            await self._floor.restore(arg.partition(":")[0])
+            try:
+                await self._floor.restore(arg.partition(":")[0])
+            except FloorError:
+                raise
+            except Exception:
+                self._grant_failed = True
+                raise
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
             if identity is not None:
@@ -580,7 +618,11 @@ class CallSupervisor:
             for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
                 identity = self._identity_for(role)
                 if identity is not None:
-                    await self._ports.remove_participant(identity, self._ports.now_ms())
+                    try:
+                        await self._ports.remove_participant(identity, self._ports.now_ms())
+                    except Exception as exc:  # one stalled removal never skips the other
+                        logger.warning("participant not removed (%s)", type(exc).__name__)
+                        self._ports.audit("effect.failed")
         elif head == "lk.delete_room":
             await self._ports.delete_room()
         elif effect == cc.EFFECT_ABANDON_FINALIZATION:
@@ -991,6 +1033,9 @@ class CallSupervisor:
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            supersede = getattr(self._ports, "supersede", None)
+            if supersede is not None:  # a late removal must not reach the admitted person
+                supersede(identity)
             if previous is not None and previous[1] != identity:
                 self._revoke()  # another person is admitted: the previous one's capabilities end
         return result
