@@ -30,7 +30,7 @@ OVERLAY_TARGET = "/run/secrets/acc_call_action_key"
 WORKER_KEY_FILE = "/run/secrets/ACC_CALL_ACTION_KEY"
 
 # Anything in a touched file that looks like a key or a real address is refused.
-ALLOWED_IPV4 = {"127.0.0.1", "0.0.0.0"}
+ALLOWED_IPV4 = {"127.0.0.1"}
 IPV4_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 SECRET_LIKE_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])")
 HTTPS_HOST_RE = re.compile(r"https://([^/\s'\"`,)<>]+)")
