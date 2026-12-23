@@ -173,10 +173,39 @@ valid_loopback_target() {
   is_port "${BASH_REMATCH[2]}"
 }
 
-# target_port <url>: the port part of a loopback target URL (empty when there is none).
+# The two worker routes a Serve target may carry. Serve removes the mount path and then asks the target's own path, so
+# each mount reaches exactly the route it is for. The worker serves both on one listener: a bare worker target would
+# expose every route of that listener under the mount.
+HANDOFF_ROUTE="/handoff"
+TOKEN_ROUTE="/azure-haven/api/call-token"
+
+# valid_worker_target <url> <route>: a loopback origin followed by exactly <route>, no trailing slash.
+valid_worker_target() {
+  local origin="${1%"$2"}"
+  [[ "$origin" != "$1" && "$origin" != */ ]] || return 1
+  valid_loopback_target "$origin"
+}
+
+# valid_target <key> <url>: a worker target carries its own route; every other target is a bare loopback origin.
+valid_target() {
+  case "$1" in
+    WORKER_HANDOFF_TARGET) valid_worker_target "$2" "$HANDOFF_ROUTE" ;;
+    WORKER_TOKEN_TARGET) valid_worker_target "$2" "$TOKEN_ROUTE" ;;
+    *) valid_loopback_target "$2" ;;
+  esac
+}
+
+# valid_key_path <key> <path>: a mount path that is not the root. The handoff mount must end in /handoff (see above).
+valid_key_path() {
+  [[ "$2" != "/" ]] && valid_mount_path "$2" || return 1
+  [[ "$1" != "WORKER_HANDOFF_PATH" || "$2" == *"$HANDOFF_ROUTE" ]]
+}
+
+# target_port <url>: the port part of a target URL, with or without a path (empty when there is no target).
 target_port() {
-  local p="${1##*:}"
-  printf '%s' "${p%/}"
+  local p="${1#*://}"
+  p="${p%%/*}"
+  printf '%s' "${p##*:}"
 }
 
 # print_key_valid <key> <value>: the strict rules for --print-key. Returns 1 when the value is refused.
@@ -184,9 +213,9 @@ print_key_valid() {
   case "$1" in
     ACC_HTTPS_PORT) is_port "$2" && (( 10#$2 != 443 )) ;;
     AZURE_HAVEN_PATH|WORKER_HANDOFF_PATH|WORKER_TOKEN_PATH)
-      [[ "$2" != "/" ]] && valid_mount_path "$2" ;;
+      valid_key_path "$1" "$2" ;;
     PREVIEW_DESK_TARGET|AZURE_HAVEN_TARGET|WORKER_HANDOFF_TARGET|WORKER_TOKEN_TARGET)
-      valid_loopback_target "$2" ;;
+      valid_target "$1" "$2" ;;
     *) return 0 ;;
   esac
 }
@@ -373,16 +402,15 @@ check_acc_plan() {
     add_check acc_plan "$skipped" '{"configured":false}'
     return 0
   fi
-  local origin_ok=false paths_ok=true distinct_ok=true targets_ok=true t p
+  local origin_ok=false paths_ok=true distinct_ok=true targets_ok=true t k
   if [[ -n "$HUB_NAME" && "$ACC_ORIGIN" == "https://${HUB_NAME}:${ACC_PORT}" ]]; then origin_ok=true; fi
   local -a paths=("/" "$(cfg AZURE_HAVEN_PATH)" "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_TOKEN_PATH)")
-  for p in "${paths[@]}"; do
-    valid_mount_path "$p" || paths_ok=false
+  for k in AZURE_HAVEN_PATH WORKER_HANDOFF_PATH WORKER_TOKEN_PATH; do
+    valid_key_path "$k" "$(cfg "$k")" || paths_ok=false
   done
   if [[ -n "$(printf '%s\n' "${paths[@]}" | sort | uniq -d | tr -d '\n')" ]]; then distinct_ok=false; fi
-  local -a targets=("$(cfg PREVIEW_DESK_TARGET)" "$(cfg AZURE_HAVEN_TARGET)" "$(cfg WORKER_HANDOFF_TARGET)" "$(cfg WORKER_TOKEN_TARGET)")
-  for t in "${targets[@]}"; do
-    valid_loopback_target "$t" || targets_ok=false
+  for k in PREVIEW_DESK_TARGET AZURE_HAVEN_TARGET WORKER_HANDOFF_TARGET WORKER_TOKEN_TARGET; do
+    valid_target "$k" "$(cfg "$k")" || targets_ok=false
   done
   local ok=true
   for t in "$origin_ok" "$paths_ok" "$distinct_ok" "$targets_ok"; do [[ "$t" == true ]] || ok=false; done
