@@ -1,8 +1,8 @@
 """S1-4c G2 stage 2e: one table of every state of the callback collection, and every input against
 every state, with five things asserted after EVERY cell.
 
-The expected values are derived from the accepted rules and the rulings on them, not from the code. A
-cell that differs from the code is a finding.
+The expected values are derived from the accepted rules and the rulings on them, not from the code.
+A cell that differs from the code is a finding.
 
 The rules behind the cells:
 
@@ -430,8 +430,7 @@ def _saved_cells(*, stopped: bool) -> Cells:
         cells = _closed_cells(SENT, NO_OFFER)
         return cells
     cells = _closed_cells(SENT, NO_OFFER)
-    cells["P_good"] = {"reply": SENT}  # the same values again are no correction
-    for inp in ("P_new", "P_name_bad", "P_num_bad"):
+    for inp in PROPOSALS:
         cells[inp] = {"reply": "correction_offered", "line": "L9", "confirm": "message_left"}
     return cells
 

@@ -23,6 +23,10 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Final
 
+from receptionist.callback_correction import LINE_9 as LINE_9
+from receptionist.callback_correction import LINE_10 as LINE_10
+from receptionist.callback_correction import LINE_11 as LINE_11
+from receptionist.callback_correction import CorrectionOffer
 from receptionist.secrets import Secret
 
 # -------------------------------------------------------------------------------------------------
@@ -117,19 +121,12 @@ DEFINITE_REFUSALS: Final = frozenset(
         "route_not_supported",
     }
 )
-# Refusals that give 8a only when no earlier attempt of this save may have landed, else 8b:
-# the retryable ones, and session_ended (the client's precheck: nothing was sent).
+# Refusals that give 8a only when this send cannot have landed, else 8b: the retryable ones,
+# session_ended (the client's precheck: nothing was sent) and NOT_SENT.
+NOT_SENT: Final = "not_sent"  # the time bound passed before the first send
 ATTEMPT_DEPENDENT_REFUSALS: Final = frozenset(
-    {"rate_limited", "internal_error", "unavailable", "session_ended"}
+    {"rate_limited", "internal_error", "unavailable", "session_ended", NOT_SENT}
 )
-# Line 9: the caller corrects a value after a committed save. Once per call; never line 8.
-LINE_9: Final = (
-    "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
-    "needs correcting, but then I can't promise a call back. Shall I do that?"
-)
-# The message lines (agreed in the build; the wording is new and goes to the owner with line 9).
-LINE_10: Final = "Thank you. I have left the team a message that the details need correcting."
-LINE_11: Final = "I'm sorry, I can't be sure that message reached the team."
 # Condition a: every result other than committed carries this instruction, never line 5.
 NO_PROMISE: Final = (
     "Do not promise a call back, and do not say when one will happen. "
@@ -141,6 +138,7 @@ MAX_READBACKS: Final = 2  # the 3rd read-back gives line 7 (so two read-backs ar
 MAX_RETRIES: Final = 3  # operation_in_progress is retried with the same key this many times
 COMMITTED: Final = "committed"
 RETRYABLE: Final = "operation_in_progress"
+RESEND: Final = "resend"  # one value was corrected: the model passes both again, asking nobody
 
 
 def instruction_for(reply: Reply) -> str:
@@ -194,7 +192,12 @@ class Reply:
     ask_again: bool = False
     retry: bool = False
     refused: str | None = None
-    which: str | None = None  # "name" or "number": the value that is not usable (never the value)
+    which: str | None = None  # "name" or "number": the value not usable, or the corrected one
+
+
+def _is_given(value: object) -> bool:
+    """None and blank text are not a value."""
+    return value is not None and not (isinstance(value, str) and not value.strip())
 
 
 def _once(values: list[Secret]) -> list[Secret]:
@@ -246,7 +249,10 @@ class CallbackCollection:
         self._wrong = 0
         self._readbacks = 0
         self._starts = 0  # caller turns that have started in this call
-        self._readback_start = -1  # the value of _starts when the last read-back was spoken
+        self._session = 0  # the number of the current AI session
+        self._asked = (0, -1)  # (session, _starts) when the last read-back was asked
+        self._send_session = 0  # the session that started the save
+        self._given: set[str] = set()  # given in this session and not rejected since
         self._offers = 0
         self._recovery_cut = False  # the last recovery cut the window: one more offer is allowed
         self._sent = False
@@ -255,11 +261,7 @@ class CallbackCollection:
         # or a new session)
         self._seen_names: list[Secret] = []
         self._seen_numbers: list[Secret] = []
-        # after a committed save: "none", "offered" (line 9 asked), "declined" (line 6), "sending"
-        # (the message), "done"
-        self._post = "none"
-        self._offer_start = -1
-        self._late_correction = False  # a value was said while the save was on its way
+        self._correction = CorrectionOffer()
 
     def __repr__(self) -> str:
         return f"CallbackCollection(state={self._state.name}, result={self._result.name})"
@@ -326,29 +328,63 @@ class CallbackCollection:
             self._number = None
             self._state = State.CORRECTING
 
+    def offer_refusal(self) -> str | None:
+        """Why line 1 or 1b cannot be offered now, or None."""
+        if self._closed() or self._result is not Result.NONE or self._sent:
+            return "closed"
+        if self._state is not State.IDLE:
+            return "offer_used"
+        if self._offers >= 1 and not (self._recovery_cut and self._offers == 1):
+            return "offer_used"
+        return None
+
     def offer(self, *, unanswered: bool) -> Reply:
         """Line 1, or line 1b after nobody could join. Once per call; after a recovery that cut the
         window, once more if nothing was sent (condition d)."""
-        if self._closed() or self._result is not Result.NONE or self._sent:
-            return Reply(refused="closed")
-        if self._state is not State.IDLE:
-            return Reply(refused="offer_used")
-        if self._offers >= 1 and not (self._recovery_cut and self._offers == 1):
-            return Reply(refused="offer_used")
+        refused = self.offer_refusal()
+        if refused is not None:
+            return Reply(refused=refused)
         self._offers += 1
         self._state = State.OFFERED
         return Reply(line=LINE_1B if unanswered else LINE_1)
 
     def recovered(self) -> None:
-        """The AI session was replaced (end 7). The held values are not carried over. A request that
-        already left is not touched here: its answer still decides the line."""
-        self._end_offer()
+        """The AI session was replaced (end 7). The held values are not carried over, and no
+        question of the old session can be answered any more. A request that already left is not
+        touched here: its answer still decides the result."""
+        self._session += 1
+        self._given.clear()
         if self._result is not Result.NONE or self._state in (State.SENDING, State.CLOSED):
             return
         self._name = None
         self._number = None
         self._recovery_cut = True
         self._state = State.IDLE
+
+    def _differs(self, name: object, number: object) -> bool:
+        """True when a value given is not the one held. A value of a wrong type or shape differs."""
+        for value, held, check in (
+            (name, self._name, check_name),
+            (number, self._number, check_number),
+        ):
+            if not _is_given(value):
+                continue
+            checked = check(value)
+            if checked is None or held is None or checked.casefold() != held.reveal().casefold():
+                return True
+        return False
+
+    def note_correction(self, name: object, number: object) -> None:
+        """While the save is on its way, a different value is a correction; the same values again
+        are not."""
+        if self._state is State.SENDING and self._differs(name, number):
+            self._correction.note_correction(self._session)
+
+    def forget(self, which: str) -> None:
+        """A value of the wrong type was passed for ``which``: unless one is held, it no longer
+        counts as given."""
+        if (self._name if which == "name" else self._number) is None:
+            self._given.discard(which)
 
     def propose(self, name: str | None = None, number: str | None = None) -> Reply:
         """Check the shape of a value and hold it. A value that is not a name or a number counts as
@@ -358,8 +394,7 @@ class CallbackCollection:
         if self._result is Result.SAVED:
             return self._after_save()
         if self._sent or self._result is Result.NOT_SAVED:
-            if self._state is State.SENDING and (name is not None or number is not None):
-                self._late_correction = True
+            self.note_correction(name, number)
             return Reply(refused="sent")
         if self._closed():
             return Reply(refused="closed")
@@ -368,6 +403,16 @@ class CallbackCollection:
         self.invalidate_readback()
         if name is None and number is None:
             return Reply(refused="no_values")
+        if name is not None:
+            if check_name(name) is not None:
+                self._given.add("name")
+            else:
+                self.forget("name")
+        if number is not None:
+            if check_number(number) is not None:
+                self._given.add("number")
+            else:
+                self.forget("number")
         new_name, new_number = self._name, self._number
         if name is not None:
             checked = check_name(name)
@@ -387,12 +432,16 @@ class CallbackCollection:
         if self._name is None or self._number is None:
             if self._name is not None:
                 self._state = State.NAME_HELD
+                if "number" in self._given:
+                    return Reply(refused=RESEND, which="name")
                 return Reply(line=LINE_2)
+            if "name" in self._given:
+                return Reply(refused=RESEND, which="number")
             return Reply()  # a number before a name: held, the name is asked for
         if self._readbacks >= MAX_READBACKS:
             return self._give_up()
         self._readbacks += 1
-        self._readback_start = self._starts
+        self._asked = (self._session, self._starts)
         self._state = State.READ_BACK
         return Reply()
 
@@ -401,11 +450,14 @@ class CallbackCollection:
             return self._give_up()
         return Reply(ask_again=True, refused="shape", which=which)
 
+    def other_given(self, which: str) -> bool:
+        """Whether the value besides ``which`` was given, so it can be passed again unchanged."""
+        other, held = ("number", self._number) if which == "name" else ("name", self._name)
+        return other in self._given or held is not None
+
     def _after_save(self) -> Reply:
-        """A correction after a committed save: line 9, once. No value is held or saved."""
-        if self._post == "none":
-            self._post = "offered"
-            self._offer_start = self._starts
+        """A correction after a committed save: line 9. No value is held or saved."""
+        if self._correction.ask(self._session, self._starts):
             return Reply(line=LINE_9)
         return Reply(refused="sent")
 
@@ -419,17 +471,18 @@ class CallbackCollection:
         return self._give_up()
 
     def confirm(self) -> Reply:
-        """The caller said yes to the read-back. Allowed only after a caller turn that STARTED after
-        the read-back, and never with values that were not read back."""
+        """The caller said yes to the read-back. Allowed only for a read-back this session asked,
+        after a caller turn that STARTED after it, and never with values that were not read
+        back."""
         if self._sent or self._result in (Result.SAVED, Result.NOT_SAVED):
             return Reply(refused="sent")
         if self._closed():
             return Reply(refused="closed")
         if self._state is State.CONFIRMED:
             return Reply(refused="already_confirmed")
-        if self._state is not State.READ_BACK:
+        if self._state is not State.READ_BACK or self._asked[0] != self._session:
             return Reply(refused="no_readback")
-        if self._starts == self._readback_start:
+        if self._starts == self._asked[1]:
             return Reply(refused="same_turn")
         self._state = State.CONFIRMED
         return Reply()
@@ -453,11 +506,9 @@ class CallbackCollection:
         """The caller declines line 9: no message is left. Line 6, once."""
         if self._result is not Result.SAVED:
             return Reply(refused="closed")
-        if self._post == "none":
-            return Reply(refused="no_offer")
-        if self._post != "offered":
-            return Reply(refused="message_done")
-        self._post = "declined"
+        refused = self._correction.decline(self._session)
+        if refused is not None:
+            return Reply(refused=refused)
         return Reply(line=LINE_6)
 
     def begin_send_refused(self) -> str | None:
@@ -474,32 +525,35 @@ class CallbackCollection:
             raise CollectionError()
         self._state = State.SENDING
         self._sent = True
+        self._send_session = self._session
+        self._correction.begin_save()
 
-    def sent(self, outcome: str, *, maybe_landed: bool = True) -> Reply:
-        """The server's answer for the one key of this ticket. ``committed`` gives line 5 (and only
-        that). ``operation_in_progress`` is retried with the same key, a bounded number of times.
-        A refusal that says nothing was done gives 8a; an attempt-dependent one gives 8a only when
-        no
-        earlier attempt may have landed (``maybe_landed`` False); every other outcome, and an
-        exhausted retry, gives 8b. Nothing is given after either line 8 (no offer, no line 9)."""
+    def sent(self, outcome: str, *, maybe_landed: bool = True, later: bool = False) -> Reply:
+        """The server's answer for the one key of this ticket. ``committed`` gives line 5, or line 9
+        alone when the caller corrected during the save. ``operation_in_progress`` is retried with
+        the same key, a bounded number of times. 8a is given only for a refusal of the FIRST send
+        that says nothing was done (``maybe_landed`` False for an attempt-dependent one), or when
+        nothing was sent. ``later`` (an earlier send left with no clear answer) and every other
+        outcome give 8b. Nothing is given after either line 8 (no offer, no line 9)."""
         if self._state is not State.SENDING:
             return Reply(refused="closed" if self._closed() else "not_sending")
         if outcome == COMMITTED:
             self._result = Result.SAVED
             self._state = State.CLOSED
-            if self._late_correction:
-                # corrected during the save: line 9 comes with the saved result (polish 9)
-                self._post = "offered"
-                self._offer_start = self._starts
-                return Reply(line=LINE_9, promise=True)
+            if self._correction.after_commit(
+                send_session=self._send_session, session=self._session, starts=self._starts
+            ):
+                return Reply(line=LINE_9)  # line 9 ALONE: no promise
             return Reply(line=LINE_5, promise=True)
+        later = later or self._retries > 0  # an in_progress answer was a send too
         if outcome == RETRYABLE:
             self._retries += 1
             if self._retries <= MAX_RETRIES:
                 return Reply(retry=True)
             outcome = "unknown"  # the retries are used up: an earlier attempt may have landed
-        definite = outcome in DEFINITE_REFUSALS or (
-            outcome in ATTEMPT_DEPENDENT_REFUSALS and not maybe_landed
+        definite = not later and (
+            outcome in DEFINITE_REFUSALS
+            or (outcome in ATTEMPT_DEPENDENT_REFUSALS and not maybe_landed)
         )
         self._result = Result.NOT_SAVED
         self._state = State.CLOSED
@@ -510,32 +564,23 @@ class CallbackCollection:
         may be sent now."""
         if self._result is not Result.SAVED:
             return Reply(refused="closed")
-        if self._post == "none":
-            return Reply(refused="no_offer")
-        if self._post != "offered":
-            return Reply(refused="message_done")
-        if self._starts == self._offer_start:
-            return Reply(refused="same_turn")
-        self._post = "sending"
+        refused = self._correction.confirm(self._session, self._starts)
+        if refused is not None:
+            return Reply(refused=refused)
         return Reply()
 
     def message_done(self, *, left: bool) -> Reply:
         """The message's answer: line 10 when it was left (committed), line 11 otherwise. Once."""
-        if self._post != "sending":
+        if not self._correction.sending:
             raise CollectionError()
-        self._post = "done"
+        self._correction.done()
         return Reply(line=LINE_10 if left else LINE_11)
-
-    def _end_offer(self) -> None:
-        """A stop or a replaced session ends an open line 9 offer: no message can follow it (B2)."""
-        if self._post == "offered":
-            self._post = "closed"
 
     def stop(self) -> Reply:
         """An emergency, a transfer, a hold or the end of the call (ends 4, 5, 8): nothing is saved
         from here and no line is given. A request that already left is not recalled; its answer is
-        then not spoken. An open line 9 offer ends too."""
-        self._end_offer()
+        then not spoken. There is no line 9 and no message any more in this call."""
+        self._correction.stop()
         if self._closed():
             return Reply()
         if self._result is Result.NONE:
