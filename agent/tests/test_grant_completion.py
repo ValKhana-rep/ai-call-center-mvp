@@ -53,7 +53,11 @@ async def _wired(
         runtime._admitting = sup.admitting
         runtime._may_complete = sup.may_complete
         runtime._release_gate = sup.gate_release
-        sup.watch_grants(confirmed=runtime.grant_confirmed, failed=runtime.withdraw_ungranted)
+        sup.watch_grants(
+            confirmed=runtime.grant_confirmed,
+            failed=runtime.withdraw_ungranted,
+            committed=lambda: runtime.server_committed,
+        )
         await call.escalated()
         ticket = await h.escalate()
         assert await runtime.present(await request_grant(site, ticket)) is not None

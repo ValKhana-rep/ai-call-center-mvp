@@ -466,6 +466,8 @@ class HandoffRuntime:
         # this cycle sends nothing further (reset when each cycle starts).
         self._interrupted = asyncio.Event()
         self.transferred = False
+        # The server committed `handoff.complete` for the newest admission, claimed or not.
+        self.server_committed = False
 
     # --- 1. presentation ---------------------------------------------------------------------
 
@@ -682,6 +684,7 @@ class HandoffRuntime:
         self._generation += 1
         self._withdrawn.discard(admission.staff_user)
         self._joined = self._departed = False  # a fresh credential: not yet used
+        self.server_committed = False
         self._admission = admission  # a newer valid presentation replaces the older one
         if self._expiry_task is not None and self._expiry_task is not asyncio.current_task():
             self._expiry_task.cancel()
@@ -866,8 +869,14 @@ class HandoffRuntime:
         finally:
             self._completing = False
         interrupted = self._interrupted.is_set()
-        if verdict == "committed" and not self._present_now(admission):
-            # Room events during the attempt were not acted on; they are reconciled here. The
+        if verdict == "committed":
+            self.server_committed = True  # read by the supervisor after a failed grant
+        withdrawn = (
+            self._admission is not admission and admission.grant_id in self._withdrawn_grants
+        )
+        if verdict == "committed" and (withdrawn or not self._present_now(admission)):
+            # Room events during the attempt were not acted on; they are reconciled here, as is
+            # an admission withdrawn meanwhile (a failed grant of a new connection, P-356). The
             # server now says `transferred`, but the staff member left or muted, or the caller
             # left, while it was in flight: nobody is left alone silently, so the AI resumes and
             # the worker does not report a transfer (a divergence the contract cannot reopen).

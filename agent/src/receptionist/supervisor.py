@@ -290,6 +290,7 @@ class CallSupervisor:
         self._joined_on: dict[tuple[str | None, str | None], int] = {}
         self._grant_confirmed: Callable[[], None] | None = None
         self._grant_withdraw: Callable[[], None] | None = None
+        self._grant_committed: Callable[[], bool] = lambda: False
         # Staff whose failed grant was never undone for certain (neither the revoke nor the
         # removal got its answer): no AI audio until each is shown to be silent.
         self._unshown: set[str] = set()
@@ -407,11 +408,20 @@ class CallSupervisor:
         confirmed their microphone grant. Live audio is no proof of it."""
         return self._machine.ctx.floor == cc.FLOOR_STAFF and not self._grant_open
 
-    def watch_grants(self, *, confirmed: Callable[[], None], failed: Callable[[], None]) -> None:
-        """The handoff runtime's two hooks: a grant was confirmed (a completion that waited for
-        it may run), or an admission's grant failed (the admission is withdrawn). Both are called
-        under the call's lock and must not wait."""
+    def watch_grants(
+        self,
+        *,
+        confirmed: Callable[[], None],
+        failed: Callable[[], None],
+        committed: Callable[[], bool] | None = None,
+    ) -> None:
+        """The handoff runtime's hooks: a grant was confirmed (a completion that waited for it
+        may run), an admission's grant failed (the admission is withdrawn), and whether the
+        server has committed the handoff of that admission all the same. All are called under
+        the call's lock and must not wait."""
         self._grant_confirmed, self._grant_withdraw = confirmed, failed
+        if committed is not None:
+            self._grant_committed = committed
 
     def _call_hook(self, hook: Callable[[], None] | None) -> None:
         if hook is None:
@@ -645,6 +655,15 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
+        # P-356: the server committed the handoff before the hold was back (before the grant
+        # failed or during the tries). The record says transferred, so the table is told first
+        # (T41) and the loss below is T54: the guest is with the AI, not in a hold nobody ends.
+        if not committed and not self._closed and not self._machine.ended:
+            if self._grant_committed():
+                await self._dispatch(
+                    Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=self._machine.ctx.now)
+                )
+                committed = self._machine.state in STAFF_CALL_STATES
         # A person who was never granted anything has nothing to be shown silent about.
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
