@@ -50,6 +50,7 @@
     notice: "acc-call-notice",
     timer: "acc-call-timer",
     holdTimer: "acc-call-hold-timer",
+    limitWarning: "acc-call-limit-warning",
     mute: "acc-call-mute",
     hold: "acc-call-hold",
     resume: "acc-call-resume",
@@ -103,6 +104,7 @@
     holdElapsed: "On hold",
     holdLeft: "AI takes the call back in",
     callerOnHold: "Caller on hold.",
+    callEndsSoon: "This call will end soon. Offer the caller a callback.",
     noConfig: "The call's audio service is not configured. Ask an administrator.",
     unreachable: "The server could not be reached.",
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
@@ -128,6 +130,8 @@
   // request (acc_call_notify.js, 20 s). action covers a call action's capability and worker request together.
   // followUp bounds the release and the re-read after an answered refusal.
   const WAIT_MS = Object.freeze({ grant: 20000, roomToken: 20000, followUp: 5000, action: 20000 });
+  // The warning before the call limit (max_call_in_ms of the metadata clock): shown when this much is left.
+  const LIMIT_WARNING_MS = 120000;
   // The envelope code of a not-live escalation (desk-methods.md; server: handoff.py, class CallNotLive). Only this
   // code from request_grant takes the quiet path. The desk test reads the server's value, so the two cannot drift.
   const NOT_LIVE_CODE = "conflict";
@@ -209,7 +213,8 @@
     let shown = false; // the visibility last given to the host section; null: give it again at the next render
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
-    let metaCache = null; // { epoch, parsed, receivedAt } for the metadata document of the applied epoch
+    let metaCache = null; // { room, epoch, parsed, receivedAt } for the metadata document of the applied epoch
+    let limitWarned = null; // the joinSeq whose call got the call limit warning, or null: one warning per Join
     let canPublish = false; // the server's publish grant for this staff member (the core's "permissions" event)
     let pollTimer = null; // the "preparing" re-read timer, or null
     let preparingSince = null; // now() of the first preparing answer in the current preparing spell
@@ -260,6 +265,8 @@
       refs.timer.setAttribute("aria-label", "Call time");
       refs.holdTimer = el("p", TESTID.holdTimer, "");
       refs.holdTimer.hidden = true;
+      refs.limitWarning = el("p", TESTID.limitWarning, "");
+      refs.limitWarning.setAttribute("role", "status");
       refs.level = el("div", TESTID.voice, "");
       refs.level.setAttribute("class", "acc-desk-call-level");
       refs.level.setAttribute("aria-hidden", "true");
@@ -305,6 +312,7 @@
         refs.notice,
         refs.timer,
         refs.holdTimer,
+        refs.limitWarning,
         refs.level,
         refs.participants,
         controls,
@@ -381,7 +389,9 @@
     }
     function currentMeta() {
       if (!call || !Number.isInteger(call.epoch)) return null;
-      if (metaCache && metaCache.epoch === call.epoch) return metaCache.parsed;
+      // Another room may use the same epoch number, so the document belongs to its room. After the end there is no
+      // room, and the last document stays the last known state.
+      if (metaCache && metaCache.epoch === call.epoch && (!call.room || metaCache.room === call.room)) return metaCache.parsed;
       let parsed = null;
       try {
         const doc = JSON.parse(call.room ? call.room.metadata : "");
@@ -389,7 +399,7 @@
       } catch {
         parsed = null;
       }
-      metaCache = { epoch: call.epoch, parsed, receivedAt: now() };
+      metaCache = { room: call.room, epoch: call.epoch, parsed, receivedAt: now() };
       return parsed;
     }
     function holdText(meta, holdKind) {
@@ -401,6 +411,13 @@
       const elapsed = base + Math.max(0, now() - metaCache.receivedAt);
       const left = Math.max(0, limit - elapsed);
       return `${TEXT.holdElapsed} ${formatMs(elapsed)} · ${TEXT.holdLeft} ${formatMs(left)}`;
+    }
+    // True when the call limit is near. A missing or null limit is unknown, not zero: no warning.
+    function limitNear(meta) {
+      if (!meta || !isObject(meta.clock) || !metaCache) return false;
+      const limit = meta.clock.max_call_in_ms;
+      if (typeof limit !== "number" || !Number.isFinite(limit)) return false;
+      return limit - Math.max(0, now() - metaCache.receivedAt) <= LIMIT_WARNING_MS;
     }
     function noticeText(meta, holdKind) {
       const key = meta && typeof meta.notice === "string" ? meta.notice : null;
@@ -428,6 +445,14 @@
         const suffix = p.isLocal ? " (you)" : "";
         refs.participants.appendChild(el("li", null, who + suffix + (p.micOn ? "" : ", muted")));
       }
+    }
+    // Once per Join, from the admission on. It then stays until the staff member is out of the call. The text is
+    // written only when it changes, because a screen reader reads a status region again after every write.
+    function renderLimitWarning(isLive, meta, inAdmission) {
+      if (inAdmission && limitWarned !== joinSeq && limitNear(meta)) limitWarned = joinSeq;
+      const show = isLive && limitWarned === joinSeq && (inAdmission || meta === null);
+      const text = show ? TEXT.callEndsSoon : "";
+      if (refs.limitWarning.textContent !== text) refs.limitWarning.textContent = text;
     }
     // Always reads the core's current snapshot and the metadata of the applied epoch.
     function render() {
@@ -458,6 +483,7 @@
       refs.timer.textContent = snap ? snap.elapsed : "00:00";
       refs.holdTimer.textContent = holdText(meta, holdKind);
       refs.holdTimer.hidden = !(isLive && refs.holdTimer.textContent);
+      renderLimitWarning(isLive, meta, inAdmission);
 
       // Join is shown while the escalation is preparing (disabled) or waiting (enabled).
       refs.join.hidden = isLive || !(waiting || preparing);

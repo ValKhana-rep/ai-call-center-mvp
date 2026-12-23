@@ -779,6 +779,105 @@ test("notices come from fixed Desk copy keyed by the metadata notice, and the no
   assert.equal(notice.text(), "Caller on hold.", "an unknown notice key never shows server text");
 });
 
+// ---- tests: the warning before the call limit ----------------------------------------------------------
+
+const LIMIT_TEXT = "This call will end soon. Offer the caller a callback.";
+const limitText = (root) => byTestId(root, "acc-call-limit-warning").text();
+const limitClock = (maxCallInMs) => ({ call_elapsed_ms: 0, hold_elapsed_ms: 0, hold_warn_in_ms: 180000, hold_limit_in_ms: 300000, max_call_in_ms: maxCallInMs });
+
+// Moves the clock to t and runs every interval once (the core's call timer then re-renders the panel).
+function tickAt(ctx, t) {
+  ctx.clock.t = t;
+  for (const timer of [...ctx.clock.timers.values()]) timer.fn();
+}
+
+// Records every text written to a node from now on: a live region is announced again when it is written again.
+function recordWrites(node) {
+  const writes = [];
+  Object.defineProperty(node, "textContent", {
+    configurable: true,
+    get: () => node._text,
+    set: (value) => {
+      writes.push(String(value));
+      node._text = String(value);
+    },
+  });
+  return writes;
+}
+
+test("the call limit warning appears two minutes before the end, in a status region", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, clock: limitClock(300000) });
+  assert.equal(byTestId(root, "acc-call-limit-warning").getAttribute("role"), "status");
+  assert.equal(limitText(root), "");
+  tickAt(ctx, 179000);
+  assert.equal(limitText(root), "", "more than two minutes are left");
+  tickAt(ctx, 180000);
+  assert.equal(limitText(root), LIMIT_TEXT);
+});
+
+test("the call limit warning is written once: ticks, holds, metadata updates and a missing limit do not write it again", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, clock: limitClock(130000) });
+  const writes = recordWrites(byTestId(root, "acc-call-limit-warning"));
+  tickAt(ctx, 10000);
+  tickAt(ctx, 11000);
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff", clock: limitClock(118000) });
+  tickAt(ctx, 12000);
+  setMeta(ctx, { epoch: 3, state: "transferred", clock: limitClock(null) });
+  tickAt(ctx, 13000);
+  await ctx.panel.ping();
+  assert.deepEqual(writes, [LIMIT_TEXT]);
+  assert.equal(limitText(root), LIMIT_TEXT, "it stays readable until the call ends");
+});
+
+test("staff who join with less than two minutes left see the call limit warning at once, also on hold", async () => {
+  const late = setup();
+  assert.equal(limitText(await joinCall(late, { epoch: 7, clock: limitClock(45000) })), LIMIT_TEXT);
+  const onHold = setup();
+  const root = await joinCall(onHold, { epoch: 7, state: "staff_hold", hold: "staff", clock: limitClock(45000) });
+  assert.equal(limitText(root), LIMIT_TEXT);
+});
+
+test("no call limit warning when the limit is missing, null or not a number", async () => {
+  const withoutLimit = limitClock(0);
+  delete withoutLimit.max_call_in_ms;
+  for (const clock of [limitClock(null), withoutLimit, limitClock("60000"), limitClock(false), null]) {
+    const ctx = setup();
+    const root = await joinCall(ctx, { epoch: 1, clock });
+    tickAt(ctx, 900000);
+    assert.equal(limitText(root), "", JSON.stringify(clock));
+  }
+});
+
+test("no call limit warning before the admission", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "staff_admitting", clock: limitClock(60000) });
+  tickAt(ctx, 1000);
+  assert.equal(limitText(root), "");
+  setMeta(ctx, { epoch: 2, state: "transferred", clock: limitClock(59000) });
+  assert.equal(limitText(root), LIMIT_TEXT);
+});
+
+test("the call limit warning goes away with the call, and the next Join starts without it", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, clock: limitClock(100000) });
+  assert.equal(limitText(root), LIMIT_TEXT);
+  lastRoom().emit(EVENTS.Disconnected, "server");
+  assert.equal(limitText(root), "");
+  await settle();
+  ctx.clock.t = 290000;
+  await byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(limitText(root), "", "nothing is known about the new call yet");
+  // The same epoch number as the first call: the first call's clock must not be used for this one.
+  setMeta(ctx, { epoch: 1, clock: limitClock(600000) });
+  tickAt(ctx, 291000);
+  assert.equal(limitText(root), "");
+  tickAt(ctx, 770000);
+  assert.equal(limitText(root), LIMIT_TEXT, "the next call gets its own warning");
+});
+
 // ---- tests: state attributes and the DOM contract ------------------------------------------------------
 
 test("the DOM contract attributes and live regions are present", async () => {
