@@ -8,7 +8,6 @@ test drives the supervisor's own methods; the state machine and effects are the 
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -26,7 +25,6 @@ from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.model_session import ModelSessionFactory
-from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.supervisor import CallSupervisor
 from tests.booking_support import seed_booking
 from tests.conftest import BASE_URL
@@ -254,18 +252,6 @@ async def wired(
         ),
     )
     monkeypatch.setattr(agent, "SilenceKeepalive", lambda: SilenceKeepalive(interval_s=0.001))
-    started_at = time.monotonic()
-
-    class ZeroedPorts(LiveKitSupervisorPorts):
-        """The call clock starts at zero, as the state machine's connect deadline does. The
-        adapter's own clock is monotonic uptime, which would fire the connect timer (130 s) at the
-        first event on a worker that has been up longer (a finding of round 1, not fixed here)."""
-
-        def now_ms(self) -> int:
-            return int((time.monotonic() - started_at) * 1000)
-
-    monkeypatch.setattr(agent, "LiveKitSupervisorPorts", ZeroedPorts)
-
     holder.ctx = _Ctx(CALL_KEY)
     holder.task = asyncio.ensure_future(agent.receptionist_session(holder.ctx))  # type: ignore[arg-type]
     await _until(lambda: holder.sup is not None and holder.factory is not None)
