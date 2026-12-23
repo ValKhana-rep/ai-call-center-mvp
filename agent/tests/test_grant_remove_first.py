@@ -153,6 +153,7 @@ async def test_a_person_who_has_left_or_muted_delays_nothing(
 ) -> None:
     async with _case(site, credential, trusted_credential, way, meanwhile=gone) as c:
         await until(lambda: c.h.holds[-1] is False, 2)  # no removal is answered
+        c.removal.answer.set()
 
 
 @pytest.mark.parametrize("way", WAYS)

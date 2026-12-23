@@ -699,6 +699,12 @@ class CallSupervisor:
             self._shown_silent(identity)
         return shown
 
+    def not_shown_silent(self, identity: str) -> None:
+        """The handoff runtime's removal of ``identity`` was never answered and they can still
+        be heard: no AI audio (release or recovery start) until a removal is answered."""
+        if not self._closed:
+            self._unshown.add(identity)
+
     def _shown_silent(self, identity: str | None) -> None:
         if identity is not None:
             self._unshown.discard(identity)
