@@ -107,7 +107,8 @@ async def test_the_hold_is_back_on_after_a_failed_admission_grant(
         if when == "before_the_grant":
             await until(lambda: hold.held)
             lose()
-            assert not hold.held
+            # A mute releases at once; a reconnecting worker shows nobody silent (B1).
+            assert hold.held == (fault == "reconnect")
         await call.sup.staff_joined(STAFF_USER, "s1")
         if when == "during_the_grant":
             await until(lambda: True in grants(server) and hold.held)
@@ -205,6 +206,8 @@ async def test_a_late_release_reads_everything_again(server: SocketServer, meanw
     remove = call.ports.remove_participant
 
     async def removed_then_another(identity: str, at_ms: int) -> None:
+        if identity == "staff-3":
+            raise TimeoutError  # never answered: it stays unshown, and the release owed
         await remove(identity, at_ms)
         if meanwhile == "another_unshown":
             call.sup._unshown.add("staff-3")
@@ -213,7 +216,10 @@ async def test_a_late_release_reads_everything_again(server: SocketServer, meanw
     call.sup._unshown = {"staff-2"}
     released: list[bool] = []
     call.sup.gate_release(lambda: released.append(True))
-    await asyncio.gather(*list(call.sup._tasks))
+    if meanwhile == "another_unshown":  # asked again, never made
+        await asyncio.sleep(1.5)
+    else:
+        await asyncio.gather(*list(call.sup._tasks))
     assert released == []
     await call.close()
 

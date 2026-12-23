@@ -46,6 +46,11 @@ CLOCK_MAX_MS = 3_600_000
 # A room-metadata write that failed or timed out is sent again: the transfer waits for it (B4).
 METADATA_TRIES = 3
 METADATA_RETRY_PAUSE_S = 0.5
+# P-354: the pause before the next recovery try after a failed one, outside the lock. A fault that
+# answers at once would otherwise use up every try in milliseconds and end the call.
+RECOVERY_RETRY_PAUSE_MS = 2_000
+# B1: the pause before somebody not shown to be silent is asked about again for an owed release.
+RELEASE_RETRY_PAUSE_S = 1.0
 # The one row that accepts a recovery.ready and keeps its session (call-state.md, T62).
 ADOPT_ROW = "T62"
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
@@ -283,17 +288,31 @@ class CallSupervisor:
         self._grant_open = False
         # A step that asked for a grant is still running: it is not settled until the step ends.
         self._granting = False
+        # The newest joined connection of each identity (a replaced one may leave after it).
+        self._latest_sid: dict[str, str] = {}
         # The connection each staff join notice was about, by (identity, sid).
         self._joined_on: dict[tuple[str | None, str | None], int] = {}
         self._grant_confirmed: Callable[[], None] | None = None
         self._grant_withdraw: Callable[[], None] | None = None
+        self._grant_committed: Callable[[], bool] = lambda: False
         # Staff whose failed grant was never undone for certain (neither the revoke nor the
         # removal got its answer): no AI audio until each is shown to be silent.
         self._unshown: set[str] = set()
+        # Staff whose microphone was granted, or may have been, and not taken back for certain:
+        # for them a mute is no silence.
+        self._granted: set[str] = set()
+        # The handoff runtime's release that waits for the gate, and the one task that pays it.
+        self._owed_release: Callable[[], None] | None = None
+        self._owed_wanted: Callable[[], bool] = lambda: True
+        # Identities whose failed grant was never undone for certain: it may still take effect.
+        self._doubtful: set[str] = set()
+        self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
         self._release_token: int | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        # The pauses before a next recovery try that are running now.
+        self._pauses: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
         self._admissions_closed_at: int | None = None
@@ -402,11 +421,20 @@ class CallSupervisor:
         confirmed their microphone grant. Live audio is no proof of it."""
         return self._machine.ctx.floor == cc.FLOOR_STAFF and not self._grant_open
 
-    def watch_grants(self, *, confirmed: Callable[[], None], failed: Callable[[], None]) -> None:
-        """The handoff runtime's two hooks: a grant was confirmed (a completion that waited for
-        it may run), or an admission's grant failed (the admission is withdrawn). Both are called
-        under the call's lock and must not wait."""
+    def watch_grants(
+        self,
+        *,
+        confirmed: Callable[[], None],
+        failed: Callable[[], None],
+        committed: Callable[[], bool] | None = None,
+    ) -> None:
+        """The handoff runtime's hooks: a grant was confirmed (a completion that waited for it
+        may run), an admission's grant failed (the admission is withdrawn), and whether the
+        server has committed the handoff of that admission all the same. All are called under
+        the call's lock and must not wait."""
         self._grant_confirmed, self._grant_withdraw = confirmed, failed
+        if committed is not None:
+            self._grant_committed = committed
 
     def _call_hook(self, hook: Callable[[], None] | None) -> None:
         if hook is None:
@@ -521,6 +549,27 @@ class CallSupervisor:
             return await self._apply(event, on_commit, adopt)
         finally:  # however the step ended: a grant of it is settled
             self._granting = False
+            if self._machine.ended or self._machine.state not in cc.RECOVERY_STATES:
+                self._cancel_pauses()
+
+    def _cancel_pauses(self) -> None:
+        for pause in self._pauses:
+            pause.cancel()
+
+    async def _pause_before_retry(self) -> None:
+        """Called outside the lock, before a failed try is reported. Ended by the call's end, a
+        newer start (also the one of ``recovery_start``) and :meth:`aclose`. None after the last
+        try: nothing is left to wait for."""
+        attempts = self._machine.settings.recovery_start_attempts
+        if self._blocked or self._machine.ctx.recovery_attempt >= attempts:
+            return  # a session that could not be silenced fails at once (L-67)
+        pause = self._spawn(self._ports.sleep_ms(RECOVERY_RETRY_PAUSE_MS))
+        self._pauses.add(pause)
+        try:
+            await asyncio.wait({pause})  # a cancelled pause does not raise here
+        finally:
+            pause.cancel()
+            self._pauses.discard(pause)
 
     async def _apply(
         self,
@@ -620,9 +669,19 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
+        # P-356: the server committed the handoff before the hold was back (before the grant
+        # failed or during the tries). The record says transferred, so the table is told first
+        # (T41) and the loss below is T54: the guest is with the AI, not in a hold nobody ends.
+        running = not self._closed and not self._machine.ended
+        if running and not committed and self._grant_committed():
+            await self._dispatch(Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=self._machine.ctx.now))
+            committed = self._machine.state in STAFF_CALL_STATES
         # A person who was never granted anything has nothing to be shown silent about.
+        if confirmed:
+            self._granted.discard(identity)
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
+            self._doubtful.add(identity)
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
@@ -655,38 +714,63 @@ class CallSupervisor:
             self._shown_silent(identity)
         return shown
 
+    def not_shown_silent(self, identity: str) -> None:
+        """The handoff runtime's removal of ``identity`` was never answered and they can still
+        be heard: no AI audio (release or recovery start) until a removal is answered."""
+        if not self._closed:
+            self._unshown.add(identity)
+
+    def may_publish(self, identity: str) -> bool:
+        """Whether the microphone of ``identity`` may be on: a mute can be undone at any moment."""
+        return identity in self._granted
+
     def _shown_silent(self, identity: str | None) -> None:
+        """A revoke or removal of ``identity`` was answered, or they have left the room."""
         if identity is not None:
             self._unshown.discard(identity)
+            self._granted.discard(identity)
 
-    def gate_release(self, release: Callable[[], None]) -> None:
+    def gate_release(
+        self, release: Callable[[], None], wanted: Callable[[], bool] = lambda: True
+    ) -> None:
         """The handoff runtime's release of its hold on the AI: at once, unless a grant is not
         settled (the microphone may be on without an answer) or somebody is not shown to be
-        silent; then only after both."""
+        silent. Then it stays owed, the newest one, until both are over or ``wanted`` says it is
+        void."""
         if not self._unshown and not self._granting:
+            self._owed_release = None
             release()
         elif not self._closed:
-            self._spawn(self._release_when_shown(release))
+            self._owed_release, self._owed_wanted = release, wanted
+            if self._releaser is None or self._releaser.done():
+                self._releaser = self._spawn(self._release_when_shown())
 
-    async def _release_when_shown(self, release: Callable[[], None]) -> None:
-        """The removals took time: everything is read again, with no wait before the release. A
-        release that is not right any more is dropped; the hold limit and the rows that follow it
-        still release the AI."""
-        while True:
+    async def _release_when_shown(self) -> None:
+        """Pays the owed release. The removals take time: everything is read again, with no wait
+        before the release. It ends when the release is made or void (held again by a row, or the
+        staff have the call), at the call's end and at :meth:`aclose`. Nothing waits under the
+        lock, and a failed round is followed by a pause."""
+        while self._owed_release is not None and not self._closed and not self._machine.ended:
             # A grant runs, and is settled, inside one step under the lock: confirmed, or failed
             # (and the admission then withdrawn, which voids this release), or given up.
             while self._granting:
                 async with self._lock:
                     pass
                 await asyncio.sleep(0)  # a free lock does not yield: never block the loop
-            if not await self._staff_shown_silent():
+            if not self._owed_wanted():
+                self._owed_release = None  # void: nothing more is asked for it
                 return
-            if not self._granting:
-                break
-        if self._closed or self._unshown:
-            return
-        if self._machine.state in RELEASE_STATES:
-            release()
+            shown = await self._staff_shown_silent() and not self._unshown
+            if self._granting:
+                continue
+            # A recovery releases by its own row first; this one (and its note) waits for it.
+            if shown and self._machine.state not in cc.RECOVERY_STATES:
+                release, self._owed_release = self._owed_release, None
+                in_time = not self._closed and self._machine.state in RELEASE_STATES
+                if release is not None and in_time:
+                    release()
+                continue
+            await asyncio.sleep(RELEASE_RETRY_PAUSE_S)
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
         """The worker's observer of each accepted transition, before its effects. Its failure is
@@ -722,6 +806,7 @@ class CallSupervisor:
                 # The newer start supersedes every older one from here, not only once its task
                 # runs, and an older session still waiting is silent before it can begin.
                 self._recovery_seq += 1
+                self._cancel_pauses()
                 self._silence_pending()
                 self._spawn(self._start_recovery_session(self._recovery_seq))
         elif head == "floor.verify_silent":
@@ -746,6 +831,8 @@ class CallSupervisor:
             if not shown:
                 self._grant_failed = self._grant_unsent = True
                 raise FloorError("another staff member is not shown to be silent")
+            if identity is not None:
+                self._granted.add(identity)  # from the send: an unanswered grant may work
             try:
                 await self._floor.restore(arg.partition(":")[0])
             except Reconnected:
@@ -761,7 +848,8 @@ class CallSupervisor:
                 self._grant_failed = True
                 raise
             self._grant_open = False
-            self._shown_silent(self._identity_for(cc.ROLE_STAFF))  # admitted again
+            if identity is not None:
+                self._unshown.discard(identity)  # admitted again
             self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
@@ -783,6 +871,9 @@ class CallSupervisor:
         elif effect == cc.EFFECT_ABANDON_FINALIZATION:
             if self._finalizer is not None:
                 self._finalizer.cancel()
+        elif effect == "ai.hold":
+            self._owed_release = None  # held again by the table: its own rows release
+            await self._ports.effect(effect)
         elif effect == cc.EFFECT_AI_RELEASE_HOLD:
             await self._release_hold()
         elif head == "worker.refuse_admissions":
@@ -1038,6 +1129,8 @@ class CallSupervisor:
             self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
 
     async def _signal_recovery(self, name: str, token: int) -> None:
+        if name == cc.EVENT_RECOVERY_FAILED:
+            await self._pause_before_retry()
         await self.submit(self._event(name), when=lambda: self._claim_release(token))
 
     def _claim_release(self, token: int) -> bool:
@@ -1148,7 +1241,10 @@ class CallSupervisor:
 
     async def _submit_start_failed(self) -> None:
         """``recovery.failed`` for this task's start, read again after the due timers (P-335): a
-        timeout that replaced the start has spent its attempt, and the failure is dropped."""
+        timeout that replaced the start has spent its attempt, and the failure is dropped. A pause
+        comes first (P-354)."""
+        if self.start_current():
+            await self._pause_before_retry()
         await self.submit(
             self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
         )
@@ -1168,7 +1264,12 @@ class CallSupervisor:
 
     # -- participants --------------------------------------------------------------------------
 
+    def current_connection(self, identity: str, sid: str) -> bool:
+        """Whether a leave notice of ``sid`` is about the newest connection of ``identity``."""
+        return self._latest_sid.get(identity, sid) == sid
+
     async def guest_joined(self, identity: str, sid: str) -> None:
+        self._latest_sid[identity] = sid
         if identity != self._guest_identity:
             await self.unknown_participant(identity)
             return
@@ -1194,6 +1295,10 @@ class CallSupervisor:
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            if identity in self._unshown:
+                # Admitted again: a release asked for before is void, and sends them no removal.
+                # The table holds the AI in the states that admit, and its rows release it.
+                self._owed_release = None
             supersede = getattr(self._ports, "supersede", None)
             if supersede is not None:  # a late removal must not reach the admitted person
                 supersede(identity)
@@ -1209,12 +1314,18 @@ class CallSupervisor:
 
     async def staff_joined(self, identity: str, sid: str) -> None:
         # Noted before any wait: a grant made for this notice is for this connection only.
+        self._latest_sid[identity] = sid
         self._joined_on[(identity, sid)] = self._connection(identity)
         admitted = self._admitted_identity()
         if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
-            await self.unknown_participant(identity)
+            try:
+                await self.unknown_participant(identity)
+            except Exception:
+                if identity in self._doubtful:  # a late grant may have reached them
+                    self.not_shown_silent(identity)
+                raise
             return
         # The first join of the admitted identity claims the escalation (T22, T32); after a claim
         # the same identity is a reconnect of a transferred or held call (T56, T77).
@@ -1223,6 +1334,8 @@ class CallSupervisor:
         await self.submit(self._event(name, sid=sid, identity=identity))
 
     async def staff_left(self, identity: str, sid: str, livekit_reason: str) -> None:
+        if self.current_connection(identity, sid):
+            self._shown_silent(identity)  # gone from the room: nothing of theirs can be heard
         if identity != self._machine.ctx.staff.identity:
             return
         await self.submit(

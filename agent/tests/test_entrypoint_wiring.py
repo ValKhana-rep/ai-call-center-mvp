@@ -548,3 +548,54 @@ async def test_the_caller_channel_is_registered_once_after_a_first_start_that_su
         await asyncio.sleep(0)  # the failure is submitted from its own task
     assert ctx.room.local_participant.registered == ([] if first_fails else list(RPC_METHODS))
     assert (f"submit:{cc.EVENT_SESSION_FAILED}" in probe.events) is first_fails
+
+
+async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P-356 and P-357 in production: the unshown set, who may publish and the late commit."""
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    settings: Any = agent.load_settings()  # type: ignore[attr-defined]
+    settings.handoff = SimpleNamespace()
+    monkeypatch.setattr(agent, "load_settings", lambda env=None: settings)
+    monkeypatch.setattr(agent, "livekit_minter", lambda settings: object())
+    built: list[Any] = []
+    watched: dict[str, Any] = {}
+
+    class FakeHandoff:
+        server_committed = True
+
+        def __init__(self, trusted: Any, runtime: Any, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            built.append(self)
+
+        def attach(self, room: Any) -> None:
+            return None
+
+        def grant_confirmed(self) -> None:
+            return None
+
+        def withdraw_ungranted(self) -> None:
+            return None
+
+    async def endpoint(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(agent, "HandoffRuntime", FakeHandoff)
+    monkeypatch.setattr(agent, "acquire_handoff_endpoint", endpoint)
+    fake = agent.CallSupervisor  # type: ignore[attr-defined]
+    for name in ("admitting", "admit_staff", "may_complete", "gate_release"):
+        monkeypatch.setattr(fake, name, lambda self, *args: None, raising=False)
+    for name in ("not_shown_silent", "may_publish"):
+        monkeypatch.setattr(fake, name, lambda self, *args: None, raising=False)
+    monkeypatch.setattr(
+        fake, "watch_grants", lambda self, **kwargs: watched.update(kwargs), raising=False
+    )
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (handoff,) = built
+    (supervisor,) = probe.supervisors
+    assert handoff.kwargs["release_gate"] == supervisor.gate_release
+    assert handoff.kwargs["on_unshown"] == supervisor.not_shown_silent
+    assert handoff.kwargs["may_publish"] == supervisor.may_publish
+    assert watched["committed"]() is True

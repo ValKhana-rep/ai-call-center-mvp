@@ -445,15 +445,15 @@ async def test_an_unconfirmed_completion_is_never_claimed_and_a_later_retry_reus
         # Every response is lost: the server commits on the first request and replays after.
         site.fail_after.extend(httpx2.ReadTimeout("synthetic: response lost") for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
-        await h.settle(0.5)
+        await asyncio.sleep(HOLD / 2)
+        h.handoff._hold = 0.5  # the next cycle's hold, so that the time between is visible
+        await h.settle(0.2)
         assert h.transfers == [] and not h.handoff.transferred
-        assert h.notes == [STATUS_INSTRUCTIONS["unconfirmed"]]
-        assert "Do not tell the caller that anyone has joined" in h.notes[0]
+        assert h.holds == [True] and h.notes == []  # P-359: still held, nothing told
         assert h.removed == []  # an uncertain answer is not a refusal: nobody is removed
         assert site.transfers == 1  # the server did commit
         assert not h.call.runtime.evidence.human_took_over  # but the runtime never saw it
-        # A later room event retries with the SAME key and receives the stored result.
-        h.room.touch("track_subscribed")
+        # The next cycle retries with the SAME key and receives the stored result.
         await done(h)
         completes = [r for r in site.requests if r.path == COMPLETE]
         assert len({r.headers["idempotency-key"] for r in completes}) == 1

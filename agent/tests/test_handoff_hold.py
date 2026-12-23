@@ -72,7 +72,7 @@ async def test_a_refused_completion_gives_the_conversation_back_before_telling_t
         assert count(site, COMPLETE) == 1
 
 
-async def test_an_unconfirmed_completion_gives_the_conversation_back_and_a_retry_holds_again(
+async def test_an_unconfirmed_completion_keeps_the_conversation_held_until_the_next_cycle(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     async with handoff_call(site, credential, trusted_credential) as h:
@@ -80,15 +80,8 @@ async def test_an_unconfirmed_completion_gives_the_conversation_back_and_a_retry
         assert await h.handoff.present(token) is not None
         site.fail_after.extend(httpx2.ReadTimeout("synthetic: response lost") for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
-        await h.settle(0.5)
-        assert h.timeline[:3] == [
-            ("hold", True),
-            ("hold", False),
-            ("note", STATUS_INSTRUCTIONS["unconfirmed"]),
-        ]
-        h.room.touch("track_subscribed")  # a later event retries with the same key
-        await done(h)
-        assert h.holds == [True, False, True]  # held again, then closed for good
+        await done(h)  # the next cycle, with the same key, needs no room event
+        assert h.timeline == [("hold", True), ("transfer",)]  # P-359: never released, no note
         assert site.transfers == 1
 
 

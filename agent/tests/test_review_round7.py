@@ -189,6 +189,8 @@ async def test_b_a_replaced_grant_with_an_unknown_send_is_flagged_at_shutdown(
         assert await h.handoff.present(first) is not None
         site.fail_before.extend(httpx2.ConnectError(LOST) for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
+        await asyncio.sleep(HOLD / 2)
+        h.handoff._hold = 30  # no further cycle of the first grant
         await h.settle()  # the first grant sent and its outcome is unknown
         site.fail_before.clear()
         release_grant(site, first)  # the server refuses a second person while it is pending

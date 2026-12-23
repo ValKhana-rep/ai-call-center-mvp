@@ -1213,9 +1213,13 @@ async def receptionist_session(ctx: JobContext) -> None:
             admit=supervisor.admit_staff,
             may_complete=supervisor.may_complete,
             release_gate=supervisor.gate_release,
+            on_unshown=supervisor.not_shown_silent,
+            may_publish=supervisor.may_publish,
         )
         supervisor.watch_grants(
-            confirmed=handoff.grant_confirmed, failed=handoff.withdraw_ungranted
+            confirmed=handoff.grant_confirmed,
+            failed=handoff.withdraw_ungranted,
+            committed=lambda: handoff.server_committed,
         )
         handoff.attach(ctx.room)
 

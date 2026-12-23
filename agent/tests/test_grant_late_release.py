@@ -81,7 +81,7 @@ async def test_a_late_release_is_dropped_after_a_new_hold(
 ) -> None:
     async with handoff_call(site, credential, trusted_credential) as h:
         waiting: list[object] = []
-        h.handoff._release_gate = waiting.append
+        h.handoff._release_gate = lambda release, wanted: waiting.append(release)
         h.handoff._set_held(True)
         h.handoff._set_held(False)
         h.handoff._set_held(True)

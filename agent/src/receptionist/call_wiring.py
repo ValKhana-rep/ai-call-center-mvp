@@ -390,10 +390,12 @@ async def route_joined(supervisor: Any, ports: Any, guest_identity: str, partici
 
 async def route_left(supervisor: Any, ports: Any, guest_identity: str, participant: Any) -> None:
     """A participant left: the floor forgets the identity first, then the supervisor is told the
-    LiveKit reason name."""
+    LiveKit reason name. A notice about a connection that a newer one has replaced leaves the
+    floor's memory and connection number alone (P-358)."""
     identity = participant.identity
     name = _disconnect_name(participant)
-    ports.floor.forget(identity)
+    if supervisor.current_connection(identity, participant.sid):
+        ports.floor.forget(identity)
     if identity == guest_identity:
         await supervisor.guest_left(participant.sid, name)
     else:

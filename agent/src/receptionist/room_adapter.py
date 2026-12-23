@@ -30,8 +30,15 @@ from livekit.protocol.room import (
     UpdateRoomMetadataRequest,
 )
 
+from receptionist import call_contract as cc
 from receptionist import handoff
-from receptionist.floor import MICROPHONE, FloorError, Permission, Reconnected
+from receptionist.floor import (
+    MICROPHONE,
+    FloorError,
+    Permission,
+    Reconnected,
+    permission_for,
+)
 from receptionist.supervisor import AISession
 
 logger = logging.getLogger(__name__)
@@ -205,9 +212,16 @@ class LiveKitFloorPorts:
                 logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
     def staff_silent(self, identity: str) -> bool:
-        """An absent participant counts as silent: no audio can reach the caller."""
+        """An absent or muted participant counts as silent: no audio can reach the caller. While
+        the worker's own connection is not up (the list is then a cache), a server answer that
+        they may not publish shows it too."""
         participant = self._room.remote_participants.get(identity)
-        return participant is None or handoff.is_silent(participant)
+        if participant is None or handoff.is_silent(participant):
+            return True
+        state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
+        sent = self._sent.get(identity)
+        down = state != rtc.ConnectionState.CONN_CONNECTED
+        return down and sent is not None and not sent.can_publish
 
     def ai_silent(self) -> bool:
         """True when the agent has no local audio publication left."""
@@ -302,7 +316,10 @@ class LiveKitSupervisorPorts:
             identity=identity,
             revoke_token_ts=int(time.time()),
         )
+        sent = self.floor._sent.get(identity)
         self.floor.forget(identity)
+        if sent is not None and not sent.can_publish:
+            self.floor._sent[identity] = sent  # an answered revoke stays true until a join
         step = self.floor.supersede(identity)
         try:
             await self._remove_once(request)
@@ -313,11 +330,14 @@ class LiveKitSupervisorPorts:
             raise
 
     async def _remove_once(self, request: RoomParticipantIdentity) -> None:
+        connection = self.floor.connection(request.identity)
         try:
             await _within(REMOVE_LIMIT_S, self._api.room.remove_participant(request))
         except ServerError as exc:
             if not _is_not_found(exc):
                 raise
+        if self.floor.connection(request.identity) == connection:  # removed: it cannot publish
+            self.floor._sent[request.identity] = permission_for(cc.ROLE_STAFF, publishing=False)
 
     async def _remove_late(self, request: RoomParticipantIdentity, step: int) -> None:
         for _ in range(REMOVE_LATE_TRIES):
