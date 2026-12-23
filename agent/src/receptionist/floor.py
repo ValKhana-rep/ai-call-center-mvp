@@ -27,6 +27,11 @@ class FloorError(RuntimeError):
     """A floor step could not be carried out. The message names no identity or secret."""
 
 
+class Reconnected(FloorError):
+    """A grant was given up because the person's connection changed while it was on its way: what
+    becomes of the new one (or of the departure) is its own input, waiting behind this step."""
+
+
 @dataclass(frozen=True)
 class Permission:
     """A participant's full permission object (LiveKit replaces the whole of it on update)."""

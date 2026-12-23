@@ -31,7 +31,7 @@ from livekit.protocol.room import (
 )
 
 from receptionist import handoff
-from receptionist.floor import MICROPHONE, FloorError, Permission
+from receptionist.floor import MICROPHONE, FloorError, Permission, Reconnected
 from receptionist.supervisor import AISession
 
 logger = logging.getLogger(__name__)
@@ -159,8 +159,12 @@ class LiveKitFloorPorts:
                 await _within(limit, self._api.room.update_participant(request))
                 break
             except Exception as exc:
-                # No second try once a newer step (a removal) has started.
-                if attempt == tries or not self.is_current(identity, step):
+                # No second try once a newer step (a removal) has started, nor once another
+                # connection of this identity has joined or this one has left.
+                current = self.is_current(identity, step)
+                if grant and current and self._forgotten.get(identity, 0) != connection:
+                    raise Reconnected("the connection changed during the grant") from exc
+                if attempt == tries or not current:
                     raise
                 logger.warning("permission update not confirmed (%s)", type(exc).__name__)
         if self.is_current(identity, step) and self._forgotten.get(identity, 0) == connection:

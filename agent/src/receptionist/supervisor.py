@@ -33,7 +33,7 @@ from receptionist.call_state import (
     Refused,
     Transition,
 )
-from receptionist.floor import FloorController, FloorError, FloorPorts
+from receptionist.floor import FloorController, FloorError, FloorPorts, Reconnected
 from receptionist.hold_capability import CapabilityAdmission, CapabilityRefused, Claims, LiveBinding
 from receptionist.secrets import Secret
 
@@ -672,6 +672,13 @@ class CallSupervisor:
             self._grant_open = True
             try:
                 await self._floor.restore(arg.partition(":")[0])
+            except Reconnected:
+                # The staff have the call: the join (T56) or the leave that changed the
+                # connection is queued behind this step and decides. An admission has no row
+                # that grants on a reconnect, so it fails and the person joins again.
+                if self._machine.state not in STAFF_CALL_STATES:
+                    self._grant_failed = True
+                raise
             except FloorError:
                 raise
             except Exception:
