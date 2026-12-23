@@ -196,6 +196,12 @@ class ProposalStore:
         if self._current is proposal:
             self._current = None
 
+    def unsettled(self) -> bool:
+        """An action was sent with this proposal and its outcome is not settled (S1-4c F2). Raises
+        if the store cannot be read: the caller treats that as unsettled."""
+        current = self.current()
+        return current is not None and current.in_flight
+
     def __repr__(self) -> str:
         return f"ProposalStore(current={self._current!r})"
 

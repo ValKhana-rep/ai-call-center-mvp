@@ -843,7 +843,16 @@ class CallSupervisor:
                 await self._start_skipped()
             return
         self._ai = session
-        await self.submit(self._event(cc.EVENT_RECOVERY_READY))
+        # S1-4c F2 (P-327): bound to this start. A timeout that closes the session just adopted
+        # (T66) takes it away first, and then no recovery.ready may move the call on.
+        await self.submit(
+            self._event(cc.EVENT_RECOVERY_READY), when=lambda: self._claim_start(session)
+        )
+
+    def _claim_start(self, session: AISession) -> bool:
+        """Read inside the lock: the session of this start is still the adopted one, and this is
+        still the newest start of a live recovery."""
+        return self._ai is session and self.start_current()
 
     async def _start_skipped(self) -> None:
         """No session for this start. A standing block on a wanted start fails the recovery (the

@@ -491,8 +491,8 @@ class CallEndTrigger:
 
     def request(self, name: str, when: Callable[[], bool] | None = None) -> None:
         """Submit ``name`` (``spend.stop``, or ``session.lost`` with its ``when``) without blocking
-        the caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always
-        applies."""
+        the caller. ``when`` is read inside the supervisor's lock. A spend stop without one always
+        applies; with one (staff have the call), a stop that the check refuses is held back."""
         sup = self._supervisor()
         held_back: list[bool] = []
         if name == cc.EVENT_SPEND_STOP:
@@ -616,6 +616,22 @@ class CloseWiring:
     on_close_failed: Callable[[Any], None]
     on_start_failed: Callable[[Any, bool], None]
     on_start_gone: Callable[[Any], None]
+
+
+def silence_while_held(
+    current: CurrentSession, push: Callable[[Any], None], silence: SilenceKeepalive
+) -> Callable[[Any], None]:
+    """The silence keep-alive's push for the held session (S1-4c F2, P-329). It stops when that
+    session's close begins: the supervisor takes the adopted session away before it closes it.
+    A close that hangs never fires the close event, which used to be the only stop."""
+
+    def guarded(frame: Any) -> None:
+        if current.realtime_push() is None:
+            silence.stop()
+            return
+        push(frame)
+
+    return guarded
 
 
 def close_wiring(
@@ -968,7 +984,7 @@ def build_effects(
         hold.hold()
         push = current.realtime_push()
         if push is not None:
-            silence.start(push)
+            silence.start(silence_while_held(current, push, silence))
         elif not keepalive_warned:
             # A session with no realtime model takes no silence frames. Logged once, by name only.
             keepalive_warned = True

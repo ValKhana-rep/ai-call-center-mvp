@@ -69,6 +69,7 @@ from receptionist.call_wiring import (
 )
 from receptionist.caller_channel import (
     CallerChannel,
+    CallerRoute,
     Notify,
     pin_first_identity,
     pin_when_linked,
@@ -421,6 +422,14 @@ class Receptionist(Agent):
     def verification_entry(self) -> VerificationEntry | None:
         """The trusted keypad/form path for the caller's one-time code. Not a model tool."""
         return self._verification.entry
+
+    def action_unsettled(self) -> bool:
+        """Whether a booking, change or cancellation was sent and its outcome is not settled, or the
+        store cannot be read (S1-4c F2). The recovery seed then says it may already be made."""
+        try:
+            return self._booking.store.unsettled()
+        except Exception:
+            return True
 
     def caller_channel(
         self, caller_identity: Callable[[], str | None], *, notify: Notify | None = None
@@ -1008,11 +1017,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             warm_tickets=warm,
             on_code=codes.add,
         )
-        if first:
-            first_agents.append(agent)
         return agent
-
-    first_agents: list[Receptionist] = []
 
     def capture_history(history: llm.ChatContext) -> None:
         recovery.capture(history)
@@ -1040,6 +1045,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_started=bind_guard,
         may_start=lambda: supervisor_ref.start_allowed(),
         ledger=usage_ledger,
+        # S1-4c F2 (case 14): read after the earlier sessions have closed.
+        unsettled=lambda: any(m.action_unsettled() for m in factory.started),
     )
 
     async def revoke_grants() -> None:
@@ -1162,11 +1169,16 @@ async def receptionist_session(ctx: JobContext) -> None:
         bind_guard(first)
         supervisor.attach_ai_session(first)
 
+    # S1-4c F2: one registration for the whole call; each request reaches the adopted session only.
     # A call whose first start failed is ending: nothing is registered for it.
-    if started and first_agents:
-        channel = first_agents[0].caller_channel(lambda: binding.guest_identity, notify=notify)
-        if channel is not None:
-            channel.register(ctx.room.local_participant)
+    def adopted_agent() -> Receptionist | None:
+        return getattr(supervisor_ref.ai_session, "agent", None)
+
+    if started:
+        route = CallerRoute(
+            adopted=adopted_agent, caller_identity=lambda: binding.guest_identity, notify=notify
+        )
+        route.register(ctx.room.local_participant)
 
     # HANDOFF-01: opt-in browser human handoff. Without HANDOFF_ENDPOINT_ENABLED there is no
     # listener and nothing below runs. The runtime validates a staff member's grant, admits only

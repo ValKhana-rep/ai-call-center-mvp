@@ -826,7 +826,7 @@ async def test_a_start_returning_after_its_timeout_never_leaves_the_call_without
         ports.gates[0].set()
         await settle()  # the start returns and is adopted; its recovery.ready waits for the lock
         ports.now = 30 * SECOND + 10 * SECOND + 1
-        await sup._dispatch(Event(cc.TIMER_EVENT_PREFIX + cc.TIMER_RECOVERY_START, ports.now))
+        await sup._advance_timers(ports.now)  # the timer that is due runs, as submit(None) does
     await settle()
     # T66 closed the session just adopted; the late recovery.ready must not move the call on.
     assert sup.machine.state == "ai_recovery"

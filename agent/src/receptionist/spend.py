@@ -336,6 +336,9 @@ class CallSpendGuard:
         serial = self._serial
         self._unmetered.append((serial, self._seq))
         self._owner[serial] = owner
+        if self._held_back is not None:
+            # P-330 (a): a generation opened after a held-back stop is interrupted again.
+            self._silence_live()
         if self._over_ceiling():
             self.stop("spend-ceiling")
             if not self._staff_has_call():
@@ -549,6 +552,9 @@ class CallSpendGuard:
         """Remember a stop and stop the model now: every session not yet closed is interrupted and
         its input and output go off."""
         self._held_back = self._held_back or reason
+        self._silence_live()
+
+    def _silence_live(self) -> None:
         for session in self._live:
             self._quiet(session, output=True)
 
@@ -562,14 +568,22 @@ class CallSpendGuard:
                 "call spend interrupt not sent: room=%s (%s)", self._room, type(exc).__name__
             )
         # The caller's input is off: no new turn opens while the lock is busy with the close.
+        # P-330 (b): the two switches are separate, so one failing does not skip the other.
         try:
             session.input.set_audio_enabled(False)
-            if output:
-                session.output.set_audio_enabled(False)
         except Exception as exc:
             logger.warning(
                 "call spend input not switched off: room=%s (%s)", self._room, type(exc).__name__
             )
+        if output:
+            try:
+                session.output.set_audio_enabled(False)
+            except Exception as exc:
+                logger.warning(
+                    "call spend output not switched off: room=%s (%s)",
+                    self._room,
+                    type(exc).__name__,
+                )
 
     def session_closed(self, session: Any) -> None:
         """A model session closed: its open generations can no longer report usage.

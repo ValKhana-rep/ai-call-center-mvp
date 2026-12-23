@@ -150,9 +150,7 @@ class FakeAgentSession:
 
 
 def model_session(agent: Receptionist) -> ModelSession:
-    return ModelSession(
-        cast(Any, FakeAgentSession()), lambda usage, token=None: None, agent=agent
-    )
+    return ModelSession(cast(Any, FakeAgentSession()), lambda usage, token=None: None, agent=agent)
 
 
 async def seed_of(
@@ -188,7 +186,7 @@ async def seed_of(
         unsettled=unsettled,
     )
     await starter.start()
-    return str(seeds[0].items[0].text_content)
+    return str(cast(Any, seeds[0].items[0]).text_content)
 
 
 async def book_cut_short(r: Rig, agent: Receptionist) -> None:
@@ -486,7 +484,11 @@ async def test_a_booking_settled_before_the_close_keeps_todays_line(
         ms = model_session(agent)
         await ms.aclose()
         assert not ms.action_unsettled()
-        seed = await seed_of(monkeypatch, unsettled=ms.action_unsettled)
+        seed = await seed_of(
+            monkeypatch,
+            note=("warm_transfer", "Wants to rebook", "book"),
+            unsettled=ms.action_unsettled,
+        )
         assert UNSETTLED_LINE not in seed
         assert NOT_CONFIRMED in seed and "propose it again" in seed
 
