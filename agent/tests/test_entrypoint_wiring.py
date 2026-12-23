@@ -555,7 +555,7 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
 ) -> None:
     """P-356 and P-357 in production: the unshown set, who may publish and the late commit."""
     monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
-    settings = agent.load_settings()
+    settings: Any = agent.load_settings()  # type: ignore[attr-defined]
     settings.handoff = SimpleNamespace()
     monkeypatch.setattr(agent, "load_settings", lambda env=None: settings)
     monkeypatch.setattr(agent, "livekit_minter", lambda settings: object())
@@ -583,7 +583,7 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
 
     monkeypatch.setattr(agent, "HandoffRuntime", FakeHandoff)
     monkeypatch.setattr(agent, "acquire_handoff_endpoint", endpoint)
-    fake = agent.CallSupervisor
+    fake = agent.CallSupervisor  # type: ignore[attr-defined]
     for name in ("admitting", "admit_staff", "may_complete", "gate_release"):
         monkeypatch.setattr(fake, name, lambda self, *args: None, raising=False)
     for name in ("not_shown_silent", "may_publish"):

@@ -259,6 +259,8 @@ async def test_r5_an_expiry_after_a_quiet_settled_cycle_still_flags_the_summary(
         assert await h.handoff.present(token) is not None
         site.fail_after.extend(httpx2.ReadTimeout(LOST) for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
+        await asyncio.sleep(HOLD / 2)
+        h.handoff._hold = 30  # the next cycle is still in its hold when the grant expires
         await h.settle()  # every send timed out; the grant is still valid; the room is quiet
         assert h.removed == [] and HANDOFF_UNCONFIRMED_TEXT not in summary_of(h)
         site.now += GRANT_TTL + timedelta(seconds=1)
@@ -278,6 +280,8 @@ async def test_r5_a_replacement_grant_that_never_sent_does_not_inherit_the_flag(
             httpx2.ConnectError(LOST) for _ in range(4)
         )  # the sends fail before the server
         h.room.join(STAFF_USER, live_mic())
+        await asyncio.sleep(HOLD / 2)
+        h.handoff._hold = 30  # no further cycle of the first grant
         await h.settle()  # the first grant sent and never confirmed
         site.fail_before.clear()
         release_grant(site, first)  # the server refuses a second person while it is pending
@@ -336,17 +340,15 @@ async def test_r5_a_connection_that_drops_and_returns_between_retries_needs_a_fr
         site.fail_before.append(httpx2.ConnectError("synthetic: not sent"))
         h.room.join(STAFF_USER, live_mic())
         await asyncio.sleep(HOLD + 0.1)  # attempt 0 failed; the loop waits to retry
+        h.handoff._hold = 0.5  # the fresh hold that follows, long enough to be seen
         room: Any = h.room
         room.connection_state = rtc.ConnectionState.CONN_RECONNECTING
         room.emit("connection_state_changed", rtc.ConnectionState.CONN_RECONNECTING)
         room.connection_state = rtc.ConnectionState.CONN_CONNECTED  # back before the retry check
         room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.4)  # the cycle is over; the person is live: a fresh full hold
         assert count(site, COMPLETE) == 0 and not h.handoff.transferred
-        assert h.notes == [STATUS_INSTRUCTIONS["unconfirmed"]]
-        room.touch("track_subscribed")  # the next room event starts a fresh hold
-        await asyncio.sleep(HOLD / 2)
-        assert count(site, COMPLETE) == 0
+        assert h.holds == [True] and h.notes == []
         await done(h)
         assert site.transfers == 1
 

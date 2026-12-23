@@ -214,6 +214,7 @@ async def test_6_a_reconnecting_room_during_the_retry_sleep_does_not_interrupt(
         site.fail_before.append(httpx2.ConnectError(LOST))
         h.room.join(STAFF_USER, live_mic())
         await until(lambda: len(wire.times) == 1)
+        h.handoff._hold = 30  # the next cycle's full hold, which this test does not wait for
         connection(h, rtc.ConnectionState.CONN_RECONNECTING)
         listed = h.room.participants.pop(STAFF_USER)  # the list is only a cache while reconnecting
         h.room.touch("track_unsubscribed")

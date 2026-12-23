@@ -87,7 +87,7 @@ async def _case(
         unshown: list[str] = []
         h.handoff._remove = removal
         h.handoff._on_unshown = unshown.append
-        h.handoff._may_publish = lambda identity: granted  # type: ignore[attr-defined]
+        h.handoff._may_publish = lambda identity: granted
         if gate is not None:  # the real release gate and unshown set of the supervisor
             h.handoff._release_gate = gate.sup.gate_release
             h.handoff._on_unshown = gate.sup.not_shown_silent
@@ -190,12 +190,10 @@ async def test_a_muted_person_whose_grant_may_be_live_is_removed_first(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential, way: str
 ) -> None:
     """Unknown is not silent: a mute can be undone at any moment."""
-    async with _case(
-        site, credential, trusted_credential, way, meanwhile=_mute, granted=True
-    ) as c:
+    async with _case(site, credential, trusted_credential, way, meanwhile=_mute, granted=True) as c:
         await asyncio.wait_for(c.removal.asked.wait(), 5)
         await c.h.settle()
-        assert False not in c.h.holds
+        assert c.h.holds[-1] is True  # a mute before the expiry releases and it is held again
         c.removal.answer.set()
         await until(lambda: c.h.holds[-1] is False)
 

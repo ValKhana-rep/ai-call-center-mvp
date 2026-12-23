@@ -403,6 +403,7 @@ class HandoffRuntime:
         on_hold: HoldChanged | None = None,
         release_gate: Callable[[Callable[[], None]], None] | None = None,
         on_unshown: Callable[[str], None] | None = None,
+        may_publish: Callable[[str], bool] | None = None,
         caller_present: Callable[[], bool] = lambda: True,
         warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
         admitting: Callable[[], bool] = lambda: True,
@@ -435,6 +436,11 @@ class HandoffRuntime:
         self._release_owed = False
         # Tells the supervisor that a person is not shown to be silent (its release gate).
         self._on_unshown = on_unshown
+        # Whether the supervisor may have this person's microphone on (then a mute is no silence).
+        self._may_publish = may_publish
+        # Whether the AI was last told to be silent, and the status note that waits for it.
+        self._ai_held = False
+        self._note: str | None = None
         # Withdrawals of an ungranted admission: a release asked for before one is void.
         self._withdrawals = 0
         self._held = False
@@ -679,7 +685,7 @@ class HandoffRuntime:
         for identity in list(self._dropping):
             if identity not in self._staff_ids_in_room():
                 self._dropping.discard(identity)
-            elif not (self._held or self._release_owed) and self._audible(identity):
+            elif not (self._held or self._release_owed) and self._may_be_heard(identity):
                 self._set_held(True)
                 self._set_held(False)  # owed: paid when the person cannot be heard
                 if identity not in self._removing:
@@ -687,16 +693,20 @@ class HandoffRuntime:
                     self._spawn(self._remove_human(identity))
         self._release_if_free()
 
-    def _audible(self, identity: str) -> bool:
-        """Whether the person may be heard. Unknown (the worker's connection is not up) is not
-        silent; absent or muted is."""
+    def _may_be_heard(self, identity: str) -> bool:
+        """Unknown is not silent: the worker's connection is not up, or the person is muted while
+        their microphone grant may be live. Absent is silent; so is muted without a grant."""
         room = self._room
         if room is None:
             return False
         if not self._room_connected():
             return True
         participant = room.remote_participants.get(identity)
-        return participant is not None and not is_silent(participant)
+        if participant is None:
+            return False
+        if not is_silent(participant):
+            return True
+        return self._may_publish is not None and self._may_publish(identity)
 
     def _staff_ids_in_room(self) -> Collection[str]:
         room = self._room
@@ -771,6 +781,8 @@ class HandoffRuntime:
         if admission.grant_id in self._unconfirmed_grants:
             self._runtime.evidence.unconfirmed()  # a send happened and was never confirmed
         self._dropping.add(admission.staff_user)  # removed first, then released (P-357)
+        if self._may_be_heard(admission.staff_user):
+            self._set_held(True)  # released meanwhile: silent again until they are out
         self._cancel_hold()
         await self._remove_human(admission.staff_user)
 
@@ -832,7 +844,7 @@ class HandoffRuntime:
     def _release_if_free(self) -> None:
         """The owed release, unless somebody still to be removed can be heard: asked again when
         the removal is answered and on every room event."""
-        if not self._release_owed or any(map(self._audible, self._dropping)):
+        if not self._release_owed or any(map(self._may_be_heard, self._dropping)):
             return
         self._release_owed = False
         if self._release_gate is None:
@@ -844,17 +856,20 @@ class HandoffRuntime:
         # Held again, or the admission withdrawn, meanwhile: the late release is dropped.
         if self._held or withdrawals != self._withdrawals:
             return
-        if any(map(self._audible, self._dropping)):
+        if any(map(self._may_be_heard, self._dropping)):
             self._release_owed = True
         else:
             self._tell_hold(False)
 
     def _tell_hold(self, held: bool) -> None:
+        self._ai_held = held
         if self._on_hold is not None:
             try:
                 self._on_hold(held)
             except Exception as exc:  # the handoff sequence never depends on the AI's state
                 logger.warning("conversation hold change failed (%s)", type(exc).__name__)
+        if not held:
+            self._tell_note()
 
     def _spawn(self, work: Awaitable[None]) -> asyncio.Task[None]:
         task = asyncio.ensure_future(work)
@@ -926,7 +941,6 @@ class HandoffRuntime:
             verdict = await self._attempt_completion(admission)
         finally:
             self._completing = False
-        interrupted = self._interrupted.is_set()
         if verdict == "committed":
             self.server_committed = True  # read by the supervisor after a failed grant
         withdrawn = (
@@ -940,17 +954,17 @@ class HandoffRuntime:
             # the worker does not report a transfer (a divergence the contract cannot reopen).
             verdict = "diverged"
             self._runtime.evidence.diverged()
-        # A cycle cut short by a departure, with the person live again, is picked up again by
-        # `_reevaluate` below. While a cycle is left that is a fresh hold, so the AI is not given
-        # the caller back for a moment; at the cap it withdraws the admission and removes them.
-        live_again = verdict == "unconfirmed" and interrupted and self._connected(admission)
-        rehold = live_again and self._cycles.get(admission.grant_id, 0) < MAX_COMPLETION_CYCLES
+        # P-359: while the person is live the AI stays held, and after a full hold a new cycle
+        # sends the same key. When the cycles are used up they are removed, then it is released.
+        live = (
+            verdict == "unconfirmed" and self._admission is admission and self._connected(admission)
+        )
+        rehold = live and self._cycles.get(admission.grant_id, 0) < MAX_COMPLETION_CYCLES
         # P-357: a person about to be removed is removed first; the release below waits for it.
         current = self._admission is admission
         expired = self._clock() >= admission.expires_at
         if verdict in ("diverged", "refused") or (
-            current
-            and ((verdict in ("stale", "unconfirmed") and expired) or (live_again and not rehold))
+            current and ((verdict in ("stale", "unconfirmed") and expired) or (live and not rehold))
         ):
             self._dropping.add(admission.staff_user)
         if verdict != "committed" and not rehold:
@@ -976,7 +990,7 @@ class HandoffRuntime:
             await self._remove_human(admission.staff_user)
         if verdict == "unconfirmed":
             await self._after_unsettled(admission)
-            if live_again and self._admission is admission and self._connected(admission):
+            if live and self._admission is admission and self._connected(admission):
                 removal = self._reevaluate()  # a fresh full hold, then a new cycle
                 if removal is not None:  # the cycles are used up: told once they are out
                     await removal
@@ -1063,14 +1077,23 @@ class HandoffRuntime:
             self._removing.discard(identity)
             if removed:
                 self._dropping.discard(identity)
-            elif identity in self._dropping and self._on_unshown and self._audible(identity):
+            elif identity in self._dropping and self._on_unshown and self._may_be_heard(identity):
                 self._on_unshown(identity)
+                if self._release_gate is not None:  # the gate asks again from here
+                    self._dropping.discard(identity)
             self._release_if_free()
 
     def _tell(self, verdict: str) -> None:
-        text = STATUS_INSTRUCTIONS.get(verdict)
-        if text is not None and self._notify is not None:
-            self._notify(text)
+        """The status to the model, once the AI can speak: while it is held the note waits (the
+        caller-side guard would drop it)."""
+        self._note = STATUS_INSTRUCTIONS.get(verdict)
+        if not self._ai_held:
+            self._tell_note()
+
+    def _tell_note(self) -> None:
+        note, self._note = self._note, None
+        if note is not None and self._notify is not None:
+            self._notify(note)
 
     def grant_confirmed(self) -> None:
         """The worker's microphone grant was confirmed: a completion that was held back for it
@@ -1102,6 +1125,7 @@ class HandoffRuntime:
         if not self.transferred:
             return
         self.transferred = False
+        self._ai_held, self._note = False, None  # the new AI session starts unheld
         self._admission = None
         self._completed = None
         self._generation += 1

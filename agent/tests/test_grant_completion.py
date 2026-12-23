@@ -54,6 +54,7 @@ async def _wired(
         runtime._may_complete = sup.may_complete
         runtime._release_gate = sup.gate_release
         runtime._on_unshown = sup.not_shown_silent
+        runtime._may_publish = sup.may_publish
         sup.watch_grants(
             confirmed=runtime.grant_confirmed,
             failed=runtime.withdraw_ungranted,

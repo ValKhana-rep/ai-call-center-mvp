@@ -73,18 +73,20 @@ async def test_an_owed_release_outlives_the_hold_limit(
     credential: ApiCredential,
     trusted_credential: ApiCredential,
 ) -> None:
-    """Muted, and every request fails past the hold limit: the call recovers and the AI speaks."""
+    """Muted while the removals fail, then every request fails past the hold limit: the call
+    recovers and the AI speaks."""
     async with _held_call(
         server, site, credential, trusted_credential, initial_hold_max_ms=4_000
     ) as (call, h, hold, _):
         h.handoff._retry = 0.2
         _refuse(site)
-        server.down(4.8)
+        server.down(100, only="RemoveParticipant")
         call.sup.arm_timers()
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
-        await h.settle(0.5)
+        await h.settle(1.0)
         _mic(h, STAFF_USER, muted=True)
+        server.down(4.0)  # past the hold limit
         await until(lambda: call.state == cc.STATE_AI_ACTIVE or call.sup.machine.ended, 12)
         assert call.state == cc.STATE_AI_ACTIVE
         await until(lambda: not hold.held, 4)
@@ -136,7 +138,7 @@ async def test_the_ai_stays_held_between_the_cycles_while_the_person_is_live(
     credential: ApiCredential,
     trusted_credential: ApiCredential,
 ) -> None:
-    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, _, _):
         spy = await _sending(call, h, site, 4, 0.3)
         await until(lambda: h.handoff.transferred, 10)
         assert len(spy.at) == 5 and spy.at[4] - spy.at[3] >= 0.3  # a full hold between cycles
@@ -150,7 +152,12 @@ async def test_after_the_last_cycle_the_person_is_removed_before_the_ai_speaks(
     trusted_credential: ApiCredential,
 ) -> None:
     async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
-        h.handoff._on_hold = lambda on: (hold(on), h.timeline.append(("hold", on)))
+
+        def told(on: bool) -> None:
+            hold(on)
+            h.timeline.append(("hold", on))
+
+        h.handoff._on_hold = told
         log = _recording(call, h)
         spy = await _sending(call, h, site, 4 * MAX_COMPLETION_CYCLES, 0.05)
         await until(lambda: ("hold", False) in log, 10)

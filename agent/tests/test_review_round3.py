@@ -86,6 +86,8 @@ async def test_h2_an_unconfirmed_result_re_arms_the_expiry_watcher(
         assert await h.handoff.present(token) is not None
         site.fail_after.extend(httpx2.ReadTimeout(LOST) for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
+        await asyncio.sleep(HOLD / 2)
+        h.handoff._hold = 30  # the next cycle is still in its hold when the grant expires
         await h.settle()
         assert h.removed == []  # unconfirmed, grant not expired: nobody is removed yet
         site.now += GRANT_TTL + timedelta(seconds=1)  # now the clock passes expires_at
