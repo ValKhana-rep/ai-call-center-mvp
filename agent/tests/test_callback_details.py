@@ -87,7 +87,7 @@ def test_the_lines_are_pinned_word_for_word() -> None:
         "I'm sorry, I couldn't note that clearly. Your request is still with the team. Is there "
         "anything else I can help with?"
     )
-    assert cd.LINE_8 == (
+    assert cd.LINE_8A == (
         "I'm sorry, I couldn't save the name and number. Your request is still with the team, but "
         "I can't promise a call back."
     )
@@ -101,9 +101,10 @@ def test_line_9_and_the_message_lines_are_pinned() -> None:
     assert (
         cd.LINE_10 == "Thank you. I have left the team a message that the details need correcting."
     )
-    assert cd.LINE_11 == (
-        "I'm sorry, I couldn't leave that message. Your request is still with the team, but I "
-        "can't promise a call back."
+    assert cd.LINE_11 == "I'm sorry, I can't be sure that message reached the team."
+    assert cd.LINE_8B == (
+        "I'm sorry, I can't be sure the name and number were saved. Your request is still with the "
+        "team, but I can't promise a call back."
     )
 
 
@@ -273,25 +274,38 @@ def test_line_5_is_given_only_after_committed() -> None:
     assert c.result is cd.Result.SAVED
 
 
-@pytest.mark.parametrize(
-    "outcome",
-    [
-        "idempotency_conflict",
-        "policy_refused",
-        "invalid_request",
-        "timeout",
-        "server_error",
-        "unknown",
-        "something_new",
-    ],
-)
-def test_every_other_final_outcome_gives_line_8_and_no_promise(outcome: str) -> None:
+@pytest.mark.parametrize("outcome", ["idempotency_conflict", "policy_refused", "invalid_request"])
+def test_a_refusal_gives_line_8a_and_no_promise(outcome: str) -> None:
     c = _confirmed()
     c.begin_send()
     reply = c.sent(outcome)
-    assert reply.line == cd.LINE_8
+    assert reply.line == cd.LINE_8A
     assert reply.promise is False
     assert c.result is cd.Result.NOT_SAVED
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "server_error", "unknown", "something_new"])
+def test_an_unclear_outcome_gives_line_8b_and_no_promise(outcome: str) -> None:
+    c = _confirmed()
+    c.begin_send()
+    reply = c.sent(outcome)
+    assert reply.line == cd.LINE_8B
+    assert reply.promise is False
+    assert c.result is cd.Result.NOT_SAVED
+
+
+@pytest.mark.parametrize("outcome", ["rate_limited", "internal_error", "unavailable"])
+def test_a_retryable_refusal_with_nothing_sent_before_is_8a(outcome: str) -> None:
+    c = _confirmed()
+    c.begin_send()
+    assert c.sent(outcome, maybe_landed=False).line == cd.LINE_8A
+
+
+@pytest.mark.parametrize("outcome", ["rate_limited", "internal_error", "unavailable"])
+def test_a_retryable_refusal_after_an_earlier_attempt_is_8b(outcome: str) -> None:
+    c = _confirmed()
+    c.begin_send()
+    assert c.sent(outcome, maybe_landed=True).line == cd.LINE_8B
 
 
 def test_operation_in_progress_is_retried_with_the_same_key_then_bounded() -> None:
@@ -302,15 +316,15 @@ def test_operation_in_progress_is_retried_with_the_same_key_then_bounded() -> No
         assert reply.retry is True and reply.line is None
         assert _state(c) is cd.State.SENDING
     last = c.sent("operation_in_progress")
-    assert last.line == cd.LINE_8 and last.promise is False
+    assert last.line == cd.LINE_8B and last.promise is False
     assert c.result is cd.Result.NOT_SAVED
 
 
-def test_a_correction_after_the_request_left_gets_line_8() -> None:
+def test_a_correction_after_the_request_left_gets_line_8b() -> None:
     c = _confirmed()
     c.begin_send()
     reply = c.correction()
-    assert reply.line == cd.LINE_8
+    assert reply.line == cd.LINE_8B  # sent, no answer yet: not sure
     assert reply.promise is False
     assert c.propose(name="Ada Lovelace").refused == "sent"
 
@@ -639,3 +653,17 @@ def test_asdict_over_a_holder_of_a_value_shows_no_value() -> None:
     with pytest.raises(TypeError) as caught:
         dataclasses.asdict(holder)
     assert NAME not in str(caught.value) and "Grace" not in repr(caught.value)
+
+
+def test_decline_drops_the_held_values_and_keeps_them_for_the_mask() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    reply = c.decline()
+    assert reply.line == cd.LINE_6
+    assert c.held() == (None, None)
+    names, numbers = c.masking_values()
+    assert [v.reveal() for v in names] == [NAME]
+    assert [v.reveal() for v in numbers] == [NUMBER_STORED]
+    assert c.propose(name="Ada Lovelace").refused == "closed"
+    assert c.offer(unanswered=False).refused == "closed"

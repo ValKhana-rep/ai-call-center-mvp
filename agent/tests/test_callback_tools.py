@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import pytest
@@ -259,13 +260,13 @@ async def test_the_save_never_goes_through_the_receptionist_client() -> None:
 
 
 @pytest.mark.parametrize("behaviour", ["refuse", "invalid", "conflict", "error"])
-async def test_a_refused_or_failed_save_gives_line_8_and_one_attempt(behaviour: str) -> None:
+async def test_a_refused_or_failed_save_gives_line_8a_and_one_attempt(behaviour: str) -> None:
     site = CallbackSite(plan=[behaviour])
     tools = make(site)
     await confirmed(tools)
     reply = parsed(await tools.confirm_callback_details())
-    assert reply["instruction"].startswith(cd.LINE_8)
-    assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_8))
+    assert reply["instruction"].startswith(cd.LINE_8A)
+    assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_8A))
     assert len(site.attempts) == 1
     assert site.saved == {}
 
@@ -282,12 +283,12 @@ async def test_a_lost_answer_after_a_commit_replays_the_key_and_gives_line_5() -
     assert len(site.saved) == 1
 
 
-async def test_two_timeouts_before_the_commit_give_line_8_with_the_same_key() -> None:
+async def test_two_timeouts_before_the_commit_give_line_8b_with_the_same_key() -> None:
     site = CallbackSite(plan=["timeout_before", "timeout_before"])
     tools = make(site)
     await confirmed(tools)
     reply = parsed(await tools.confirm_callback_details())
-    assert reply["instruction"].startswith(cd.LINE_8)
+    assert reply["instruction"].startswith(cd.LINE_8B)
     attempts = site.methods(TRUSTED_PRINCIPAL, SET_METHOD)
     assert len(attempts) == 2
     assert attempts[0].key == attempts[1].key and attempts[0].body == attempts[1].body
@@ -306,23 +307,23 @@ async def test_operation_in_progress_is_retried_with_the_same_key_then_commits()
     assert len({json.dumps(a.body, sort_keys=True) for a in attempts}) == 1
 
 
-async def test_operation_in_progress_past_the_bound_gives_line_8() -> None:
+async def test_operation_in_progress_past_the_bound_gives_line_8b() -> None:
     site = CallbackSite(plan=["in_progress"] * 6)
     tools = make(site)
     await confirmed(tools)
     reply = parsed(await tools.confirm_callback_details())
-    assert reply["instruction"].startswith(cd.LINE_8)
+    assert reply["instruction"].startswith(cd.LINE_8B)
     attempts = site.methods(TRUSTED_PRINCIPAL, SET_METHOD)
     assert len(attempts) == cd.MAX_RETRIES + 1
     assert len({a.key for a in attempts}) == 1
 
 
-async def test_a_save_past_the_time_bound_is_unknown_gives_line_8_and_sends_nothing_more() -> None:
+async def test_a_save_past_the_time_bound_is_unknown_gives_line_8b_and_sends_nothing_more() -> None:
     site = CallbackSite(plan=["hold"])
     tools = make(site, budget_s=0.05)
     await confirmed(tools)
     reply = parsed(await tools.confirm_callback_details())
-    assert reply["instruction"].startswith(cd.LINE_8)
+    assert reply["instruction"].startswith(cd.LINE_8B)
     assert len(site.methods(TRUSTED_PRINCIPAL, SET_METHOD)) == 1
     assert parsed(await tools.confirm_callback_details())["status"] == "refused"
 
@@ -335,7 +336,7 @@ async def test_a_second_save_of_the_same_ticket_under_a_new_key_is_refused() -> 
     second = make(site)
     await confirmed(second)
     reply = parsed(await second.confirm_callback_details())
-    assert reply["instruction"].startswith(cd.LINE_8)
+    assert reply["instruction"].startswith(cd.LINE_8A)
     assert len(site.saved) == 1
 
 
@@ -513,3 +514,85 @@ async def test_the_canary_is_in_no_result_no_log_record_and_no_repr(
     no_canary(repr(tools))
     no_canary(repr(tools.collection))
     no_canary(repr(Secret("x")))
+
+
+async def test_a_late_answer_after_the_bound_changes_nothing_the_caller_was_told() -> None:
+    site = CallbackSite(plan=["commit_hold"])  # the server stores the save; its answer is late
+    tools = make(site, budget_s=0.05)
+    await confirmed(tools)
+    told = parsed(await tools.confirm_callback_details())
+    assert told["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_8B))
+    before = (tools.collection.result, tools.collection.state, tools.outcome)
+    site.release.set()  # the late committed answer arrives now
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert (tools.collection.result, tools.collection.state, tools.outcome) == before
+    assert parsed(await tools.confirm_callback_details())["status"] == "refused"
+    assert len(site.methods(TRUSTED_PRINCIPAL, SET_METHOD)) == 1  # no second send
+    assert len(site.saved) == 1  # the server did store it; the caller was not told "saved"
+
+
+# --- decline_callback_details: no arguments, no server call ------------------------------------------
+
+
+async def test_decline_after_line_1_closes_without_a_save_and_says_line_6() -> None:
+    site = CallbackSite()
+    tools = make(site)
+    await offered(tools)
+    reply = parsed(tools.decline_callback_details())
+    assert reply == {"status": "declined", "instruction": cd.instruction_for(cd.Reply(line=cd.LINE_6))}
+    assert win(tools).is_open is False and win(tools).end is End.DECLINED
+    assert site.attempts == []
+    assert parsed(await tools.propose_callback_details(NAME, NUMBER))["status"] == "refused"
+    assert parsed(tools.offer(callback_committed=True, unanswered=False))["status"] == "refused"
+
+
+async def test_decline_drops_the_values_from_the_collection_and_keeps_them_for_the_mask() -> None:
+    tools = make(CallbackSite())
+    await held(tools)
+    tools.decline_callback_details()
+    assert tools.collection.held() == (None, None)
+    names, numbers = tools.collection.masking_values()
+    assert [v.reveal() for v in names] == [NAME]
+    assert [v.reveal() for v in numbers] == [NUMBER_STORED]
+
+
+async def test_decline_before_any_offer_does_nothing() -> None:
+    tools = make(CallbackSite(), window_open=False)
+    assert parsed(tools.decline_callback_details()) == {"status": "nothing_to_do"}
+    assert tools.collection.state is cd.State.IDLE
+
+
+async def test_decline_after_the_window_closed_does_nothing_and_says_so() -> None:
+    tools = make(CallbackSite())
+    await offered(tools)
+    win(tools).close(End.ESCALATION)
+    before = tools.collection.state
+    assert parsed(tools.decline_callback_details()) == {"status": "nothing_to_do"}
+    assert tools.collection.state is before
+    assert tools.collection.result is cd.Result.NONE
+
+
+async def test_decline_after_a_save_or_during_a_send_does_nothing() -> None:
+    saved = await _saved(CallbackSite())
+    assert parsed(saved.decline_callback_details()) == {"status": "nothing_to_do"}
+    assert saved.collection.result is cd.Result.SAVED
+
+    site = CallbackSite(plan=["hold"])
+    sending = make(site)
+    await confirmed(sending)
+    task = asyncio.create_task(sending.confirm_callback_details())
+    await _until_attempt(site)
+    assert parsed(sending.decline_callback_details()) == {"status": "nothing_to_do"}
+    site.release.set()
+    await task
+    assert len(site.saved) == 1
+
+
+async def test_decline_is_not_offered_again_and_its_text_names_no_value() -> None:
+    tools = make(CallbackSite())
+    await held(tools)
+    text = tools.decline_callback_details()
+    no_canary(text)
+    assert parsed(tools.decline_callback_details()) == {"status": "nothing_to_do"}
+    assert parsed(tools.offer(callback_committed=True, unanswered=True))["status"] == "refused"

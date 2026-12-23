@@ -108,6 +108,11 @@ class CallbackSite:
         if behaviour == "hold":
             await self.release.wait()
             behaviour = "commit"
+        if behaviour == "commit_hold":
+            # the server stores the save, then its answer waits for `release` (a late answer)
+            response = self._store(key, body)
+            await self.release.wait()
+            return response
         if behaviour in ERROR_ANSWERS:
             status, envelope, code, retryable = ERROR_ANSWERS[behaviour]
             return _envelope(status, envelope, code, retryable=retryable)
@@ -141,7 +146,7 @@ class CallbackSite:
             status, envelope, code, retryable = ERROR_ANSWERS[behaviour]
             return _envelope(status, envelope, code, retryable=retryable)
         self.escalations.append(dict(body))
-        data = {"ticket_id": "HD-TKT-MSG-0001", "handoff_status": "requested"}
+        data = {"ticket_id": "HD-TKT-MSG-0001", "handoff_status": "queued"}
         return _committed(data)
 
 
