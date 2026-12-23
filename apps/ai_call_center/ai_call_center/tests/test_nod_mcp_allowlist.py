@@ -396,7 +396,7 @@ class TestProtocolAndPrincipals(NodMcpCase):
 	def test_a_request_never_reads_a_stale_system_settings_copy(self) -> None:
 		"""``set_single_value`` clears only Redis. This process's copy of System Settings is dropped by
 		the invalidator thread a moment later, so a request sent at once could still see the old
-		``enable_mcp``. Here that thread is held back for the whole block: the copy stays stale, the old
+		``enable_mcp``. Here that drop is held back for the whole block: the copy stays stale, the old
 		way of switching on still answers 404 (the control that proves the fault), and
 		``set_enable_mcp`` answers 403 at once."""
 		plain = self.residue.user("stale-plain", ["Desk User"], keys=False)
@@ -405,10 +405,12 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertIsNotNone(cc)
 		self.assertTrue(cc.healthy)  # a switched-off copy would make the test prove nothing
 		self.assertTrue(cc.invalidator_thread.is_alive())
+		settings_key = cc.redis.make_key(frappe.get_document_cache_key("System Settings", "System Settings"))
 		real_pop = cc._pop
 
 		def held_back(key: bytes) -> None:
-			if threading.current_thread() is not cc.invalidator_thread:
+			"""Holds back only this one late drop: no other entry may stay stale for later tests."""
+			if key != settings_key or threading.current_thread() is not cc.invalidator_thread:
 				real_pop(key)
 
 		with patch.object(cc, "_pop", new=held_back):
