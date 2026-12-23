@@ -1,8 +1,9 @@
-"""PR D round 4, B1: an input that waited keeps its arrival time, clamped to the machine's own now.
+"""PR D round 4, B1: an input that waited keeps its arrival time, clamped to the machine's now.
 
-A staff press is stamped when it gets the lock, so the machine's clock can move past a leave that
-arrived earlier; the leave is then refused as time_backwards and never sent again. Each test runs the
-real supervisor and state table; the lock is held by a holder task so the inputs queue behind it.
+A staff press is stamped when it gets the lock, so the machine's clock can move past a leave
+that arrived earlier; the leave is then refused as time_backwards and never sent again. Each
+test runs the real supervisor and state table; the lock is held by a holder task so inputs
+queue behind it.
 """
 
 from __future__ import annotations

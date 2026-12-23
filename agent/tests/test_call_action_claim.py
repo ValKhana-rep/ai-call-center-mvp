@@ -688,11 +688,11 @@ async def _register_capability(router: HandoffRouter, call: _Call, action: Any) 
     router.register(_Stub(), room=CALL_KEY, capability=action)  # type: ignore[arg-type]
 
 
-# --- round 4, P3: the deadline check in StepClaim.start ----------------------------------------------
+# --- round 4, P3: the deadline check in StepClaim.start ----------------------------------------
 
 
 def test_p3_a_claim_whose_deadline_has_passed_is_not_started_and_is_abandoned() -> None:
-    """The step must not start past the deadline. Removing the check in StepClaim.start starts it."""
+    """The step must not start past the deadline. Removing the check starts it."""
     claim = StepClaim(deadline=time.monotonic() - 1)
     assert claim.start() is False
     assert claim.started is False
