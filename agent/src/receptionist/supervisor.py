@@ -71,6 +71,8 @@ AI_SILENCE_AFTER_MS = 3_000
 AI_CLOSE_LIMIT_MS = 8_000
 # P-363: the longest the worker's connection may be away before the call ends (T07, C17).
 ROOM_AWAY_LIMIT_MS = 60_000
+# The longest the shutdown waits for the step ahead of a noted room loss.
+ROOM_LOST_WAIT_S = 5.0
 # The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
@@ -317,6 +319,8 @@ class CallSupervisor:
         self._pauses: set[asyncio.Task[Any]] = set()
         # The hard end of the loss of the worker's connection that is running now, if any.
         self._away: set[asyncio.Task[Any]] = set()
+        # The room was lost before the call ended or shut down: noted at once.
+        self._lost = False
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
         self._admissions_closed_at: int | None = None
@@ -1350,12 +1354,24 @@ class CallSupervisor:
             )
         )
 
-    async def room_lost(self) -> None:
-        """The worker's room reported ``disconnected``: the call ends (rows T07, C17). In
-        ``ended`` it changes nothing (our own deletion of the room causes it)."""
-        if not self._machine.ended:
+    @property
+    def end_reason(self) -> str | None:
+        """The one end reason of every writer: the machine's, else that of a noted room loss."""
+        lost = "provider_error" if self._lost else None
+        return self._machine.ctx.end_reason or lost
+
+    def note_room_lost(self) -> None:
+        """Without the lock, so that a step holding it cannot lose the loss. After a shutdown
+        has begun, or after the end, it is our own doing."""
+        if not self._lost and not self._closed and not self._machine.ended:
             logger.warning("room.lost: the call ends")
-        await self.submit(self._event(cc.EVENT_ROOM_LOST))
+            self._lost = True
+
+    async def room_lost(self) -> None:
+        """The worker lost its room: the call ends (rows T07, C17)."""
+        self.note_room_lost()
+        if self._lost:
+            await self.submit(self._event(cc.EVENT_ROOM_LOST))
 
     def room_away(self, away: bool) -> None:
         """The worker's room connection is not up (``away``) or is back. One hard end per loss,
@@ -1563,6 +1579,9 @@ class CallSupervisor:
         Idempotent: the second call does nothing."""
         if self._closed:
             return
+        if self._lost and not self._machine.ended:  # the step ahead of it is waited for
+            ending = asyncio.ensure_future(self.submit(self._event(cc.EVENT_ROOM_LOST)))
+            await asyncio.wait({ending}, timeout=ROOM_LOST_WAIT_S)
         self._closed = True
         # A shutdown is an end for every capability: a call that did not go through `ended` still
         # revokes what was issued before this second (hold-capability.md section 5).

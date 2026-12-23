@@ -831,6 +831,13 @@ server = AgentServer()
 call_binder: CallBinder = GuestLedgerBinder()
 
 
+# What the SDK's job runner disconnects with when it shuts the job down (job_proc_lazy_main).
+OWN_DISCONNECTS: Final = (
+    rtc.DisconnectReason.CLIENT_INITIATED,
+    rtc.DisconnectReason.AGENT_ERROR,
+)
+
+
 def _audit_line(name: str) -> None:
     logger.info("call audit %s", name)
 
@@ -939,7 +946,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         runtime,
         call_key=external_ref(binding.call_key),
         audit=_audit_line,
-        end_reason=lambda: supervisor_ref.machine.ctx.end_reason,
+        end_reason=lambda: supervisor_ref.end_reason,
         staff_user=lambda: handoff.completed_staff_user if handoff is not None else None,
         # The transcript's instant of the transition into ended: the same end time as its own.
         ended_at=lambda: transcript.ended_at,
@@ -1164,7 +1171,10 @@ async def receptionist_session(ctx: JobContext) -> None:
     room.on("connection_state_changed", on_connection_state_changed)
 
     # The SDK has tried to reconnect before it sends this, and it ends the job in any case.
-    def on_room_disconnected(*_reason: Any) -> None:
+    def on_room_disconnected(reason: Any = None) -> None:
+        if reason in OWN_DISCONNECTS:  # the SDK's own, before our shutdown callbacks run
+            return
+        supervisor.note_room_lost()
         spawn_tracked(tasks, supervisor.room_lost())
 
     ctx.room.on("disconnected", on_room_disconnected)
