@@ -98,6 +98,14 @@ export function wrongCode(code) {
   return code.slice(0, -1) + String((last + 1) % 10);
 }
 
+// Passed to page.evaluate. Returns the page's recorded states. With `sample`, it first takes one sampling pass of the call
+// panels (inject.mjs window.__accSampleStates), in the same page call, so a change the 50 ms interval has not reached yet
+// is in the array that is returned. A page without the recorder returns the empty list.
+export function readRecorded(sample) {
+  if (sample && typeof window.__accSampleStates === "function") window.__accSampleStates();
+  return window.__accStates || [];
+}
+
 // Polls readPanelState every 250 ms (the current view), and logs one call_state event per recorded change. The changes come
 // from the page's own state recorder (inject.mjs), so a transition that lasts less than one poll is still logged.
 export function createPanelMonitor({ page, kind, role, log }) {
@@ -105,9 +113,15 @@ export function createPanelMonitor({ page, kind, role, log }) {
   let current = null;
   let consumed = 0;
   let timer = null;
-  const tick = async () => {
-    current = await page.evaluate(readPanelState, kind);
-    const all = await page.evaluate(() => window.__accStates || []);
+  // Ticks and flushes run one after another. Each read then sees a snapshot at least as new as the last one logged; an
+  // overlapping stale snapshot would move `consumed` back and log the same entries again.
+  let queue = Promise.resolve();
+  const serial = (job) => {
+    const run = queue.then(job);
+    queue = run.catch(() => {});
+    return run.catch(() => {});
+  };
+  const logNew = (all) => {
     if (all.length < consumed) consumed = 0; // a navigation reset the page's history
     for (let i = consumed; i < all.length; i++) {
       const e = all[i];
@@ -116,15 +130,25 @@ export function createPanelMonitor({ page, kind, role, log }) {
     }
     consumed = all.length;
   };
-  timer = setInterval(() => { tick().catch(() => {}); }, 250);
+  const poll = (sample) => serial(async () => {
+    current = await page.evaluate(readPanelState, kind);
+    logNew(await page.evaluate(readRecorded, sample));
+  });
+  let polling = false; // a due poll is dropped while one runs, so a slow page builds no backlog for the flush to wait for
+  timer = setInterval(() => {
+    if (polling) return;
+    polling = true;
+    poll(false).then(() => { polling = false; });
+  }, 250);
   return {
     current: () => current,
     history: async (fromIdx = 0) => {
       const all = await page.evaluate(() => window.__accStates || []);
       return all.slice(fromIdx);
     },
-    // Logs whatever the page recorded since the last poll (call before stop, so the last transition is kept).
-    flush: () => tick().catch(() => {}),
+    // Refreshes current(), samples the panels once more and logs whatever the page recorded since the last log (call before stop, so the last
+    // transition is kept even when the 50 ms interval has not reached it).
+    flush: () => poll(true),
     stop: () => { if (timer) clearInterval(timer); timer = null; },
   };
 }

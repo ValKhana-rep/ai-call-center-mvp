@@ -121,7 +121,9 @@ function stateRecorder() {
   const NOTICE = { "wren-call-panel": "wren-call-notice", "acc-call-panel": "acc-call-notice" };
   const PANELS = '[data-testid="wren-call-panel"],[data-testid="acc-call-panel"]';
   const VOICES = '[data-testid="wren-call-voice"],[data-testid="acc-call-voice"]';
-  setInterval(() => {
+  // One sampling pass. The 50 ms interval runs it, and the harness runs it again through window.__accSampleStates
+  // (panels.mjs flush), so a transition is recorded even when the interval has not fired since it happened.
+  const sample = () => {
     for (const el of document.querySelectorAll(PANELS)) {
       const testid = el.getAttribute("data-testid");
       const noticeEl = document.querySelector('[data-testid="' + NOTICE[testid] + '"]');
@@ -145,7 +147,9 @@ function stateRecorder() {
         push({ testid, active, t: performance.now() });
       }
     }
-  }, 50);
+  };
+  window.__accSampleStates = sample;
+  setInterval(sample, 50);
 }
 
 export const INIT_SCRIPTS = [
