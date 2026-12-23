@@ -12,8 +12,14 @@
 - The AI session close has two windows (P-309, review round 2 P4). A close still open after 3 s is
   silenced (input and output off) and the call goes on while the close continues in a tracked task;
   a close still open after 8 s in total counts as missing, and its usage is charged once at the
-  guard's worst case. A close that ends between 3 s and 8 s is measured normally. No second AI
-  session starts while an old one could still speak.
+  guard's worst case. A close that ends between 3 s and 8 s is measured normally. A close that
+  raises is not a finished close: the session is silenced and its usage is missing for good. No
+  second AI session starts while an old one could still speak.
+- A recovery session does not start, and is never adopted, once the call has ended or is stopping.
+  A start that was running then is silenced, closed and charged (L-71).
+- A worst-case charge past the spend ceiling stops the call when another AI session is open; it
+  never ends a staff call. No new session starts once the ceiling rule holds; the call then ends
+  through `spend.stop`.
 - A keyed final write (reset, unanswered mark, re-notify) is sent once per check: the client's own
   transport retry can no longer send after the finalize window or after the escalation closed.
 - Contract `acc-receptionist/1`: rows T06, C15 and C16 and vectors V42-V57 (86 rows, 57 vectors).

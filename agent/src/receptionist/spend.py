@@ -126,10 +126,13 @@ class CallSpendGuard:
         end_call: Callable[[str], None],
         clock: Callable[[], float] = time.monotonic,
         schedule: Scheduler | None = None,
+        charge_stops: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         self._room = room
         self._end_call = end_call
+        # Whether a charge past the ceiling may end the call now (never during a staff call).
+        self._charge_stops = charge_stops
         self._clock = clock
         self._schedule_fn: Scheduler | None = schedule
         self._session: Any = None
@@ -322,7 +325,7 @@ class CallSpendGuard:
         serial = self._serial
         self._unmetered.append((serial, self._seq))
         self._owner[serial] = owner
-        if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
+        if self._over_ceiling():
             self.stop("spend-ceiling")
             return
         now = self._clock()
@@ -423,7 +426,7 @@ class CallSpendGuard:
         )
         if split["prompt"] > s.context_cap_tokens:
             self.stop("context-breach")
-        elif self._cum + self._cut_reserve() >= s.ceiling_usd:
+        elif self._over_ceiling():
             self.stop("spend-ceiling")
         elif self._generations >= s.max_model_turns:
             self.stop("max-turns")
@@ -432,6 +435,26 @@ class CallSpendGuard:
         """max(2, outstanding + 1) worst-case turns: the unmetered work plus the next turn."""
         turns = max(2, len(self._unmetered) + 1)
         return turns * self.reserve_usd / 2
+
+    def _over_ceiling(self) -> bool:
+        """The ceiling rule: the cost so far and the reserve for the work ahead reach it."""
+        return self._cum + self._cut_reserve() >= self._settings.ceiling_usd
+
+    def _stop_after_charge(self) -> None:
+        """After a worst-case charge (S1-4c F1, review round 4): end the call at once when another
+        AI session is open and the ceiling rule holds. With none open there is nothing to stop;
+        no new session may start (:meth:`refuses_new_session`)."""
+        if not self._open or not self._over_ceiling():
+            return
+        if self._charge_stops is None or self._charge_stops():
+            self.stop("spend-ceiling")
+
+    def refuses_new_session(self) -> bool:
+        """Read before a new model session of the call starts: True when the ceiling rule holds,
+        and the call is then ended."""
+        if not self._stopped and self._over_ceiling():
+            self.stop("spend-ceiling")
+        return self._stopped
 
     def _match_generation(self) -> tuple[int, float] | None:
         """A new response id (or an id-less event) is the usage of the oldest open generation.
@@ -530,6 +553,7 @@ class CallSpendGuard:
             outstanding * worst,
             self._cum,
         )
+        self._stop_after_charge()
 
     def charge_unfinished(self, session: Any) -> None:
         """A model session that did not close within the close limit (S1-4c F1, P-309). Its usage
@@ -548,6 +572,7 @@ class CallSpendGuard:
             self._cum,
         )
         self.session_closed(session)
+        self._stop_after_charge()
 
     def close(self) -> None:
         """Freeze the guard at the end of the call; idempotent, never raises.

@@ -872,6 +872,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             spend,
             ctx.room.name,
             end_call=lambda _reason: trigger.request(cc.EVENT_SPEND_STOP),
+            charge_stops=lambda: supervisor_ref.may_stop_for_charge(),
         )
     usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage_ledger = CallUsageLedger(usage)
@@ -1029,6 +1030,10 @@ async def receptionist_session(ctx: JobContext) -> None:
         reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
         origin_of=lambda: supervisor_ref.machine.ctx.recovery_origin,
         on_started=bind_guard,
+        may_start=lambda: supervisor_ref.start_allowed(),
+        still_current=lambda: supervisor_ref.start_current(),
+        ledger=usage_ledger,
+        guard=guard,
     )
 
     async def revoke_grants() -> None:
@@ -1088,6 +1093,9 @@ async def receptionist_session(ctx: JobContext) -> None:
         # P-309: a session that did not close in time is charged at the guard's worst case, once.
         on_close_timeout=wiring.on_close_timeout,
         on_close_open=wiring.on_close_open,
+        on_close_failed=wiring.on_close_failed,
+        stopping=lambda: trigger.stopping,
+        spend_blocked=guard.refuses_new_session if guard is not None else None,
     )
     supervisor_ref.set(supervisor)
     gate = SupervisorEscalationGate(supervisor, ports, escalations)

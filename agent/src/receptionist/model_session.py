@@ -36,7 +36,8 @@ HistorySink = Callable[[llm.ChatContext], None]
 
 
 class ModelSession:
-    """One started AI session. ``aclose`` closes it and records its usage exactly once."""
+    """One started AI session. ``aclose`` closes it and records its usage exactly once; a close
+    that raises records none."""
 
     def __init__(
         self,
@@ -80,11 +81,12 @@ class ModelSession:
                 self._history_sink(self._session.history.copy())
             except Exception as exc:
                 logger.warning("history sink failed (%s)", type(exc).__name__)
-        try:
-            await self._session.aclose()
-        finally:
-            # After the close, before any later start can reset the collector.
-            self._usage_sink(self._session.usage, self)
+        # A close that raises, or a usage that cannot be read, hands over nothing: a partial
+        # snapshot would read as measured (S1-4c F1, review round 4). The supervisor records the
+        # session's usage as missing.
+        await self._session.aclose()
+        # After the close, before any later start can reset the collector.
+        self._usage_sink(self._session.usage, self)
 
 
 class ModelSessionFactory:
@@ -122,12 +124,19 @@ class ModelSessionFactory:
         self._history_sink = history_sink
         self.starts = 0
 
-    async def start(self, seed: llm.ChatContext | None = None) -> ModelSession:
+    async def start(
+        self,
+        seed: llm.ChatContext | None = None,
+        *,
+        before_start: Callable[[AgentSession[None]], None] | None = None,
+    ) -> ModelSession:
         model = self._new_model()
         session: AgentSession[None] = AgentSession(**self._session_options)
         self._attach_usage(session)
         session.on("close", lambda event, s=session: self._on_close(event, s))
         agent = self._make_agent(model, seed)
+        if before_start is not None:
+            before_start(session)  # no await from here to the SDK start
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.
         await start_session(session, agent, self._room, guest_identity=self._guest_identity)

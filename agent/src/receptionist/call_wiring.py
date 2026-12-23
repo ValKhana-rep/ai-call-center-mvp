@@ -571,6 +571,7 @@ class CloseWiring:
     on_close: Callable[[Any, Any], None]
     on_close_timeout: Callable[[Any], None]
     on_close_open: Callable[[Any], None]
+    on_close_failed: Callable[[Any], None]
 
 
 def close_wiring(
@@ -624,8 +625,15 @@ def close_wiring(
         # expects the session now, so the call cannot settle as measured before it finishes.
         ledger.expect(session)
 
+    def on_close_failed(session: Any) -> None:
+        # The close raised (review round 4): missing for good, charged once by the ledger.
+        ledger.fail(session)
+
     return CloseWiring(
-        on_close=on_close, on_close_timeout=on_close_timeout, on_close_open=on_close_open
+        on_close=on_close,
+        on_close_timeout=on_close_timeout,
+        on_close_open=on_close_open,
+        on_close_failed=on_close_failed,
     )
 
 

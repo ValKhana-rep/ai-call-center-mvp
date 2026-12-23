@@ -232,6 +232,14 @@ class CallUsage:
         logger.info("call usage: %s", " ".join(f"{k}={v}" for k, v in fields.items()))
 
 
+@dataclass(eq=False)
+class PendingStart:
+    """A session whose SDK start is running: the ledger's token until it has a ModelSession.
+    ``session`` is its AgentSession, the one the guard charges."""
+
+    session: object
+
+
 @dataclass(frozen=True)
 class UsageAggregate:
     """One call's usage over all of its AgentSessions: numbers and labels only."""
@@ -250,6 +258,8 @@ class CallUsageLedger:
         # review B2), and the sessions already counted (a late snapshot is counted once).
         self._expected: list[object] = []
         self._counted: list[object] = []
+        # Sessions whose close raised: missing for good.
+        self._failed: list[object] = []
         self._settled = False
         self._emitted = False
 
@@ -266,11 +276,23 @@ class CallUsageLedger:
         if not any(item is token for item in self._expected):
             self._expected.append(token)
 
+    def withdraw(self, token: object) -> None:
+        """A pending start that ended: its ModelSession takes over, or no session ran."""
+        self._expected = [item for item in self._expected if item is not token]
+
+    def fail(self, token: object) -> None:
+        """A session whose close raised: its usage is missing, also if a snapshot arrives later,
+        and the guard charges it at once (once per session)."""
+        self._failed.append(token)
+        if not any(item is token for item in self._expected):
+            self._expected.append(token)
+        self._collector.charge_unfinished(token)
+
     def add(self, usage: AgentSessionUsage, token: object | None = None) -> None:
         """Keep one session's finalized usage. Usages are never replaced or removed. A snapshot of a
         session that was expected clears the expectation; a session already counted adds nothing."""
         if token is not None:
-            if any(item is token for item in self._counted):
+            if any(item is token for item in self._failed + self._counted):
                 return
             self._counted.append(token)
             self._expected = [item for item in self._expected if item is not token]

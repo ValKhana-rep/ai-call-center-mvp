@@ -121,7 +121,7 @@ class Call:
     def __init__(self, sdk: Sdk, **spend: Any) -> None:
         self.sdk = sdk
         self.ports = Ports()
-        self.binder = _Binder()
+        self.binder: Any = _Binder()
         self.ends: list[str] = []
         self.shutdowns: list[str] = []
         self.tasks: set[asyncio.Task[Any]] = set()
@@ -189,7 +189,7 @@ class Call:
             ledger=self.ledger,
             guard=self.guard,
         )
-        self.ports.start_ai_session = starter.start  # type: ignore[method-assign]
+        self.ports.start_ai_session = starter.start  # type: ignore[method-assign,assignment]
 
         async def revoke() -> None:
             self.revoked += 1
@@ -267,7 +267,7 @@ class Call:
     def reserve(self) -> float:
         return self.guard.reserve_usd
 
-    def aggregate(self) -> UsageAggregate:
+    def aggregate(self) -> Any:
         (aggregate,) = self.binder.settled
         return aggregate
 
@@ -485,6 +485,28 @@ async def test_a_failed_start_on_a_running_call_leaves_the_retry_measured(sdk: S
     assert call.guard._open == []  # a failed start leaves no session open on the guard
 
 
+class _Mute:
+    """A session that cannot be silenced (and whose close is not this test's subject)."""
+
+    def silence(self) -> None:
+        raise RuntimeError("no audio switch")
+
+
+@pytest.mark.parametrize("held", ["revoke", "start"])
+async def test_a_block_that_appears_while_the_start_waits_stops_it(sdk: Sdk, held: str) -> None:
+    call = Call(sdk)
+    await call.reach("transferred")
+    (call.revoke_gate if held == "revoke" else sdk.start_gate).clear()
+    await call.staff_leave()
+    call.sup._silence_session(_Mute())  # type: ignore[arg-type]
+    (call.revoke_gate if held == "revoke" else sdk.start_gate).set()
+    await _until(lambda: call.sup.machine.ended)
+    assert len(sdk.started) == (1 if held == "revoke" else 2)
+    assert call.sup.ai_session is None and call.ends == ["T65"]
+    if held == "start":
+        assert sdk.sessions[1].closed and sdk.sessions[1].silent
+
+
 # --- finding 2: the charge and the spend ceiling ----------------------------------------------
 
 
@@ -623,6 +645,19 @@ async def test_a_close_that_raises_while_a_recovery_waits_on_it_keeps_the_block(
     old.close_gate.set()
     await settle()
     assert call.sup._unsilenced == 1  # a raise never lifts it
+
+
+async def test_a_session_silenced_once_is_silent_whatever_a_later_silencing_does(sdk: Sdk) -> None:
+    call = Call(sdk)
+    old = await call.reach("staff_admitting")
+    old.close_gate.clear()
+    await call.transfer()  # open past the silence window: silenced
+    assert old.silent
+    old.input.error = True
+    old.close_error = True
+    old.close_gate.set()
+    await settle()
+    assert call.sup._unsilenced == 0
 
 
 @pytest.mark.parametrize("when", list(RAISE_AT))

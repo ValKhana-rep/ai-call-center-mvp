@@ -18,6 +18,7 @@ from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
 from receptionist.call_wiring import close_wiring
 from receptionist.config import ConfigError
 from receptionist.handoff import ConversationHold
+from receptionist.recovery import RecoveryStarter
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
 from receptionist.usage import CallUsageLedger, UsageAggregate
@@ -138,6 +139,15 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         def attach_ai_session(self, session: Any) -> None:
             events.append("attach")
+
+        def start_allowed(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("start_allowed"))
+
+        def start_current(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("start_current"))
+
+        def may_stop_for_charge(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("may_stop_for_charge"))
 
     monkeypatch.setattr(agent, "install_log_redaction", lambda: None)
     monkeypatch.setattr(agent, "keep_rpc_untraced", lambda room: None)
@@ -434,6 +444,22 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
             super().__init__(session, **kwargs)
 
     monkeypatch.setattr(agent, "ConversationHold", RecordingHold)
+    starters: list[dict[str, Any]] = []
+
+    class RecordingStarter(RecoveryStarter):
+        def __init__(self, **kwargs: Any) -> None:
+            starters.append(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "RecoveryStarter", RecordingStarter)
+    triggers: list[Any] = []
+
+    class RecordingTrigger(agent.CallEndTrigger):  # type: ignore[name-defined,misc]
+        def __init__(self, **kwargs: Any) -> None:
+            triggers.append(self)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "CallEndTrigger", RecordingTrigger)
     ctx = _Ctx(CALL_KEY, probe.events)
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     (wiring,) = built
@@ -451,3 +477,17 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     before = guard._cum
     wiring.on_close_timeout(SimpleNamespace(session=object()))  # a session past the limit
     assert guard._cum > before  # charged on this call's guard
+    # Review round 4: the gate of a recovery start, its ledger and guard, and the raised close.
+    assert supervisor.kwargs["on_close_failed"] is wiring.on_close_failed
+    assert supervisor.kwargs["spend_blocked"] == guard.refuses_new_session
+    (trigger,) = triggers
+    assert supervisor.kwargs["stopping"]() is False
+    trigger._spend_requested = True
+    assert supervisor.kwargs["stopping"]() is True
+    (starter,) = starters
+    assert starter["ledger"] is kwargs["ledger"] and starter["guard"] is guard
+    answers = {"start_allowed": False, "start_current": False, "may_stop_for_charge": False}
+    supervisor.kwargs["probe_answers"] = answers
+    assert starter["may_start"]() is False and starter["still_current"]() is False
+    assert guard._charge_stops is not None and guard._charge_stops() is False
+    assert not answers  # each question went to this call's supervisor
