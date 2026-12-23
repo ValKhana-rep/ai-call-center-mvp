@@ -290,6 +290,7 @@ async def _run(
                 if not key_path:
                     raise LaneEnvError("the capability key file path is not set")
                 Path(key_path).write_bytes(secrets.token_urlsafe(32).encode())
+                os.chmod(key_path, 0o600)  # a key file is mode 600 (hold-capability.md section 3)
                 issued = await staff_http.issue_capability(ticket, "hold", EPOCH)
                 capability = str(_data(issued).get("capability") or "")
                 ledger.check(
