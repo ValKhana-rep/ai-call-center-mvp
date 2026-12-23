@@ -119,11 +119,14 @@ class LiveKitFloorPorts:
         # How often each identity's memory was dropped: an answer to a request sent before that
         # is about an earlier connection, and is not remembered.
         self._forgotten: dict[str, int] = {}
+        # Identities whose removal the server answered, until a connection joins or leaves.
+        self._removed: set[str] = set()
 
     def forget(self, identity: str) -> None:
         """Drop the cached permission for an identity that has left. A rejoining participant
         starts from the server's default permission, so the next update must be sent."""
         self._sent.pop(identity, None)
+        self._removed.discard(identity)
         self._forgotten[identity] = self._forgotten.get(identity, 0) + 1
 
     def connection(self, identity: str) -> int:
@@ -204,8 +207,17 @@ class LiveKitFloorPorts:
             except (ServerError, TimeoutError) as exc:
                 logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
+    def answered_removal(self, identity: str) -> None:
+        self._removed.add(identity)
+
     def staff_silent(self, identity: str) -> bool:
-        """An absent participant counts as silent: no audio can reach the caller."""
+        """An absent participant counts as silent: no audio can reach the caller. While the
+        worker's own connection is not up the room's list is only a cache: then only an answer of
+        the server counts (a revoke or a removal)."""
+        state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
+        if state != rtc.ConnectionState.CONN_CONNECTED:
+            sent = self._sent.get(identity)
+            return identity in self._removed or (sent is not None and not sent.can_publish)
         participant = self._room.remote_participants.get(identity)
         return participant is None or handoff.is_silent(participant)
 
@@ -318,6 +330,7 @@ class LiveKitSupervisorPorts:
         except ServerError as exc:
             if not _is_not_found(exc):
                 raise
+        self.floor.answered_removal(request.identity)
 
     async def _remove_late(self, request: RoomParticipantIdentity, step: int) -> None:
         for _ in range(REMOVE_LATE_TRIES):

@@ -107,7 +107,8 @@ async def test_the_hold_is_back_on_after_a_failed_admission_grant(
         if when == "before_the_grant":
             await until(lambda: hold.held)
             lose()
-            assert not hold.held
+            # A mute releases at once; a reconnecting worker shows nobody silent (B1).
+            assert hold.held == (fault == "reconnect")
         await call.sup.staff_joined(STAFF_USER, "s1")
         if when == "during_the_grant":
             await until(lambda: True in grants(server) and hold.held)

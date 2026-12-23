@@ -401,7 +401,7 @@ class HandoffRuntime:
         remove_participant: Remover | None = None,
         notify: Notify | None = None,
         on_hold: HoldChanged | None = None,
-        release_gate: Callable[[Callable[[], None]], None] | None = None,
+        release_gate: Callable[[Callable[[], None], Callable[[], bool]], None] | None = None,
         on_unshown: Callable[[str], None] | None = None,
         may_publish: Callable[[str], bool] | None = None,
         caller_present: Callable[[], bool] = lambda: True,
@@ -620,7 +620,8 @@ class HandoffRuntime:
                 previous is not None
                 and previous.grant_id != grant_id
                 and previous.staff_user != staff_user
-                and self._staff_in_room(previous.staff_user)
+                # (while the connection is down, absence from the cached list proves nothing)
+                and (not self._room_connected() or self._staff_in_room(previous.staff_user))
             ):
                 await self._remove_human(previous.staff_user)  # replaced: that person leaves
                 if (
@@ -728,6 +729,7 @@ class HandoffRuntime:
             self._withdrawn_grants.add(previous.grant_id)
         self._reusable_grants.discard(admission.grant_id)  # a reconnect is used up by this one
         self._dropping.discard(admission.staff_user)  # admitted again
+        self._note = None  # a status about an earlier admission is not told later
         self._generation += 1
         self._withdrawn.discard(admission.staff_user)
         self._joined = self._departed = False  # a fresh credential: not yet used
@@ -811,14 +813,23 @@ class HandoffRuntime:
         state = getattr(room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
         return bool(state == rtc.ConnectionState.CONN_CONNECTED)
 
-    def _present_now(self, admission: Admission) -> bool:
-        """Caller in the call and the validated staff member in the room with live audio, with no
-        regard to the grant expiry (used to reconcile a completion that already committed)."""
+    def _presence(self, admission: Admission) -> str:
+        """``live`` (caller in the call, staff member in the room with live audio), ``gone`` (one
+        of them is not, or is silent) or ``unknown``: the worker's own connection is not up, so
+        the room's list is only a cache and proves neither. Nothing is released, started or sent
+        on ``unknown``; the reconnect event decides. The grant expiry is not looked at here."""
         room = self._room
-        if room is None or not self._caller_present() or not self._room_connected():
-            return False
+        if room is None:
+            return "gone"
+        if not self._room_connected():
+            return "unknown"
         participant = room.remote_participants.get(admission.staff_user)
-        return participant is not None and audio_is_live(participant, admission.staff_user)
+        if not self._caller_present() or participant is None:
+            return "gone"
+        return "live" if audio_is_live(participant, admission.staff_user) else "gone"
+
+    def _present_now(self, admission: Admission) -> bool:
+        return self._presence(admission) == "live"
 
     def _cancel_hold(self, *, release: bool = True) -> None:
         task = self._hold_task
@@ -850,11 +861,19 @@ class HandoffRuntime:
         if self._release_gate is None:
             self._tell_hold(False)
         else:  # the worker may have to show somebody silent first
-            self._release_gate(partial(self._release_unless_held, self._withdrawals))
+            withdrawals = self._withdrawals
+            self._release_gate(
+                partial(self._release_unless_held, withdrawals),
+                partial(self._still_wanted, withdrawals),
+            )
+
+    def _still_wanted(self, withdrawals: int) -> bool:
+        """Neither held again nor withdrawn since the release was asked for."""
+        return not self._held and withdrawals == self._withdrawals
 
     def _release_unless_held(self, withdrawals: int) -> None:
         # Held again, or the admission withdrawn, meanwhile: the late release is dropped.
-        if self._held or withdrawals != self._withdrawals:
+        if not self._still_wanted(withdrawals):
             return
         if any(map(self._may_be_heard, self._dropping)):
             self._release_owed = True
@@ -894,32 +913,47 @@ class HandoffRuntime:
                 elif self._present_now(admission):
                     self._set_held(True)
             return None
-        if not self._connected(admission):
+        presence = self._presence(admission)
+        if presence == "unknown":
+            return None  # the hold stays as it is; the reconnect event decides
+        if presence == "gone":
             self._cancel_hold()
+        elif self._clock() >= admission.expires_at:
+            return None  # live: the expiry watcher removes them first, then releases
         elif self._hold_task is None:
             if self._cycles.get(admission.grant_id, 0) >= MAX_COMPLETION_CYCLES:
-                # The completion of this grant was tried the fixed number of times without a
-                # decision: the admission is withdrawn, the person removed and the AI keeps the
-                # call; the summary says the handoff was never confirmed.
-                self._withdraw(admission)
-                if admission.grant_id in self._unconfirmed_grants:
-                    self._runtime.evidence.unconfirmed()
-                self._dropping.add(admission.staff_user)
-                self._set_held(True)  # the person is live: the AI is silent until they are out
-                self._set_held(False)
-                return self._spawn(self._remove_human(admission.staff_user))
+                return self._give_up(admission)
             self._conn_lost = False  # a hold starts on a connection that is up
             self._set_held(True)  # from here the AI neither listens nor speaks
             self._hold_task = self._spawn(self._hold_then_complete(admission))
         return None
 
+    def _give_up(self, admission: Admission) -> asyncio.Task[None]:
+        """The completion of this grant was tried the fixed number of times without a decision:
+        the admission is withdrawn, the person removed and then the AI takes the call again; the
+        summary says the handoff was never confirmed."""
+        self._withdraw(admission)
+        if admission.grant_id in self._unconfirmed_grants:
+            self._runtime.evidence.unconfirmed()
+        self._dropping.add(admission.staff_user)
+        self._set_held(True)  # the person may be live: the AI is silent until they are out
+        self._set_held(False)
+        return self._spawn(self._remove_human(admission.staff_user))
+
     async def _hold_then_complete(self, admission: Admission) -> None:
         try:
             await asyncio.sleep(self._hold)
-            if self._admission is not admission or not self._connected(admission):
-                if self._admission is admission:
-                    self._set_held(False)  # left, went silent or expired during the hold
-                return  # replaced, left or went silent during the hold
+            if self._admission is not admission:
+                return  # replaced
+            presence = self._presence(admission)
+            if presence == "gone":
+                self._set_held(False)  # left or went silent during the hold
+                return
+            if self._clock() >= admission.expires_at:
+                await self._expire(admission)  # removed first, then released
+                return
+            if presence == "unknown":
+                return  # still held: the reconnect event decides
             self._hold_task = None
             await self._complete(admission)
         finally:
@@ -934,11 +968,25 @@ class HandoffRuntime:
         if not self._may_complete():
             logger.info("handoff completion deferred: the floor is not the staff member's")
             return
+        if self._presence(admission) == "unknown":
+            return  # nothing is sent while the connection is down
         self._completing = True
         self._interrupted.clear()
+        # A status from the round before is replaced by this round's (B2).
+        pending, self._note = self._note, None
         self._cycles[admission.grant_id] = self._cycles.get(admission.grant_id, 0) + 1
         try:
             verdict = await self._attempt_completion(admission)
+            # A commit is judged once the connection is back. The call moving on (the hold
+            # limit: no more admissions) ends the wait.
+            while (
+                verdict == "committed"
+                and self._admission is admission
+                and self._admitting()
+                and not self._closed
+                and self._presence(admission) == "unknown"
+            ):
+                await asyncio.sleep(self._expiry_poll)
         finally:
             self._completing = False
         if verdict == "committed":
@@ -954,25 +1002,25 @@ class HandoffRuntime:
             # the worker does not report a transfer (a divergence the contract cannot reopen).
             verdict = "diverged"
             self._runtime.evidence.diverged()
-        # P-359: while the person is live the AI stays held, and after a full hold a new cycle
-        # sends the same key. When the cycles are used up they are removed, then it is released.
-        live = (
-            verdict == "unconfirmed" and self._admission is admission and self._connected(admission)
-        )
-        rehold = live and self._cycles.get(admission.grant_id, 0) < MAX_COMPLETION_CYCLES
-        # P-357: a person about to be removed is removed first; the release below waits for it.
+        # P-359: while the person is live, or not known to be gone, the AI stays held, and after
+        # a full hold a new cycle sends the same key. When the cycles are used up they are
+        # removed, then it is released.
         current = self._admission is admission
         expired = self._clock() >= admission.expires_at
-        if verdict in ("diverged", "refused") or (
-            current and ((verdict in ("stale", "unconfirmed") and expired) or (live and not rehold))
-        ):
+        undecided = verdict in ("stale", "unconfirmed")
+        still = undecided and current and not expired and self._presence(admission) != "gone"
+        if verdict == "stale":
+            self._cycles[admission.grant_id] -= 1  # nothing was sent: not a cycle
+            self._note = pending
+        rehold = still and self._cycles.get(admission.grant_id, 0) < MAX_COMPLETION_CYCLES
+        capped = still and not rehold
+        if rehold and verdict == "unconfirmed":
+            self._note = STATUS_INSTRUCTIONS[verdict]  # told when the AI is really released
+        # P-357: a person about to be removed is removed first; the release below waits for it.
+        if verdict in ("diverged", "refused") or (current and ((undecided and expired) or capped)):
             self._dropping.add(admission.staff_user)
         if verdict != "committed" and not rehold:
             self._set_held(False)  # before any status is told to the model: it can speak again
-        if verdict == "stale":
-            # nothing was sent: the human left or the grant expired before the attempt
-            await self._after_unsettled(admission)
-            return
         if verdict == "diverged":
             self._withdraw(admission)
             await self._remove_human(admission.staff_user)
@@ -988,16 +1036,13 @@ class HandoffRuntime:
         if verdict == "refused":
             self._withdraw(admission)
             await self._remove_human(admission.staff_user)
-        if verdict == "unconfirmed":
+        if undecided:
             await self._after_unsettled(admission)
-            if live and self._admission is admission and self._connected(admission):
-                removal = self._reevaluate()  # a fresh full hold, then a new cycle
-                if removal is not None:  # the cycles are used up: told once they are out
-                    await removal
-                if rehold:
-                    return  # the AI stays held: nothing is told to the model
-            elif rehold:
-                self._set_held(False)  # withdrawn or gone meanwhile: the AI resumes
+            if rehold:
+                self._reevaluate()  # a fresh full hold, then a new cycle
+                return  # the AI stays held: nothing is told to the model
+            if capped:
+                await self._give_up(admission)
         self._tell(verdict)
 
     async def _attempt_completion(self, admission: Admission) -> str:
@@ -1059,7 +1104,8 @@ class HandoffRuntime:
                     admitted = (
                         self._admission is not None and self._admission.staff_user == identity
                     )
-                    if identity not in self._staff_ids_in_room() or admitted:
+                    gone = self._room_connected() and identity not in self._staff_ids_in_room()
+                    if gone or admitted:
                         removed = True  # gone, or admitted again
                         return
                 try:
@@ -1092,7 +1138,7 @@ class HandoffRuntime:
 
     def _tell_note(self) -> None:
         note, self._note = self._note, None
-        if note is not None and self._notify is not None:
+        if note is not None and self._notify is not None and not self._closed:
             self._notify(note)
 
     def grant_confirmed(self) -> None:
@@ -1125,7 +1171,9 @@ class HandoffRuntime:
         if not self.transferred:
             return
         self.transferred = False
-        self._ai_held, self._note = False, None  # the new AI session starts unheld
+        # The new AI session starts unheld: no claim, owed release or status is carried over.
+        self._held = self._release_owed = self._ai_held = False
+        self._note = None
         self._admission = None
         self._completed = None
         self._generation += 1

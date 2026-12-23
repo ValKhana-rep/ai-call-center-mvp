@@ -254,7 +254,7 @@ async def test_a_deferred_release_looks_again_at_who_can_be_heard(
 ) -> None:
     async with handoff_call(site, credential, trusted_credential) as h:
         waiting: list[Any] = []
-        h.handoff._release_gate = waiting.append
+        h.handoff._release_gate = lambda release, wanted: waiting.append(release)
         h.handoff._may_complete = lambda: False
         h.handoff._set_held(True)
         h.handoff._set_held(False)

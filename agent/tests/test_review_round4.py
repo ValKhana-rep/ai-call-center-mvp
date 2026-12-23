@@ -13,7 +13,7 @@ import httpx2
 from livekit import rtc
 
 from receptionist.config import ApiCredential
-from receptionist.handoff import MAX_COMPLETION_CYCLES, STATUS_INSTRUCTIONS
+from receptionist.handoff import MAX_COMPLETION_CYCLES
 from receptionist.session_runtime import HANDOFF_UNCONFIRMED_TEXT
 from tests.contract_fake import GRANT_TTL, FakeSite
 from tests.handoff_support import (
@@ -139,7 +139,7 @@ async def test_r43_no_retry_is_sent_while_the_room_connection_is_not_connected(
         await asyncio.sleep(0.6)
         assert count(site, COMPLETE) == 0 and site.transfers == 0
         assert not h.handoff.transferred
-        assert h.notes == [STATUS_INSTRUCTIONS["unconfirmed"]]
+        assert h.holds == [True] and h.notes == []  # B1: held until the connection decides
         # After the reconnect a fresh hold period precedes the next send.
         h.room.connection_state = rtc.ConnectionState.CONN_CONNECTED  # type: ignore[attr-defined]
         h.room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)

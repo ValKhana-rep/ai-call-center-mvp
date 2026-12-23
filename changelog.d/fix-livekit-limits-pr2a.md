@@ -8,4 +8,6 @@
   never on or was taken back for certain. A release that has to wait is kept until it is made.
 - While the staff member is live, an unanswered completion keeps the AI held until the next round;
   the model is told an outcome only when the AI can speak.
+- While the worker reconnects, nobody counts as silent without an answer of the server: the AI
+  stays held and nothing is sent until the connection is back.
 - A late leave notice of a replaced connection no longer blocks the next resume.

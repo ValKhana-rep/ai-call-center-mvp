@@ -303,6 +303,9 @@ class CallSupervisor:
         self._granted: set[str] = set()
         # The handoff runtime's release that waits for the gate, and the one task that pays it.
         self._owed_release: Callable[[], None] | None = None
+        self._owed_wanted: Callable[[], bool] = lambda: True
+        # Every identity a microphone grant was ever sent for in this call.
+        self._ever_granted: set[str] = set()
         self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -716,6 +719,24 @@ class CallSupervisor:
         if not self._closed:
             self._unshown.add(identity)
 
+    async def _unshown_again(self, identity: str) -> None:
+        """A refused joiner who was once granted and cannot be removed: a late grant may have
+        reached this new connection. Where the AI speaks freely it is silenced until a removal is
+        answered; elsewhere the table holds it and its own release looks at the unshown."""
+        self.not_shown_silent(identity)
+        self._granted.add(identity)
+        if self._closed or self._machine.state != cc.STATE_AI_ACTIVE:
+            return
+        previous = self._owed_release
+        await self._ports.effect("ai.hold")
+
+        def release() -> None:
+            if previous is not None:
+                previous()
+            self._spawn(self._ports.effect(cc.EFFECT_AI_RELEASE_HOLD))
+
+        self.gate_release(release)
+
     def may_publish(self, identity: str) -> bool:
         """Whether the microphone of ``identity`` may be on: a mute can be undone at any moment."""
         return identity in self._granted
@@ -726,15 +747,18 @@ class CallSupervisor:
             self._unshown.discard(identity)
             self._granted.discard(identity)
 
-    def gate_release(self, release: Callable[[], None]) -> None:
+    def gate_release(
+        self, release: Callable[[], None], wanted: Callable[[], bool] = lambda: True
+    ) -> None:
         """The handoff runtime's release of its hold on the AI: at once, unless a grant is not
         settled (the microphone may be on without an answer) or somebody is not shown to be
-        silent. Then it stays owed, the newest one, until both are over."""
+        silent. Then it stays owed, the newest one, until both are over or ``wanted`` says it is
+        void."""
         if not self._unshown and not self._granting:
             self._owed_release = None
             release()
         elif not self._closed:
-            self._owed_release = release
+            self._owed_release, self._owed_wanted = release, wanted
             if self._releaser is None or self._releaser.done():
                 self._releaser = self._spawn(self._release_when_shown())
 
@@ -750,6 +774,9 @@ class CallSupervisor:
                 async with self._lock:
                     pass
                 await asyncio.sleep(0)  # a free lock does not yield: never block the loop
+            if self._owed_release is None or not self._owed_wanted():
+                self._owed_release = None  # void: nothing more is asked for it
+                return
             shown = await self._staff_shown_silent() and not self._unshown
             if self._granting:
                 continue
@@ -823,6 +850,7 @@ class CallSupervisor:
                 raise FloorError("another staff member is not shown to be silent")
             if identity is not None:
                 self._granted.add(identity)  # from the send: an unanswered grant may work
+                self._ever_granted.add(identity)
             try:
                 await self._floor.restore(arg.partition(":")[0])
             except Reconnected:
@@ -1285,6 +1313,10 @@ class CallSupervisor:
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            if identity in self._unshown:
+                # Admitted again: a release asked for before is void, and sends them no removal.
+                # The table holds the AI in the states that admit, and its rows release it.
+                self._owed_release = None
             supersede = getattr(self._ports, "supersede", None)
             if supersede is not None:  # a late removal must not reach the admitted person
                 supersede(identity)
@@ -1306,7 +1338,12 @@ class CallSupervisor:
         if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
-            await self.unknown_participant(identity)
+            try:
+                await self.unknown_participant(identity)
+            except Exception:
+                if identity in self._ever_granted:
+                    await self._unshown_again(identity)
+                raise
             return
         # The first join of the admitted identity claims the escalation (T22, T32); after a claim
         # the same identity is a reconnect of a transferred or held call (T56, T77).

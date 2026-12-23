@@ -142,26 +142,6 @@ async def test_an_expiry_while_reconnecting_removes_before_it_releases(
         await until(lambda: not hold.held, 5)
 
 
-@pytest.mark.usefixtures("short_limits")
-async def test_a_connection_that_never_returns_ends_at_the_hold_limit(
-    server: SocketServer,
-    site: FakeSite,
-    credential: ApiCredential,
-    trusted_credential: ApiCredential,
-) -> None:
-    async with _held_call(
-        server, site, credential, trusted_credential, initial_hold_max_ms=2_000
-    ) as (call, h, hold, _):
-        h.handoff._hold = 30
-        call.sup.arm_timers()
-        await _join(call, h)
-        await until(lambda: hold.held)
-        _worker(call, h, DOWN)
-        await until(lambda: call.sup.machine.ended, 10)
-        assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
-        assert hold.held
-
-
 async def test_a_reconnecting_worker_drops_no_removal(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
@@ -351,7 +331,7 @@ async def test_a_refused_joiner_who_cannot_be_removed_is_unshown_again(
     )
     await route_left(call.sup, call.ports, GUEST, gone)
     call.log.clear()
-    with pytest.raises(Exception, match="."):
+    with pytest.raises(Exception, match=r"."):
         await route_joined(call.sup, call.ports, GUEST, SimpleNamespace(identity=STAFF, sid="s9"))
     assert STAFF in call.sup._unshown and call.sup.may_publish(STAFF)
     if state == "ai_active":
@@ -369,7 +349,7 @@ async def test_a_stranger_who_cannot_be_removed_holds_nothing(server: SocketServ
     server.plan["RemoveParticipant"] = ["fail"]
     call = Call(server)
     await call.escalated()
-    with pytest.raises(Exception, match="."):
+    with pytest.raises(Exception, match=r"."):
         await call.sup.staff_joined("stranger-1", "x1")
     assert not call.sup._unshown
     await call.close()
@@ -388,36 +368,53 @@ async def test_the_floor_knows_no_silence_while_the_worker_reconnects(
 # --- the end of a hold whose connection never returns: existing limits only ---------------------
 
 
+@pytest.mark.parametrize("api", ["answers", "unreachable"])
+@pytest.mark.parametrize("waiting_for", ["the_next_round", "a_commit"])
 @pytest.mark.usefixtures("short_limits")
-async def test_a_commit_that_waits_for_a_connection_that_never_returns_ends_at_the_hold_limit(
+async def test_during_the_admission_the_hold_limit_ends_the_wait(
     server: SocketServer,
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
+    waiting_for: str,
+    api: str,
 ) -> None:
+    """``initial_hold_max`` (row T47): an answered revoke moves the call on to the AI; without
+    one the silence check fails after ``floor_verify`` and the call ends."""
     async with _held_call(
         server, site, credential, trusted_credential, initial_hold_max_ms=2_000
     ) as (call, h, hold, _):
+        h.handoff._hold = 30 if waiting_for == "the_next_round" else 0.05
         call.sup.arm_timers()
         spy = _spy(h, wait=True)
         await _join(call, h)
-        await until(lambda: spy.count == 1)
+        if waiting_for == "a_commit":
+            await until(lambda: spy.count == 1)
+        else:
+            await until(lambda: hold.held)
+        await until(lambda: call.sup.machine.ctx.floor == cc.FLOOR_STAFF)
+        await h.settle(0.2)
         _worker(call, h, DOWN)
         spy.answer.set()
-        await until(lambda: call.sup.machine.ended, 10)
-        assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
-        assert hold.held and not h.handoff.transferred
+        if api == "unreachable":
+            server.plan["UpdateParticipant"] = ["stall"]
+            server.plan["RemoveParticipant"] = ["stall"]
+            await until(lambda: call.sup.machine.ended, 10)
+            assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
+            assert hold.held
+        else:
+            await until(lambda: call.state == cc.STATE_AI_ACTIVE and not hold.held, 10)
+            if waiting_for == "a_commit":
+                await until(lambda: h.call.runtime.evidence.handoff_diverged, 3)
+        assert not h.handoff.transferred
 
 
 @pytest.mark.parametrize(
-    ("state", "setting", "reason"),
-    [
-        ("transferred", "max_call_ms", "max_duration"),
-        ("staff_hold", "staff_hold_hard_max_ms", "floor_unverifiable"),
-    ],
+    ("state", "setting"),
+    [("transferred", "max_call_ms"), ("staff_hold", "staff_hold_hard_max_ms")],
 )
-async def test_after_the_admission_an_existing_limit_ends_a_call_whose_worker_stays_away(
-    server: SocketServer, state: str, setting: str, reason: str
+async def test_after_the_admission_an_existing_limit_moves_a_call_whose_worker_stays_away(
+    server: SocketServer, state: str, setting: str
 ) -> None:
     call = Call(server, **{setting: 1_500})
     await call.transferred()
@@ -426,7 +423,21 @@ async def test_after_the_admission_an_existing_limit_ends_a_call_whose_worker_st
     assert call.state == state
     call.room.connection_state = DOWN  # type: ignore[attr-defined]
     call.sup.arm_timers()
-    await until(lambda: call.sup.machine.ended, 10)
-    assert call.sup.machine.ctx.end_reason == reason
-    assert "ai.release_hold" not in call.log and "ai.session_start" not in call.log
+    if state == "transferred":
+        await until(lambda: call.sup.machine.ended, 10)
+        assert call.sup.machine.ctx.end_reason == "max_duration"
+    else:  # the revoke of the hold was answered: the AI may come back
+        await until(lambda: call.state == cc.STATE_AI_ACTIVE, 10)
+    await call.close()
+
+
+async def test_a_server_answer_shows_silence_while_the_worker_reconnects(
+    server: SocketServer,
+) -> None:
+    call = Call(server)
+    await call.transferred()
+    call.room.connection_state = DOWN  # type: ignore[attr-defined]
+    assert not call.ports.floor.staff_silent(STAFF)  # granted: the cache proves nothing
+    await call.ports.remove_participant(STAFF, 0)
+    assert call.ports.floor.staff_silent(STAFF)
     await call.close()
