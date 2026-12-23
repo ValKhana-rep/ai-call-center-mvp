@@ -11,7 +11,8 @@ import contextlib
 
 from receptionist.call_state import CallStateSettings
 from receptionist.supervisor import AI_CLOSE_LIMIT_MS, AI_SILENCE_AFTER_MS, CallSupervisor
-from tests.test_s14c_f1_endings import CALL_KEY, GUEST, Ports
+from tests.test_s14c_f1_endings import Ports
+from tests.test_supervisor import CALL_KEY, GUEST
 
 SILENCE_MS = 150
 LIMIT_MS = 400
