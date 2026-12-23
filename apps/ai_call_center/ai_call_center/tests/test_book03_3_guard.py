@@ -23,7 +23,7 @@ from frappe.utils import get_datetime
 
 from ai_call_center import booking_guard, boundary
 from ai_call_center.boundary import ProtectedRecordError
-from ai_call_center.tests.support import Principal, Response, http, in_new_connection
+from ai_call_center.tests.support import Principal, Response, http, in_new_connection, set_enable_mcp
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
 from ai_call_center.tests.test_book03_capacity import appointment
 
@@ -42,12 +42,10 @@ class TestNativeAppointmentGuard(BookingToolsTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 
 	def test_ai_principal_is_refused_on_every_native_appointment_path(self) -> None:
 		session = self.verified_session()

@@ -22,6 +22,7 @@ from ai_call_center.tests.support import (
 	in_new_connection,
 	recache_session,
 	session_data,
+	set_enable_mcp,
 	unique,
 )
 from ai_call_center.tests.test_boundary import BoundaryTestCase
@@ -422,12 +423,10 @@ class TestRevocationTriggers(StaffSessionTestCase):
 
 		def restore() -> None:
 			frappe.db.rollback()
-			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
-			frappe.db.commit()
+			set_enable_mcp(previous)
 
 		self.addCleanup(restore)
-		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
-		frappe.db.commit()
+		set_enable_mcp(1)
 		# I3: the native MCP document tool is closed to a System Manager (no Nod role): refused before the write.
 		corr = self.residue.correlation("roles-mcp")
 		refused = http(

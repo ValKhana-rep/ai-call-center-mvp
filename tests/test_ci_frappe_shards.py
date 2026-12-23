@@ -126,7 +126,7 @@ def test_shards_are_balanced_within_five_percent() -> None:
 
 def test_static_count_reproduces_known_modules() -> None:
     counts = shards.count_all()
-    assert counts["ai_call_center.tests.test_nod_mcp_allowlist"] == 65
+    assert counts["ai_call_center.tests.test_nod_mcp_allowlist"] == 66
     assert counts["ai_call_center.tests.test_kb_tkt2_guard"] == 31
 
 

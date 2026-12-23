@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.core.doctype.system_settings.system_settings import clear_system_settings_cache
 from frappe.core.doctype.user.user import generate_keys
 from frappe.utils import get_test_client
 from frappe.utils.password import update_password
@@ -313,6 +314,19 @@ def SITE() -> str:
 	if not _SITE:
 		_SITE.append(frappe.local.site)
 	return _SITE[0]
+
+
+def set_enable_mcp(value: int) -> None:
+	"""Switch System Settings ``enable_mcp`` so that this process reads the new value at once.
+
+	``frappe.db.set_single_value`` clears only the Redis copy. This process's ``frappe.client_cache``
+	keeps its own copy until an invalidator thread drops it a moment later, so a request sent right
+	after could still read the old value. The clear runs after the commit, so the next read here
+	fetches the committed value. No sleep, no retry.
+	"""
+	frappe.db.set_single_value("System Settings", "enable_mcp", value)
+	frappe.db.commit()
+	clear_system_settings_cache()
 
 
 @dataclass
