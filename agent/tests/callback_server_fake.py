@@ -18,7 +18,11 @@ order; once the plan is empty the answer is ``commit``. The entries:
 - ``hold``: waits until :attr:`CallbackSite.release` is set, then commits (stop and cancel tests).
 - ``in_progress``: 409 ``operation_in_progress`` (retryable); nothing stored.
 - ``refuse``: 403 ``policy_refused``. ``invalid``: 400 ``invalid_request``. ``conflict``: 409
-  ``idempotency_conflict``. ``error``: 500 ``internal_error``.
+  ``idempotency_conflict``. ``error``: 500 ``internal_error``. ``expired``: 401
+  ``session_expired``.
+- ``gate`` (both methods): waits for :attr:`CallbackSite.release`, then does what
+  :attr:`CallbackSite.answer` (or ``escalate_answer``) says, so a test chooses the answer while the
+  request is on its way. Stage 2e.
 
 Made-up values only. The fake is a test double, not a substitute for the pinned-site Frappe tests.
 """
@@ -47,6 +51,7 @@ ERROR_ANSWERS: dict[str, tuple[int, str, str, bool]] = {
     "conflict": (409, "rejected", "idempotency_conflict", False),
     "in_progress": (409, "rejected", "operation_in_progress", True),
     "error": (500, "failed", "internal_error", True),
+    "expired": (401, "rejected", "session_expired", False),
 }
 TIMEOUT_BEHAVIOURS = frozenset({"commit_then_timeout", "timeout_before"})
 
@@ -82,6 +87,8 @@ class CallbackSite:
     saved: dict[str, dict[str, Any]] = field(default_factory=dict)  # ticket -> body (the one save)
     replays: dict[str, tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=dict)
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    answer: str = "commit"  # what a ``gate`` save answers once released
+    escalate_answer: str = "commit"  # the same for a ``gate`` message
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self._handle)
@@ -105,6 +112,9 @@ class CallbackSite:
         behaviour = self.plan.pop(0) if self.plan else "commit"
         if principal != TRUSTED_PRINCIPAL:
             return _envelope(403, "rejected", "policy_refused")  # the receptionist is refused
+        if behaviour == "gate":
+            await self.release.wait()
+            behaviour = self.answer
         if behaviour == "timeout_before":
             raise httpx2.ReadTimeout("fake timeout before the server acted")
         if behaviour == "hold_timeout":
@@ -147,6 +157,9 @@ class CallbackSite:
         behaviour = self.escalate_plan.pop(0) if self.escalate_plan else "commit"
         if principal != RECEPTIONIST_PRINCIPAL:
             return _envelope(403, "rejected", "policy_refused")
+        if behaviour == "gate":
+            await self.release.wait()
+            behaviour = self.escalate_answer
         if behaviour == "timeout_before":
             raise httpx2.ReadTimeout("fake timeout before the server acted")
         if behaviour == "hold_timeout":
