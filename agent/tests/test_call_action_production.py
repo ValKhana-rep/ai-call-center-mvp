@@ -351,10 +351,10 @@ def test_p1_the_listener_application_raises_its_body_limit_for_the_route() -> No
     assert app._client_max_size == CALL_ACTION_BODY_MAX
 
 
-async def test_p1_a_step_that_outlives_the_timeout_is_applied_at_most_once() -> None:
-    """F1 may hold the call's lock for up to 3 s while an AI session closes; the route waits 5 s.
-    A step that runs after the route's 503 applies at most once: the same token is then refused
-    as replayed, and the audit names one hold."""
+async def test_p1_a_step_that_outlives_the_timeout_is_not_applied_and_the_token_is_spent() -> None:
+    """There is no firm bound on a step's time before its commit (round 3, item 2b). A step that
+    is still queued when the route's wait ends finds its claim abandoned: the route's 503 means
+    not applied, the audit names no hold, and the same token is then refused as replayed."""
     call = await _transferred_call()
     router = HandoffRouter()
     _register(router, call)
@@ -363,13 +363,13 @@ async def test_p1_a_step_that_outlives_the_timeout_is_applied_at_most_once() -> 
     async with call.sup._lock:  # the call's step is blocked past the route's wait
         late = await router.call_action(token, now=float(WALL), key=call.key, timeout=0.05)
     assert late == (503, "unavailable")
-    await settle()  # the blocked step runs now: it may apply, once
+    await settle()  # the blocked step runs now and finds its claim abandoned
     assert await router.call_action(token, now=float(WALL), key=call.key, timeout=5) == (
         409,
         "capability_replayed",
     )
-    assert call.ports.audits.count("hold.started") == holds_before + 1  # applied at most once
-    assert call.sup.machine.state == "staff_hold"
+    assert call.ports.audits.count("hold.started") == holds_before  # not applied
+    assert call.sup.machine.state == cc.STATE_TRANSFERRED
 
 
 def test_the_route_class_uses_no_frappe_or_trusted_client() -> None:

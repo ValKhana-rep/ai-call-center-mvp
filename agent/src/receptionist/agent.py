@@ -118,7 +118,7 @@ from receptionist.session_policy import (
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
 from receptionist.spend import CallSpendGuard
-from receptionist.supervisor import CallSupervisor
+from receptionist.supervisor import CallSupervisor, StepClaim
 from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
 from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
@@ -1198,9 +1198,11 @@ async def receptionist_session(ctx: JobContext) -> None:
         handoff.attach(ctx.room)
 
         # One listener per worker process serves every call; this call only registers with it.
-        async def call_action(token: str, now: float, key: Secret) -> tuple[int, str | None]:
+        async def call_action(
+            token: str, now: float, key: Secret, claim: StepClaim
+        ) -> tuple[int, str | None]:
             return await supervisor.capability_token(
-                token, key=key, now=now, live_of=handoff.capability_admission
+                token, key=key, now=now, live_of=handoff.capability_admission, claim=claim
             )
 
         endpoint = await acquire_handoff_endpoint(

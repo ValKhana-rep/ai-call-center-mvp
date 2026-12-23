@@ -76,7 +76,7 @@ from receptionist.guest_contract import GUEST_BODY_MAX
 from receptionist.handoff import HandoffRuntime, Rank, RoomGrant
 from receptionist.hold_capability import CapabilityRefused
 from receptionist.secrets import Secret
-from receptionist.supervisor import ARRIVAL_REPLY, UNAVAILABLE
+from receptionist.supervisor import ARRIVAL_REPLY, UNAVAILABLE, StepClaim
 
 logger = logging.getLogger("receptionist.handoff.endpoint")
 
@@ -309,7 +309,7 @@ class HandoffEndpoint:
 
 # One call's staff action: verify a capability for this call and queue it into the call's
 # supervisor. Runs on the call's own loop with the refusal-free arguments (token, wall now, key).
-CallAction = Callable[[str, float, Secret], Coroutine[Any, Any, tuple[int, str | None]]]
+CallAction = Callable[[str, float, Secret, StepClaim], Coroutine[Any, Any, tuple[int, str | None]]]
 
 
 @dataclass(eq=False)
@@ -361,8 +361,15 @@ class HandoffRouter:
         signed claims only), then verify and queue it on that call's own loop. Returns
         ``(status, code)``; ``code`` is None on success. Never raises.
 
-        The call's step is not cancelled on timeout: its arrival checks reserve the ``jti``, so a
-        late step still applies at most once, and the same token is then refused as replayed."""
+        The route and the call's step share one :class:`StepClaim` with an absolute deadline. When
+        the wait ends first, the route takes the claim "abandoned" and answers 503: the step then
+        applies nothing and the token stays used (a 503 from the wait limit always means "not
+        applied"). When the step has already started, the answer comes at its commit, which is
+        before its effects, so the route answers 200 for an applied action.
+
+        There is no firm bound on how long the call takes to reach its commit: unpublish_track has
+        no limit of its own, LiveKit API calls take up to 10 s per attempt, and ledger.settle waits
+        up to 2 s and then SQLite. That is why the claim exists; the wait limit is not a bound."""
         try:
             room = hc.verified_room(token, key)
         except CapabilityRefused as refusal:
@@ -374,29 +381,26 @@ class HandoffRouter:
             except CapabilityRefused as refusal:
                 return ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE)
             return 403, "capability_mismatch"
-        coroutine = entry.capability(token, now, key)
+        claim = StepClaim(time.monotonic() + timeout)
+        coroutine = entry.capability(token, now, key, claim)
         try:
-            future: concurrent.futures.Future[tuple[int, str | None]]
-            future = asyncio.run_coroutine_threadsafe(coroutine, entry.loop)
+            asyncio.run_coroutine_threadsafe(coroutine, entry.loop)
         except RuntimeError:  # the call's loop has closed: the call has ended its own loop
             coroutine.close()
             return UNAVAILABLE
-        waiter = asyncio.wrap_future(future)
-        # The step keeps running after the wait: it is never cancelled here. Its arrival checks
-        # already reserved the jti, so a late step applies at most once and the same token is then
-        # refused as replayed. F1 may hold the call's lock for up to 3 s while an AI session closes;
-        # the wait (CALL_ACTION_TIMEOUT, 5 s) is longer than that, so the usual case is an answer.
-        done, _pending = await asyncio.wait({waiter}, timeout=timeout)
-        if not done:
-            return UNAVAILABLE
+        waiter = asyncio.wrap_future(claim.answer)
         try:
+            done, _pending = await asyncio.wait({waiter}, timeout=timeout)
+            if not done and claim.abandon():
+                return UNAVAILABLE  # the wait limit, and the step had not started: not applied
+            if not done:
+                await waiter  # the step started: its commit (or its failure) answers at once
             return waiter.result()
-        except asyncio.CancelledError, concurrent.futures.CancelledError:
-            # the call's step was cancelled: an answer, never a dropped connection
-            return UNAVAILABLE
         except Exception as exc:
             logger.error("call action failed (%s)", type(exc).__name__)
             return UNAVAILABLE
+        finally:
+            claim.abandon()  # a route cancelled before the step started applies nothing
 
     def unregister(self, entry: _Entry) -> None:
         with self._lock:

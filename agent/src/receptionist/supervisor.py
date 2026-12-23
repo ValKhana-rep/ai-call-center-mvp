@@ -14,8 +14,10 @@ latest value wins, and the epoch never goes down.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
@@ -91,6 +93,62 @@ ARRIVAL_REPLY: dict[str, tuple[int, str]] = {
     "call_ended": (409, "call_ended"),
 }
 UNAVAILABLE: tuple[int, str] = (503, "unavailable")
+
+
+class StepClaim:
+    """The one atomic claim of a staff action (hold-capability.md section 7, "Timeout"). The route
+    creates it with an absolute monotonic deadline. The step takes it "started" under the call's
+    lock, directly before the consume and the state step. The route takes it "abandoned" when its
+    wait ends. The first one wins: a step that finds "abandoned", or the deadline past, applies
+    nothing; the route's 503 then means "not applied". The answer is set once, at the commit (or
+    with the refusal or failure that ends the step), and is read by the route on its own loop.
+    Thread-safe: the route and the call run on different event loops."""
+
+    def __init__(self, deadline: float = float("inf")) -> None:
+        self._guard = threading.Lock()
+        self._state = "open"
+        self._deadline = deadline
+        self.answer: concurrent.futures.Future[tuple[int, str | None]] = concurrent.futures.Future()
+
+    def start(self) -> bool:
+        """The step's claim: True only when the route has not abandoned it and the deadline is not
+        past. A claim the deadline has passed is abandoned here (nothing is applied)."""
+        with self._guard:
+            if self._state != "open":
+                return False
+            if time.monotonic() >= self._deadline:
+                self._state = "abandoned"
+                return False
+            self._state = "started"
+            return True
+
+    def abandon(self) -> bool:
+        """The route's claim: True only when the step has not started (the wait ended first)."""
+        with self._guard:
+            if self._state != "open":
+                return False
+            self._state = "abandoned"
+            return True
+
+    @property
+    def started(self) -> bool:
+        with self._guard:
+            return self._state == "started"
+
+    def outcome(self) -> tuple[int, str | None]:
+        """The settled answer, or UNAVAILABLE when nothing was settled."""
+        if self.answer.done() and not self.answer.cancelled():
+            return self.answer.result()
+        return UNAVAILABLE
+
+    def settle(self, reply: tuple[int, str | None]) -> None:
+        """The answer, set once: the first settle wins, and a settle after a cancelled route is a
+        no-op."""
+        try:
+            if not self.answer.done():
+                self.answer.set_result(reply)
+        except concurrent.futures.InvalidStateError:
+            pass
 
 
 class AISession(Protocol):
@@ -380,9 +438,15 @@ class CallSupervisor:
 
     # -- transitions ---------------------------------------------------------------------------
 
-    async def _dispatch(self, event: Event) -> Transition | Refused:
+    async def _dispatch(
+        self,
+        event: Event,
+        on_commit: Callable[[tuple[int, str | None]], None] | None = None,
+    ) -> Transition | Refused:
         before = self._machine.state
         result = self._machine.step(event)
+        if on_commit is not None:  # the commit: the answer is handed over before any effect runs
+            on_commit(_reply_of(result))
         if isinstance(result, Refused):
             self._ports.audit("event.refused")
             return result
@@ -874,15 +938,17 @@ class CallSupervisor:
         key: Secret,
         now: float,
         live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim | None = None,
     ) -> tuple[int, str | None]:
         """One staff call action, as the worker's route presents it (HC section 4).
 
         The arrival checks run first and synchronously (no await before the jti is reserved), so
-        two identical presentations cannot both pass them. The verified claims are then queued
-        through :meth:`capability_input`. Returns ``(status, code)``; ``code`` is None on success.
-        A refusal here changes nothing in the call."""
+        two identical presentations cannot both pass them. The verified claims then run as the
+        call's own step (:meth:`capability_input`), and this returns its answer. ``code`` is None
+        on success. A refusal here changes nothing in the call."""
+        claim = claim if claim is not None else StepClaim()
         if self._closed:  # the call has ended (shut down): E02 answers every capability first
-            return ARRIVAL_REPLY["call_ended"]
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
         try:
             claims = hc.verify(
                 token,
@@ -895,45 +961,87 @@ class CallSupervisor:
                 jti_store=self._jti,
             )
         except CapabilityRefused as refusal:
-            return ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE)
-        return await self.capability_input(claims, live_of=live_of)
+            return _answer(claim, ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE))
+        except Exception:  # an arrival failure is not applied; the route is answered now
+            return _answer(claim, UNAVAILABLE)
+        step = self._spawn(self.capability_input(claims, live_of=live_of, claim=claim))
+        try:
+            answer: tuple[int, str | None] = await step
+            return answer
+        except asyncio.CancelledError:
+            # aclose cancelled the step: its claim is settled (call_ended while it was queued, 503
+            # once it had started). A cancel of this caller itself still propagates.
+            task = asyncio.current_task()
+            if step.cancelled() and not (task is not None and task.cancelling()):
+                return claim.outcome()
+            raise
 
     async def capability_input(
         self,
         claims: Claims,
         *,
         live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim | None = None,
     ) -> tuple[int, str | None]:
         """The queued step of a verified capability, under the same lock as every transition: the
         consume-time recheck (HC section 4, checks 0-5), then the state table. The recheck reads the
         wall clock when the step runs, not when the request arrived. The input is stamped inside the
-        lock. A refused input that the table does not own leaves no state behind."""
-        async with self._lock:
-            if self._closed:  # shut down while this input waited: E02, and nothing else runs
-                return ARRIVAL_REPLY["call_ended"]
-            await self._advance_timers(self._ports.now_ms())
-            if self._closed:  # a shutdown landed during the advance: checked again, after it
-                return ARRIVAL_REPLY["call_ended"]
-            tag, epoch = "current", claims.epoch
-            try:
-                hc.consume(
-                    claims,
-                    now=self._wall(),
-                    live=self._live_binding(live_of),
-                    revoked_generations=frozenset(),
-                    revocation_instant=self._revoked_at,
-                    call_ended=self._machine.ended,
-                    jti_store=self._jti,
-                )
-            except CapabilityRefused as refusal:
-                if refusal.reason == "replayed":
-                    return ARRIVAL_REPLY["replayed"]
-                tag = CONSUME_CLAIMS.get(refusal.reason, "stale")
-            result = await self._dispatch(
-                self._event(f"cap.{claims.action}", epoch=epoch, claims=tag)
-            )
+        lock. A refused input that the table does not own leaves no state behind.
+
+        The claim (:class:`StepClaim`) is taken "started" after the timers and the closed checks,
+        directly before the consume and the state step, with no await between the claim and the
+        commit. The answer is handed over at the commit, before the effects run. Any exception
+        before the commit is not applied (503); after it, the answer stays as given."""
+        claim = claim if claim is not None else StepClaim()
+        try:
+            async with self._lock:
+                return await self._claimed_step(claims, live_of=live_of, claim=claim)
+        except BaseException as exc:
+            # Cancelled while it waited behind the lock (the shutdown): the call has ended, so the
+            # answer is call_ended. Any other exception, or a cancel after the start, is not
+            # applied (503). After the commit the settled answer stands (a no-op here).
+            queued = isinstance(exc, asyncio.CancelledError) and not claim.started
+            claim.settle(ARRIVAL_REPLY["call_ended"] if queued and self._closed else UNAVAILABLE)
+            raise
+
+    async def _claimed_step(
+        self,
+        claims: Claims,
+        *,
+        live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim,
+    ) -> tuple[int, str | None]:
+        """The step under the lock (see :meth:`capability_input`)."""
+        if self._closed:  # shut down while this input waited: E02, and nothing else runs
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
+        await self._advance_timers(self._ports.now_ms())
+        if self._closed:  # a shutdown landed during the advance: checked again, after it
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
+        if not claim.start():  # the route's wait ended first, or the deadline is past
             self._rearm()
-            return _reply_of(result)
+            return _answer(claim, UNAVAILABLE)
+        tag, epoch = "current", claims.epoch
+        try:
+            hc.consume(
+                claims,
+                now=self._wall(),
+                live=self._live_binding(live_of),
+                revoked_generations=frozenset(),
+                revocation_instant=self._revoked_at,
+                call_ended=self._machine.ended,
+                jti_store=self._jti,
+            )
+        except CapabilityRefused as refusal:
+            if refusal.reason == "replayed":
+                self._rearm()
+                return _answer(claim, ARRIVAL_REPLY["replayed"])
+            tag = CONSUME_CLAIMS.get(refusal.reason, "stale")
+        result = await self._dispatch(
+            self._event(f"cap.{claims.action}", epoch=epoch, claims=tag),
+            on_commit=claim.settle,
+        )
+        self._rearm()
+        return _reply_of(result)
 
     async def escalate(self, *, live: bool, recipients: int | None) -> Transition | Refused | None:
         """The AI asked for a person (ai.escalate); ``live`` and ``recipients`` come from the
@@ -1079,3 +1187,9 @@ def _reply_of(result: Transition | Refused | None) -> tuple[int, str | None]:
                 status, _, code = effect[len("worker.reply:") :].partition(" ")
                 return int(status), code or None
     return UNAVAILABLE
+
+
+def _answer(claim: StepClaim, reply: tuple[int, str | None]) -> tuple[int, str | None]:
+    """Settle the claim with a reply and return it (the step's own refusals and the arrival)."""
+    claim.settle(reply)
+    return reply

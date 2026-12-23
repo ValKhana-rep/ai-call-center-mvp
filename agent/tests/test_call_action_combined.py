@@ -96,6 +96,8 @@ async def test_f1_a_queued_staff_action_behind_the_ai_close_is_answered_within_t
 
 
 def test_f1_the_silence_window_is_below_the_route_wait() -> None:
-    """The worst lock wait for an AI session close (F1's silence window) must stay below the
-    route's wait, so a queued staff action is answered rather than timed out."""
+    """The usual lock wait for an AI session close (F1's silence window) stays below the route's
+    wait, so a queued staff action is usually answered rather than timed out. This is not a bound:
+    unpublish_track, LiveKit API calls (10 s per attempt) and ledger.settle can all take longer. A
+    wait that passes ends as "not applied" (the claim), so the 503 stays safe either way."""
     assert AI_SILENCE_AFTER_MS < CALL_ACTION_TIMEOUT * 1000

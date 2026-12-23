@@ -38,7 +38,7 @@ from receptionist.handoff_endpoint import (
     HandoffRouter,
 )
 from receptionist.secrets import Secret
-from receptionist.supervisor import CallSupervisor
+from receptionist.supervisor import UNAVAILABLE, CallSupervisor, StepClaim
 from tests.test_supervisor import CALL_KEY, GUEST, STAFF, FakePorts, _transferred, settle
 
 WALL = 1_000_000  # the wall clock of the tests, in whole seconds
@@ -346,7 +346,8 @@ async def test_h8_h19_a_token_issued_at_the_revocation_instant_is_refused() -> N
     later = call.token(action="hold", epoch=call.epoch(), iat=WALL + 1)
     # past the instant the table decides
     assert await call.cap(later) == (409, "action_not_allowed")
-    assert call.sup.machine.state == "returned_to_ai"
+    # the return to the AI starts its recovery session after the answer: ai_active once it runs
+    assert call.sup.machine.state == "ai_active"
 
 
 async def test_h9_a_stale_epoch_is_409_and_changes_nothing() -> None:
@@ -411,7 +412,8 @@ async def test_h15_a_revocation_while_queued_is_403_and_the_action_does_not_run(
             call.sup._event(cc.EVENT_CAP_RETURN_TO_AI, epoch=call.epoch(), claims="current")
         )
     assert await waiting == (403, "capability_mismatch")
-    assert call.sup.machine.state == "returned_to_ai"
+    # the return to the AI starts its recovery session after the answer: ai_active once it runs
+    assert call.sup.machine.state == "ai_active"
 
 
 async def test_h16_a_dropped_staff_connection_while_queued_is_403() -> None:
@@ -539,7 +541,9 @@ async def test_a_room_with_no_registered_call_is_403_and_a_pre_restart_token_too
     )
 
 
-async def test_a_step_that_outlives_the_timeout_is_503_and_is_never_applied_twice() -> None:
+async def test_a_step_that_outlives_the_timeout_is_503_and_is_never_applied() -> None:
+    """Round 3, item 1b: a 503 from the wait limit means not applied. The route abandons the claim
+    before the step starts, so the queued step applies nothing; the token stays used."""
     call = await _transferred_call()
     router = HandoffRouter()
     _register(router, call)
@@ -549,19 +553,22 @@ async def test_a_step_that_outlives_the_timeout_is_503_and_is_never_applied_twic
             503,
             "unavailable",
         )
-    await settle()  # the queued step may still apply, once
+    await settle()  # the queued step runs now and finds its claim abandoned
     assert await router.call_action(token, now=float(WALL), key=call.key, timeout=5) == (
         409,
         "capability_replayed",
     )
-    assert call.sup.machine.state == STAFF_HOLD
+    assert call.sup.machine.state == cc.STATE_TRANSFERRED
 
 
 async def test_an_exception_in_the_call_is_503_and_the_call_is_unchanged() -> None:
     call = await _transferred_call()
     router = HandoffRouter()
 
-    async def broken(token: str, now: float, key: Secret) -> tuple[int, str | None]:
+    async def broken(
+        token: str, now: float, key: Secret, claim: StepClaim
+    ) -> tuple[int, str | None]:
+        claim.settle(UNAVAILABLE)  # what the real step does when it fails before its commit
         raise RuntimeError("the call's step broke")
 
     router.register(_Stub(), room=CALL_KEY, capability=broken)  # type: ignore[arg-type]
@@ -827,7 +834,10 @@ async def test_p3_a_cancelled_step_is_503_and_the_connection_is_answered() -> No
     key = hc.key_from_bytes(raw)
     router = HandoffRouter()
 
-    async def cancelled(token: str, now: float, key: Secret) -> tuple[int, str | None]:
+    async def cancelled(
+        token: str, now: float, key: Secret, claim: StepClaim
+    ) -> tuple[int, str | None]:
+        claim.settle(UNAVAILABLE)  # what the real step does when it is cancelled before its commit
         raise asyncio.CancelledError()
 
     router.register(_Stub(), room=CALL_KEY, capability=cancelled)  # type: ignore[arg-type]
@@ -1084,4 +1094,3 @@ async def test_4_a_declared_oversize_body_is_refused_before_the_read() -> None:
         reply = await endpoint.handle(request)
     assert (reply.status, reply.body) == (413, b'{"error":"body_too_large"}')
     spy.assert_not_awaited()  # the route never reads up to 64 KB of a refused request
-
