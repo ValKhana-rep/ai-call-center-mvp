@@ -281,6 +281,10 @@ class CallSupervisor:
         self._grant_unsent = False
         # A microphone grant sent and not confirmed: no handoff completes meanwhile.
         self._grant_open = False
+        # A step that asked for a grant is still running: it is not settled until the step ends.
+        self._granting = False
+        # The connection each staff join notice was about, by (identity, sid).
+        self._joined_on: dict[tuple[str | None, str | None], int] = {}
         self._grant_confirmed: Callable[[], None] | None = None
         self._grant_withdraw: Callable[[], None] | None = None
         # Staff whose failed grant was never undone for certain (neither the revoke nor the
@@ -513,6 +517,17 @@ class CallSupervisor:
         on_commit: Callable[[tuple[int, str | None]], None] | None = None,
         adopt: Callable[[], None] | None = None,
     ) -> Transition | Refused:
+        try:
+            return await self._apply(event, on_commit, adopt)
+        finally:  # however the step ended: a grant of it is settled
+            self._granting = False
+
+    async def _apply(
+        self,
+        event: Event,
+        on_commit: Callable[[tuple[int, str | None]], None] | None,
+        adopt: Callable[[], None] | None,
+    ) -> Transition | Refused:
         before = self._machine.state
         at_ms = event.at_ms
         if not event.name.startswith(cc.TIMER_EVENT_PREFIX):
@@ -645,9 +660,10 @@ class CallSupervisor:
             self._unshown.discard(identity)
 
     def gate_release(self, release: Callable[[], None]) -> None:
-        """The handoff runtime's release of its hold on the AI: at once, unless somebody is not
-        shown to be silent; then only after that is shown."""
-        if not self._unshown:
+        """The handoff runtime's release of its hold on the AI: at once, unless a grant is not
+        settled (the microphone may be on without an answer) or somebody is not shown to be
+        silent; then only after both."""
+        if not self._unshown and not self._granting:
             release()
         elif not self._closed:
             self._spawn(self._release_when_shown(release))
@@ -656,9 +672,18 @@ class CallSupervisor:
         """The removals took time: everything is read again, with no wait before the release. A
         release that is not right any more is dropped; the hold limit and the rows that follow it
         still release the AI."""
-        if not await self._staff_shown_silent():
-            return
-        if self._closed or self._unshown or self._grant_open:
+        while True:
+            # A grant runs, and is settled, inside one step under the lock: confirmed, or failed
+            # (and the admission then withdrawn, which voids this release), or given up.
+            while self._granting:
+                async with self._lock:
+                    pass
+                await asyncio.sleep(0)  # a free lock does not yield: never block the loop
+            if not await self._staff_shown_silent():
+                return
+            if not self._granting:
+                break
+        if self._closed or self._unshown:
             return
         if self._machine.state in RELEASE_STATES:
             release()
@@ -708,9 +733,17 @@ class CallSupervisor:
                 self._shown_silent(self._identity_for(arg))
         elif head == "lk.grant_publish":
             # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
-            self._grant_open = True
+            self._grant_open = self._granting = True
+            identity = self._identity_for(cc.ROLE_STAFF)
+            sid = self._machine.ctx.staff.sid
+            connection = self._joined_on.get((identity, sid), self._connection(identity))
             # Never a second staff microphone: everybody else is shown to be silent first.
-            if not await self._staff_shown_silent(but=self._identity_for(cc.ROLE_STAFF)):
+            shown = await self._staff_shown_silent(but=identity)
+            if self._connection(identity) != connection:  # gone since the join, or while waiting
+                if self._machine.state not in STAFF_CALL_STATES:
+                    self._grant_failed = self._grant_unsent = True
+                raise Reconnected("the connection changed before the grant")
+            if not shown:
                 self._grant_failed = self._grant_unsent = True
                 raise FloorError("another staff member is not shown to be silent")
             try:
@@ -1170,7 +1203,13 @@ class CallSupervisor:
                 self._revoke()  # another person is admitted: the previous one's capabilities end
         return result
 
+    def _connection(self, identity: str | None) -> int:
+        connection = getattr(self._ports.floor, "connection", None)
+        return 0 if connection is None or identity is None else connection(identity)
+
     async def staff_joined(self, identity: str, sid: str) -> None:
+        # Noted before any wait: a grant made for this notice is for this connection only.
+        self._joined_on[(identity, sid)] = self._connection(identity)
         admitted = self._admitted_identity()
         if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).

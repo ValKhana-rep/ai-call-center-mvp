@@ -80,28 +80,40 @@ def _connection(h: Harness, state: int) -> None:
 
 @pytest.mark.parametrize("revoke", ["ok", "stall"])
 @pytest.mark.parametrize("fault", ["mute", "reconnect"])
+@pytest.mark.parametrize("when", ["before_the_grant", "during_the_grant"])
 async def test_the_hold_is_back_on_after_a_failed_admission_grant(
     server: SocketServer,
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
+    when: str,
     fault: str,
     revoke: str,
 ) -> None:
-    """The person is live and the AI held; a mute or a reconnect releases it during the tries;
-    the grant and the removal (and here the revoke) go unanswered."""
+    """The person is live and the AI held; a mute or a reconnect asks for a release, before the
+    grant (released at once) or during its tries (S5: it waits); then the grant and the removal
+    (and here the revoke) go unanswered."""
     async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, ses):
         server.plan["UpdateParticipant"] = ["ok", "stall", "stall", revoke]
         server.plan["RemoveParticipant"] = ["stall"]
+
+        def lose() -> None:
+            if fault == "mute":
+                _mic(h, STAFF_USER, muted=True)
+            else:
+                _connection(h, rtc.ConnectionState.CONN_RECONNECTING)
+
         h.room.join(STAFF_USER, live_mic())
-        joining = asyncio.ensure_future(call.sup.staff_joined(STAFF_USER, "s1"))
-        await until(lambda: True in grants(server) and hold.held)
-        if fault == "mute":
-            _mic(h, STAFF_USER, muted=True)
-        else:
-            _connection(h, rtc.ConnectionState.CONN_RECONNECTING)
-        await until(lambda: not hold.held)
-        await joining
+        if when == "before_the_grant":
+            await until(lambda: hold.held)
+            lose()
+            assert not hold.held
+        await call.sup.staff_joined(STAFF_USER, "s1")
+        if when == "during_the_grant":
+            await until(lambda: True in grants(server) and hold.held)
+            lose()
+            await h.settle()
+            assert hold.held
         await until(lambda: call.state == "initial_hold", 15)  # the grant follows the floor check
         assert hold.held and ses.on == {"input": False, "output": False}
         if fault == "mute":

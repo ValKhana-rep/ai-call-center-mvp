@@ -126,6 +126,10 @@ class LiveKitFloorPorts:
         self._sent.pop(identity, None)
         self._forgotten[identity] = self._forgotten.get(identity, 0) + 1
 
+    def connection(self, identity: str) -> int:
+        """Changes each time a connection of ``identity`` joins or leaves."""
+        return self._forgotten.get(identity, 0)
+
     def supersede(self, identity: str) -> int:
         """A newer step about ``identity`` begins: older late tries are cancelled. Returns the
         new step's number."""
