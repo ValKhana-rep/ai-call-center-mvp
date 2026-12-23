@@ -54,13 +54,17 @@ def parsed(text: str) -> dict[str, Any]:
     return data
 
 
+def _quiet(_text: str) -> None:
+    return None  # the line that a time limit speaks: not checked here
+
+
 def tools_for(
     site: CallbackSite,
     *,
     trusted: FrappeClient | None = None,
     sleep: Any = None,
     window: CallbackWindow | None = None,
-    say: Any = None,
+    say: Any = _quiet,
     message_budget_s: float = 8.0,
 ) -> ct.CallbackTools:
     transport = site.transport()

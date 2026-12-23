@@ -155,8 +155,11 @@ def test_a_number_inside_a_ticket_id_is_not_masked() -> None:
 def test_fifteen_equal_digits_are_masked_in_bounded_time() -> None:
     # S1-4c G2 stage 2c, polish 3: the run is built per held count, so a long run of equal digits
     # is no longer refused. It was MaskError before; this asserts the redaction instead.
+    # stage 2d, polish 11: the full count goes, a shorter run stays
     out = mask_text("five " * 15, held(None, "555555555555555"))
-    assert "[redacted:code]" in out
+    assert out.strip() == "[redacted:code]"
+    short = "five " * 14
+    assert mask_text(short.strip(), held(None, "555555555555555")) == short.strip()
 
 
 def test_masking_failure_raises_and_names_no_value() -> None:
