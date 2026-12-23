@@ -43,8 +43,6 @@ MAX_START_ATTEMPTS: Final = 3
 START_RETRY_S: Final = 1.0  # a pause before the next logical start attempt
 START_WAIT_S: Final = 3.0  # how long the end waits for a start still in flight
 COMPLETED_REASONS: Final = frozenset({"guest_hangup", "staff_hangup", "max_duration"})
-# The optional fields a policy refusal may drop (the ticket and the receiver).
-DROPPABLE_FIELDS: Final = ("ticket_id", "staff_user")
 DROP_AUDIT: Final = {"ticket_id": "call_log.ticket_dropped", "staff_user": "call_log.staff_dropped"}
 # The fields dropped in each fallback body, in order (S1-4c F1, item B): the full body first.
 FALLBACK_DROPS: Final[tuple[tuple[str, ...], ...]] = (
