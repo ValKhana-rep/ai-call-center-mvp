@@ -166,7 +166,9 @@ class CurrentSession:
 # S1-4c: the Frappe activation of a committed warm transfer (T10) and its clear (finalization).
 CALL_LIVE_METHOD: Final = "calls.set_call_live"
 # The T10 room-metadata epoch must be written within this window, or the call does not activate.
-METADATA_CONFIRM_MS: Final = 2_000
+# Long enough for the tries of one metadata write (supervisor.METADATA_TRIES, each limited by
+# the adapter): a shorter wait would give up while a retry can still succeed (B4).
+METADATA_CONFIRM_MS: Final = 11_000
 # The activation retries with the same key: the first pause, doubling up to the cap.
 ACTIVATION_RETRY_MS: Final = (FINALIZE_RETRY_FIRST_MS, FINALIZE_RETRY_MAX_MS)
 # S1-4c PR B: the AI promises a callback only when the callback record is confirmed in this time.

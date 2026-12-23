@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
+# A room-metadata write that failed or timed out is sent again: the transfer waits for it (B4).
+METADATA_TRIES = 3
+METADATA_RETRY_PAUSE_S = 0.5
 # The one row that accepts a recovery.ready and keeps its session (call-state.md, T62).
 ADOPT_ROW = "T62"
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
@@ -1359,14 +1362,22 @@ class CallSupervisor:
             self._meta_task = self._spawn(self._write_metadata())
 
     async def _write_metadata(self) -> None:
+        failed = 0
         while self._meta_latest is not None and self._meta_latest[0] > self._meta_written:
-            epoch, payload = self._meta_latest
+            epoch, payload = self._meta_latest  # always the newest: never an older one over it
             try:
                 await self._ports.write_metadata(payload)
             except Exception as exc:
                 logger.warning("room metadata not written (%s)", type(exc).__name__)
                 self._ports.audit("metadata.write_failed")
-                return
+                failed += 1
+                if failed >= METADATA_TRIES:
+                    return  # the next epoch writes again
+                await asyncio.sleep(METADATA_RETRY_PAUSE_S)
+                if self._closed:
+                    return
+                continue
+            failed = 0
             self._meta_written = epoch
             moved, self._meta_moved = self._meta_moved, asyncio.Event()
             moved.set()
