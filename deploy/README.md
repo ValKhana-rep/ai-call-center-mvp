@@ -603,7 +603,7 @@ Each step must pass before the next one starts. Run the Frappe and worker comman
    The `backend` service must list its existing mounts and `/run/secrets/acc_call_action_key`. If one is missing, stop.
    Set the site config key next. It holds the path inside the container, which is not a secret. Set it before the recreate, because gunicorn caches the site config for up to 60 seconds:
    `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file /run/secrets/acc_call_action_key`
-   Then recreate `backend`, and then `frontend`. nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated:
+   Then, with no call running (the worker uses Frappe during a call), recreate `backend`, and then `frontend`. nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated:
    `<dc.sh> up -d --no-deps --force-recreate backend`
    `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
    Check that `/login` and `/api/method/ping` answer 200 through the frontend, as in section 8, step 5. Do not go on until both do:
@@ -618,17 +618,17 @@ Each step must pass before the next one starts. Run the Frappe and worker comman
    Then check the Frappe side, still before the switch. The first command prints nothing and must exit 0: the backend's own user can read the key file. The second prints `set` and reads the key name only, not the value:
    `<dc.sh> exec -T backend test -r /run/secrets/acc_call_action_key`
    `<dc.sh> exec -T backend grep -q '"ai_call_center_call_action_key_file"' sites/<site>/site_config.json && echo set`
-   Set `SAME_ORIGIN_PATHS` in the HTTPS env file to the two external paths, each with status `405`:
-   `SAME_ORIGIN_PATHS=<WORKER_HANDOFF_PATH>/handoff/room-token|405,<WORKER_HANDOFF_PATH>/handoff/call-action|405`
+   `SAME_ORIGIN_PATHS` in the HTTPS env file must list both external paths, each with status `405`, next to its other entries:
+   `<WORKER_HANDOFF_PATH>/handoff/room-token|405,<WORKER_HANDOFF_PATH>/handoff/call-action|405`
    `check.sh` sends a GET to each path, and the worker answers 405 to a GET on both: the room-token route accepts only POST and OPTIONS, and the call-action route answers 405 to every method except POST. Then run the after-check in the runbook (section 6).
    Any other result stops the rollout. Do not continue to step 7.
 7. **Last: the switch.** In the Desk, open AI Settings and set the Check field `call_hold_recovery_enabled` to 1, then save. Nothing before this step may enable it.
 
 ### Turning off
 
-1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed: Frappe reads the flag on each request. A signed request stays valid for up to 60 seconds (the default). The panel keeps showing the buttons until the page is reloaded, and a press then answers with an error. That is expected.
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed: Frappe reads the flag on each request. A signed request stays valid for up to 60 seconds (the default). The panel does not read this flag: it still shows the buttons on a live call, and a press answers with an error. That is expected.
 2. Wait 60 seconds. Then, in the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values, and, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
-3. Remove the site config key (the value `None` deletes it): `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Then remove `-f <repo>/deploy/compose/compose.call-action.yaml` from `<dc.sh>`. Recreate `backend`, and then `frontend`:
+3. Remove the site config key (the value `None` deletes it): `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Then remove `-f <repo>/deploy/compose/compose.call-action.yaml` from `<dc.sh>`. With no call running, recreate `backend`, and then `frontend`:
    `<dc.sh> up -d --no-deps --force-recreate backend`
    `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
    Check `/login` and `/api/method/ping` as in operator step 3.
@@ -641,8 +641,8 @@ There is no overlap: a new key is never accepted next to the old one.
 
 1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed. Wait 60 seconds.
 2. Delete both files (Turning off, step 4), then make the two files again with the same command. Run these two steps back to back, with no recreate in between: a `backend` that starts with the overlay listed and no key file does not start.
-3. Recreate `backend`, then `frontend`, and check `/login` and `/api/method/ping` as in operator step 3:
+3. With no call running, recreate `backend`, then `frontend`, and check `/login` and `/api/method/ping` as in operator step 3:
    `<dc.sh> up -d --no-deps --force-recreate backend`
    `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
-   Then, with no call running, recreate the worker: `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d --force-recreate`. `--force-recreate` is required: the settings did not change, so a plain `up -d` leaves the worker running with the old key.
+   Then recreate the worker, still with no call running: `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d --force-recreate`. `--force-recreate` is required: the settings did not change, so a plain `up -d` leaves the worker running with the old key.
 4. Check as in operator step 6, then set `call_hold_recovery_enabled` to 1 last.
