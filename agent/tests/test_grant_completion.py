@@ -241,3 +241,33 @@ async def test_the_handoff_releases_no_hold_while_somebody_is_not_shown_silent(
         h.room.touch("track_muted")
         await until(lambda: h.holds[-1] is False)
     await call.close()
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_the_same_person_admitted_again_is_removed_again_if_they_mute_early(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    """Pins the fail-closed rule: still not shown silent, so their own mute removes them."""
+    call = Call(server)
+    async with _wired(call, site, credential, trusted_credential) as h:
+        server.plan["UpdateParticipant"] = ["ok", "stall"]
+        server.plan["RemoveParticipant"] = ["stall"]
+        await _staff_joins_and_speaks(call, h)
+        await until(lambda: "lk.remove_failed" in call.audits)
+        h.room.leave(STAFF_USER)
+        await h.settle()
+        server.plan["RemoveParticipant"] = ["ok"]
+        removals = server.methods().count("RemoveParticipant")
+        ticket = await h.escalate()
+        assert await h.handoff.present(await request_grant(site, ticket)) is not None
+        h.room.join(STAFF_USER, live_mic())
+        await h.settle()
+        assert server.methods().count("RemoveParticipant") == removals  # admission alone: none
+        h.room.participants[STAFF_USER].track_publications["TR_0"].muted = True
+        h.room.touch("track_muted")
+        await until(lambda: server.methods().count("RemoveParticipant") > removals)
+        assert STAFF_USER.encode() in server.requests[-1][1]
+    await call.close()

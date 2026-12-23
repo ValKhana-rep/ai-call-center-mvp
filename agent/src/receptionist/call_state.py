@@ -102,6 +102,8 @@ class Event:
     # When the step takes effect, read once by the caller: the timers the row arms count from it,
     # except max_call, which counts from at_ms. None, or earlier than at_ms: at_ms.
     effect_ms: int | None = None
+    # The worker put the person out itself (a failed grant): for the record only, no row reads it.
+    locked_out: bool = False
 
 
 @dataclass

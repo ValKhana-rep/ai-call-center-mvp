@@ -603,6 +603,7 @@ class CallSupervisor:
                 at_ms=self._machine.ctx.now,
                 sid=sid,
                 reason=cc.REASON_CLIENT_INITIATED,
+                locked_out=True,
             )
         )
 

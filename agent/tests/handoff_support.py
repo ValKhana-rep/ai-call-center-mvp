@@ -184,6 +184,7 @@ def release_grant(site: FakeSite, token: str) -> None:
 async def request_grant_despite_the_claim(site: FakeSite, ticket_id: str, user: str) -> str:
     """A grant the real server would not issue: a second person while another's is still pending.
     Only for tests of the worker's own guard behind the server's rule."""
+    # The real server refuses this: `handoff._live_grant_of_other_user`.
     pending = [g for g in site.grants.values() if g.status == "pending"]
     for grant in pending:
         grant.status = "revoked"

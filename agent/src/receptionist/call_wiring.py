@@ -936,7 +936,8 @@ class LifecycleEvents:
             waited = 0 if row == "T11" else at - self._esc_started.get(n, at)
             return {"n": n, "reason": unanswered_reason, "waited_ms": _clamp(waited, 0, MAX_MS)}
         if name == "staff.left":
-            how = "left" if event.reason == cc.REASON_CLIENT_INITIATED else "lost"
+            left = event.reason == cc.REASON_CLIENT_INITIATED and not event.locked_out
+            how = "left" if left else "lost"
             return {"how": how}
         if name == "recovery.failed":
             return {"attempts": _clamp(ctx.recovery_attempt, 0, MAX_COUNT)}
