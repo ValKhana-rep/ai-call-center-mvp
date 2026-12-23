@@ -34,9 +34,7 @@ def wire_room(presence: Any, supervisor: Any, ports: Any, guest: str, tasks: set
 
     presence.on("participant_connected", joined)
     presence.on("participant_disconnected", left)
-    presence.on(
-        "connection_state_changed", lambda state: supervisor.room_away(state != UP)
-    )
+    presence.on("connection_state_changed", lambda state: supervisor.room_away(state != UP))
     for participant in list(presence.remote_participants.values()):
         joined(participant)
 
@@ -110,7 +108,7 @@ class RealRoom:
             )
         )
 
-    def leave(self, identity: str, reason: int = UNKNOWN) -> None:
+    def leave(self, identity: str, reason: Any = UNKNOWN) -> None:
         """The tracks go first, then the participant (the Rust SDK's order)."""
         if self.room.remote_participants[identity].track_publications:
             self.unpublish(identity)
@@ -121,7 +119,7 @@ class RealRoom:
         )
         del self.people[identity]
 
-    def state(self, state: int) -> None:
+    def state(self, state: Any) -> None:
         self._send(connection_state_changed=room_pb2.ConnectionStateChanged(state=state))
         if state == DOWN:
             self._send(reconnecting=room_pb2.Reconnecting())

@@ -75,8 +75,7 @@ def _microphones(participant: Any) -> list[Any]:
     return [
         pub
         for pub in participant.track_publications.values()
-        if pub.kind == rtc.TrackKind.KIND_AUDIO
-        and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+        if pub.kind == rtc.TrackKind.KIND_AUDIO and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
     ]
 
 

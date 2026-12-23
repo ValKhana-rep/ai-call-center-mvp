@@ -331,7 +331,7 @@ async def test_a_reconnect_that_never_ends_ends_the_call_after_60_s(
 
 @pytest.mark.parametrize("how", ["connected", "call_ends", "aclose"])
 async def test_the_hard_end_is_cancelled(server: SocketServer, how: str) -> None:
-    call, real, clock, audits = await _away_call(server)
+    call, real, clock, _ = await _away_call(server)
     there = real.lose_everybody(direct=False)
     await until(lambda: clock.hard_ends())
     (task,) = call.sup._away

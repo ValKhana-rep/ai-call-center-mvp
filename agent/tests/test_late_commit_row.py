@@ -50,7 +50,7 @@ async def _late_commit() -> tuple[CallSupervisor, _Wired, list[tuple[str, Any]],
         silence=SilenceKeepalive(),
         transcript=None,
         call_log=None,
-        trusted=SimpleNamespace(call=call),  # type: ignore[arg-type]
+        trusted=SimpleNamespace(call=call),
         escalations=escalations,
     )
     ports.handlers = {name: effects[name] for name in FRAPPE}
