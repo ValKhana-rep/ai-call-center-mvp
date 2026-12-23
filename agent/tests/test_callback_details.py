@@ -75,7 +75,9 @@ def test_the_lines_are_pinned_word_for_word() -> None:
         "number so that they can call you. What name should I note?"
     )
     assert cd.LINE_2 == "Thank you. And the phone number, please?"
-    assert cd.LINE_3 == "I have {name}, and the number {digits}. Is that right?"
+    assert cd.LINE_3 == (
+        "I have {name}, and the number {digits}. Is that right? I can't change it once it's noted."
+    )
     assert cd.LINE_4 == "Of course. What should it be?"
     assert cd.LINE_5 == "Thank you, that is noted. The front desk team will call you back."
     assert cd.LINE_6 == (
@@ -91,9 +93,24 @@ def test_the_lines_are_pinned_word_for_word() -> None:
     )
 
 
+def test_line_9_and_the_message_lines_are_pinned() -> None:
+    assert cd.LINE_9 == (
+        "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
+        "needs correcting, but then I can't promise a call back. Shall I do that?"
+    )
+    assert cd.LINE_10 == "Thank you. I have left the team a message that the details need correcting."
+    assert cd.LINE_11 == (
+        "I'm sorry, I couldn't leave that message. Your request is still with the team, but I can't "
+        "promise a call back."
+    )
+
+
 def test_read_back_line_speaks_the_values_in_small_groups() -> None:
     text = cd.read_back_line(Secret(NAME), Secret(NUMBER_STORED))
-    assert text == "I have Grace Hopper, and the number +447 700 900 123. Is that right?"
+    assert text == (
+        "I have Grace Hopper, and the number +447 700 900 123. Is that right? "
+        "I can't change it once it's noted."
+    )
     assert "[" not in text
 
 
@@ -301,10 +318,91 @@ def test_a_save_after_a_saved_result_is_refused_not_repeated() -> None:
     c.begin_send()
     c.sent("committed")
     assert c.begin_send_refused() == "closed"
+    # The first correction after line 5 gets line 9 (once); no value is held and nothing is saved.
+    assert c.propose(name="Ada Lovelace").line == cd.LINE_9
     assert c.propose(name="Ada Lovelace").refused == "sent"
-    # After line 5 a correction gets no line at all: line 5 already promised the team's call.
     late = c.correction()
     assert late.line is None and late.refused == "sent"
+
+
+def test_the_correction_after_a_save_is_line_9_once_and_never_line_8() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    assert c.correction().line == cd.LINE_9
+    assert c.correction().line is None
+    assert c.result is cd.Result.SAVED
+
+
+def test_a_correction_after_a_refused_save_gets_no_line_9() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("policy_refused")
+    reply = c.correction()
+    assert reply.line is None and reply.refused == "sent"
+
+
+def test_the_message_needs_a_new_caller_turn_after_line_9() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    c.correction()  # line 9 is asked now
+    assert c.confirm_message().refused == "same_turn"
+    c.caller_turn_ended()
+    assert c.confirm_message().refused is None
+
+
+def test_no_message_without_line_9_or_after_a_save_that_was_not_committed() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    assert c.confirm_message().refused == "no_offer"
+    d = _confirmed()
+    d.begin_send()
+    d.sent("timeout")
+    d.caller_turn_ended()
+    assert d.confirm_message().refused == "closed"
+
+
+def test_the_message_is_sent_once_per_call_and_its_result_gives_line_10_or_11() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    c.correction()
+    c.caller_turn_ended()
+    assert c.confirm_message().refused is None
+    assert c.message_done(left=True).line == cd.LINE_10
+    assert c.message_done(left=True).promise is False
+    assert c.confirm_message().refused == "message_done"
+    assert c.propose(name="Ada Lovelace").refused == "sent"
+
+
+def test_a_message_that_could_not_be_left_gives_line_11_and_no_second_message() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    c.correction()
+    c.caller_turn_ended()
+    c.confirm_message()
+    reply = c.message_done(left=False)
+    assert reply.line == cd.LINE_11 and reply.promise is False
+    assert c.confirm_message().refused == "message_done"
+
+
+def test_message_done_needs_a_message_that_is_sending() -> None:
+    c = _confirmed()
+    c.begin_send()
+    c.sent("committed")
+    with pytest.raises(cd.CollectionError):
+        c.message_done(left=True)
+
+
+def test_a_refused_shape_says_which_value_is_not_usable() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    assert c.propose(name="1234").which == "name"
+    c.propose(name=NAME)
+    assert c.propose(number="123").which == "number"
 
 
 def test_begin_send_needs_a_confirmed_collection() -> None:
@@ -457,6 +555,7 @@ def test_replies_are_plain_data_and_hold_no_value() -> None:
         "ask_again": False,
         "retry": False,
         "refused": None,
+        "which": None,
     }
 
 
