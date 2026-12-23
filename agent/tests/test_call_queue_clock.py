@@ -1,0 +1,192 @@
+"""PR D round 4, B1: an input that waited keeps its arrival time, clamped to the machine's own now.
+
+A staff press is stamped when it gets the lock, so the machine's clock can move past a leave that
+arrived earlier; the leave is then refused as time_backwards and never sent again. Each test runs the
+real supervisor and state table; the lock is held by a holder task so the inputs queue behind it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from receptionist import call_contract as cc
+from receptionist.call_state import Refused, Transition
+from receptionist.supervisor import disconnect_reason
+from tests.test_call_action_route import _Call, _transferred_call
+from tests.test_supervisor import STAFF, settle
+
+SECOND_MS = 1_000
+LEAVES: dict[str, tuple[str, str, str, str]] = {
+    # name: (event, livekit reason, sid, the participant who leaves)
+    "staff_left": (cc.EVENT_STAFF_DISCONNECTED, "CLIENT_INITIATED", "s1", STAFF),
+    "staff_lost": (cc.EVENT_STAFF_DISCONNECTED, "CONNECTION_TIMEOUT", "s1", STAFF),
+    "guest_left": (cc.EVENT_GUEST_DISCONNECTED, "CLIENT_INITIATED", "g1", "guest"),
+}
+
+
+async def _hold(sup: Any, gate: asyncio.Event) -> None:
+    async with sup._lock:
+        await gate.wait()
+
+
+def _leave_event(call: _Call, leave: str) -> Any:
+    name, reason, sid, _who = LEAVES[leave]
+    return call.sup.event(name, sid=sid, reason=disconnect_reason(reason))
+
+
+async def _queued(call: _Call, press: str, leave: str) -> tuple[Any, Any, Any]:
+    """Queue ``press`` and then ``leave`` behind a held lock; the clock moves on before release."""
+    sup, ports = call.sup, call.ports
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    ahead = None
+    if press == "stale":  # an accepted hold queued ahead changes the epoch: the press is stale
+        ahead = asyncio.ensure_future(call.cap(call.token(action="hold", epoch=call.epoch())))
+        await settle()
+    token = call.token(action="hold", epoch=call.epoch())
+    pressed = asyncio.ensure_future(call.cap(token))
+    await settle()
+    if press == "refused":  # the connection is gone when the press takes effect
+        call.live_state["connected"] = False
+    queued_leave = asyncio.ensure_future(sup.submit(_leave_event(call, leave)))
+    await settle()
+    ports.now += 5 * SECOND_MS  # the lock is taken later than the leave arrived
+    gate.set()
+    await holder
+    if ahead is not None:
+        await ahead
+    return await pressed, await queued_leave, holder
+
+
+@pytest.mark.parametrize("press", ["accepted", "refused", "stale"])
+@pytest.mark.parametrize("leave", list(LEAVES))
+async def test_a_leave_queued_behind_a_press_is_applied_not_refused_as_time_backwards(
+    press: str, leave: str
+) -> None:
+    call = await _transferred_call()
+    answer, result, _holder = await _queued(call, press, leave)
+    expected = {
+        "accepted": (200, None),
+        "refused": (403, "capability_mismatch"),
+        "stale": (409, "stale_epoch"),
+    }[press]
+    assert answer == expected
+    assert isinstance(result, Transition), result  # applied, not refused
+    await settle()
+    if leave == "guest_left":
+        assert call.sup.machine.ended
+        assert call.ports.effects.count("frappe.end_session") == 1
+    else:
+        assert call.sup.machine.state == "ai_active"  # the staff part ends, the AI goes on
+    assert call.sup._timer is not None or call.sup.machine.next_deadline() is None
+    await call.sup.aclose()
+
+
+async def test_b_hang_up_then_a_staff_leave_queued_behind_it_ends_the_call_once() -> None:
+    """The brief's reconnect-with-slow-grant step is not modelled here (no grant port in the fake);
+    this keeps its end: a queued Hang up, then the staff leave behind it."""
+    call = await _transferred_call()
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(call.sup, gate))
+    await settle()
+    pressed = asyncio.ensure_future(call.cap(call.token(action="hang_up", epoch=call.epoch())))
+    await settle()
+    leave = asyncio.ensure_future(call.sup.submit(_leave_event(call, "staff_left")))
+    await settle()
+    call.ports.now += 5 * SECOND_MS
+    gate.set()
+    await holder
+    assert await pressed == (200, None)
+    result = await leave
+    assert not (isinstance(result, Refused) and result.reason == "time_backwards")
+    assert call.sup.machine.ended
+    assert call.ports.effects.count("frappe.end_session") == 1
+    await call.sup.aclose()
+
+
+async def test_c_a_guest_leave_queued_behind_recovery_ready_is_applied_and_ends_the_call() -> None:
+    """recovery.ready goes through the when= path (F1): it is re-stamped at the lock today."""
+    call = await _transferred_call()
+    sup, ports = call.sup, call.ports
+    start_gate = asyncio.Event()
+    original_start = ports.start_ai_session
+
+    async def held_start() -> Any:
+        await start_gate.wait()  # the recovery session start stays pending: the state stays
+        return await original_start()
+
+    ports.start_ai_session = held_start  # type: ignore[method-assign]
+    await sup.capability(cc.EVENT_CAP_RETURN_TO_AI, epoch=sup.machine.ctx.epoch)
+    await settle()
+    assert sup.machine.state == "returned_to_ai"
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    ready = asyncio.ensure_future(sup.submit(sup.event(cc.EVENT_RECOVERY_READY), when=lambda: True))
+    await settle()
+    ports.now += SECOND_MS
+    guest = asyncio.ensure_future(sup.submit(_leave_event(call, "guest_left")))
+    await settle()
+    ports.now += SECOND_MS
+    gate.set()
+    await holder
+    assert isinstance(await ready, Transition)
+    result = await guest
+    assert isinstance(result, Transition), result
+    assert sup.machine.ended
+    assert call.ports.effects.count("frappe.end_session") == 1
+    start_gate.set()
+    await sup.aclose()
+
+
+async def test_d_a_guest_leave_queued_behind_a_timer_pass_that_ran_a_later_timer() -> None:
+    call = await _transferred_call()
+    sup, ports = call.sup, call.ports
+    deadline = sup.machine.next_deadline()
+    assert deadline is not None
+    at = deadline[0]
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    timer_pass = asyncio.ensure_future(sup.submit(None))  # the pass runs due timers up to now
+    await settle()
+    guest = asyncio.ensure_future(sup.submit(_leave_event(call, "guest_left")))  # arrived earlier
+    await settle()
+    ports.now = at  # the pass is taken at the deadline of the timer it runs
+    gate.set()
+    await holder
+    await timer_pass
+    result = await guest
+    assert not (isinstance(result, Refused) and result.reason == "time_backwards")
+    assert sup.machine.ended  # the timer that ran first ended the call
+    assert sup._timer is None
+    await sup.aclose()
+
+
+async def test_guard_an_event_that_arrived_before_a_deadline_wins_over_the_timer() -> None:
+    """Rule 5: an event that arrives just before a deadline and is taken after it still wins. The
+    guest leave is judged at its arrival, so the timer is not yet due. Re-stamping every input at
+    the lock would run the timer first and the call would end by max_duration."""
+    call = await _transferred_call()
+    sup, ports = call.sup, call.ports
+    deadline = sup.machine.next_deadline()
+    assert deadline is not None
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    guest = asyncio.ensure_future(
+        sup.submit(_leave_event(call, "guest_left"))
+    )  # before the deadline
+    await settle()
+    ports.now = deadline[0] + SECOND_MS  # taken after the deadline
+    gate.set()
+    await holder
+    result = await guest
+    assert isinstance(result, Transition), result
+    assert sup.machine.ended
+    assert sup.machine.ctx.end_reason != "max_duration"  # the leave ended it, not the timer
+    await sup.aclose()
