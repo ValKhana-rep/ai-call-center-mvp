@@ -74,6 +74,14 @@ class StartRefused(Exception):
     """The session starter found, right before the SDK start, that it is no longer wanted."""
 
 
+# The states in which the handoff runtime's late release of its hold is still right. Elsewhere the
+# staff have the call, a recovery releases by its own row, or the call has ended.
+RELEASE_STATES = (
+    cc.STATE_AI_ACTIVE,
+    cc.STATE_ESCALATION_REQUESTED,
+    cc.STATE_INITIAL_HOLD,
+    cc.STATE_STAFF_ADMITTING,
+)
 # The admitted states: leaving them (or ending) revokes every capability of the call (HC section 5).
 STATE_STAFF_HOLD = "staff_hold"
 ADMITTED_STATES = (cc.STATE_TRANSFERRED, STATE_STAFF_HOLD)
@@ -269,6 +277,8 @@ class CallSupervisor:
         self._recovery_seq = 0
         # A microphone grant that failed: the staff leave the call after the step that asked.
         self._grant_failed = False
+        # ... and whether it failed before it was sent (somebody else not shown silent).
+        self._grant_unsent = False
         # A microphone grant sent and not confirmed: no handoff completes meanwhile.
         self._grant_open = False
         self._grant_confirmed: Callable[[], None] | None = None
@@ -565,10 +575,13 @@ class CallSupervisor:
         """The microphone grant failed. A request that was cut off may still have worked, so the
         microphone is revoked and the person removed. During an admission it is a failed admission
         (T45: back to the hold) and nothing was committed. After the handoff committed the guest
-        goes back to the AI at once (T54, T75): we locked the person out ourselves, so no grace
-        could bring them back. The server's record stays ``transferred``. A grant given up for a
+        goes back to the AI at once (T54): we locked the person out ourselves, so no grace could
+        bring them back. The committed completion stays (the call log and its summary); the
+        ticket's ``ai_handoff_status`` is cleared by T54's reset, as for every staff member who
+        leaves. A grant given up for a
         changed connection does not come here: nothing is revoked and the ordinary rows apply.
         Runs under the lock, as the next step after the one that asked for the grant."""
+        unsent, self._grant_unsent = self._grant_unsent, False
         identity = self._machine.ctx.staff.identity
         if identity is None or self._closed or self._machine.ended:
             return
@@ -577,6 +590,8 @@ class CallSupervisor:
         committed = self._machine.state in STAFF_CALL_STATES
         if not committed:
             self._call_hook(self._grant_withdraw)  # before any await: it completes nothing
+            # Locked out: a rejoin with the old token, should the removal fail, is not admitted.
+            self._admitted = None
         confirmed = False
         try:
             await self._floor.revoke(cc.ROLE_STAFF)
@@ -590,7 +605,8 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
-        if not confirmed:
+        # A person who was never granted anything has nothing to be shown silent about.
+        if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
         if self._closed or self._machine.ended:
             return
@@ -606,6 +622,7 @@ class CallSupervisor:
                 locked_out=True,
             )
         )
+        self._grant_open = False  # settled: the person is out, whatever the grant did
 
     async def _staff_shown_silent(self, but: str | None = None) -> bool:
         """Whether the AI may be heard again. Unknown is not silent: the room's list of tracks
@@ -636,7 +653,14 @@ class CallSupervisor:
             self._spawn(self._release_when_shown(release))
 
     async def _release_when_shown(self, release: Callable[[], None]) -> None:
-        if await self._staff_shown_silent():
+        """The removals took time: everything is read again, with no wait before the release. A
+        release that is not right any more is dropped; the hold limit and the rows that follow it
+        still release the AI."""
+        if not await self._staff_shown_silent():
+            return
+        if self._closed or self._unshown or self._grant_open:
+            return
+        if self._machine.state in RELEASE_STATES:
             release()
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
@@ -685,6 +709,10 @@ class CallSupervisor:
         elif head == "lk.grant_publish":
             # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
             self._grant_open = True
+            # Never a second staff microphone: everybody else is shown to be silent first.
+            if not await self._staff_shown_silent(but=self._identity_for(cc.ROLE_STAFF)):
+                self._grant_failed = self._grant_unsent = True
+                raise FloorError("another staff member is not shown to be silent")
             try:
                 await self._floor.restore(arg.partition(":")[0])
             except Reconnected:

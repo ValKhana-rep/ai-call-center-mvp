@@ -15,7 +15,7 @@ from livekit.protocol.room import RoomParticipantIdentity, UpdateParticipantRequ
 from receptionist import call_contract as cc
 from receptionist import room_adapter
 from receptionist.call_state import CallStateSettings
-from receptionist.floor import permission_for
+from receptionist.floor import Reconnected, permission_for
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.supervisor import CallSupervisor
 from tests.grant_support import GUEST, SHORT, STAFF, server, short_limits
@@ -126,7 +126,11 @@ async def test_a_late_answer_for_the_old_connection_is_not_remembered(
     old = asyncio.ensure_future(ports.floor.set_permission(STAFF, permission))
     await _until(lambda: server.requests)
     ports.floor.forget(STAFF)
-    await old
+    if publishing:  # a grant answered for a replaced connection is not confirmed (S3)
+        with pytest.raises(Reconnected):
+            await old
+    else:
+        await old
     await ports.floor.set_permission(STAFF, permission)
     assert _permissions(server) == [publishing, publishing]
     await ports.floor.set_permission(STAFF, permission)  # confirmed now: not sent again

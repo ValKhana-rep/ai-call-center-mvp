@@ -1,5 +1,5 @@
-"""B3: the handoff completes only on a confirmed grant; a committed one stays a transfer on the
-server and the guest goes back to the AI. The
+"""B3: the handoff completes only on a confirmed grant; after a committed one the guest goes
+back to the AI and the completion stays. The
 real ``HandoffRuntime`` and the real supervisor over the real ``LiveKitAPI`` on a local socket."""
 
 from __future__ import annotations
@@ -127,7 +127,8 @@ async def test_a_failed_grant_after_the_commit_gives_the_guest_back_to_the_ai_at
         assert call.log.index("ai.session_start") < call.log.index("ai.say")
         # The first line is the one of a colleague who left, not of one nobody could reach.
         assert call.sup.machine.ctx.recovery_reason == "staff_left"
-        # The server's record stays: transferred, once, to the same person.
+        # The completion stays committed, once, to the same person (the reset of T54, which
+        # clears the ticket's handoff status, is not run by this harness).
         assert site.transfers == 1 and h.handoff.completed_staff_user == STAFF_USER
         summary = h.call.runtime.evidence.summary("escalated", disconnected=True)
         assert "Handoff: transferred." in summary

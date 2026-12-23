@@ -167,6 +167,10 @@ class LiveKitFloorPorts:
                 if attempt == tries or not current:
                     raise
                 logger.warning("permission update not confirmed (%s)", type(exc).__name__)
+        if grant and self._forgotten.get(identity, 0) != connection:
+            # Answered, but for a connection that is gone: the one here now may have no
+            # microphone, so nothing is confirmed.
+            raise Reconnected("the connection changed during the grant")
         if self.is_current(identity, step) and self._forgotten.get(identity, 0) == connection:
             self._sent[identity] = permission
 
