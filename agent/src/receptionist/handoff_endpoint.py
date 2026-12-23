@@ -236,7 +236,7 @@ class HandoffEndpoint:
         if request.content_length is None or request.content_length <= BODY_MAX:
             try:
                 body = await asyncio.wait_for(request.read(), READ_TIMEOUT)
-            except TimeoutError, web.HTTPRequestEntityTooLarge, ConnectionError:
+            except Exception:  # a broken body (a bad Content-Encoding): refused, quietly
                 body = None
         return self._response(
             await self.process(
@@ -382,14 +382,19 @@ class HandoffRouter:
             coroutine.close()
             return UNAVAILABLE
         waiter = asyncio.wrap_future(future)
+        # The step keeps running after the wait: it is never cancelled here. Its arrival checks
+        # already reserved the jti, so a late step applies at most once and the same token is then
+        # refused as replayed. F1 may hold the call's lock for up to 3 s while an AI session closes;
+        # the wait (CALL_ACTION_TIMEOUT, 5 s) is longer than that, so the usual case is an answer.
         done, _pending = await asyncio.wait({waiter}, timeout=timeout)
         if not done:
-            return UNAVAILABLE  # the step keeps running: never cancelled, never applied twice
+            return UNAVAILABLE
         try:
             return waiter.result()
-        except BaseException as exc:
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.CancelledError, concurrent.futures.CancelledError:
+            # the call's step was cancelled: an answer, never a dropped connection
+            return UNAVAILABLE
+        except Exception as exc:
             logger.error("call action failed (%s)", type(exc).__name__)
             return UNAVAILABLE
 
@@ -656,6 +661,7 @@ class CallActionEndpoint:
         origin: str | None,
         content_type: str | None,
         body: bytes | None,
+        failure: tuple[int, str] | None = None,
     ) -> Reply:
         if method != "POST":
             return self._reply(405, "method_not_allowed")
@@ -667,6 +673,8 @@ class CallActionEndpoint:
             return self._reply(400, "query_not_allowed")
         if not self._json_type(content_type):
             return self._reply(415, "unsupported_media_type")
+        if failure is not None:
+            return self._reply(*failure)
         if body is None or len(body) > CALL_ACTION_BODY_MAX:
             return self._reply(413, "body_too_large")
         if origin != expected:
@@ -690,19 +698,27 @@ class CallActionEndpoint:
         return self._reply(status, code)
 
     async def handle(self, request: web.Request) -> Reply:
-        """The aiohttp request, read with the route's own size limit."""
+        """The aiohttp request, read with the route's own size limit. A read that fails has the
+        contract's code for what failed: too large (413), a slow read (503, worker side), or a
+        broken body, such as a bad Content-Encoding or a reset connection (400). No traceback."""
         body: bytes | None = None
+        failure: tuple[int, str] | None = None
         if request.method == "POST":
             try:
                 body = await asyncio.wait_for(request.read(), READ_TIMEOUT)
-            except TimeoutError, web.HTTPRequestEntityTooLarge, ConnectionError:
-                body = None
+            except web.HTTPRequestEntityTooLarge:
+                failure = (413, "body_too_large")
+            except TimeoutError:
+                failure = (503, "unavailable")
+            except Exception:  # a broken body: never a traceback, never a detail
+                failure = (400, "invalid_request")
         return await self.process(
             method=request.method,
             raw_path=request.raw_path,
             origin=request.headers.get("Origin"),
             content_type=request.headers.get("Content-Type"),
             body=body,
+            failure=failure,
         )
 
     async def handler(self, request: web.Request) -> web.Response:

@@ -195,7 +195,7 @@ async def test_b2_a_queued_staff_action_is_403_at_consume_when_the_connection_dr
         assert sup.machine.state == cc.STATE_TRANSFERRED
 
 
-# --- P1: the production wiring, one mutation at a time ---------------------------------------------
+# --- P1: the production wiring, one mutation at a time -----------------------------------------
 
 
 async def test_p1_the_completed_admission_is_kept_after_the_transfer(
@@ -320,7 +320,9 @@ def test_p1_the_worker_start_loads_the_capability_key_into_the_settings(
     path.chmod(0o600)
     captured: dict[str, Any] = {}
     monkeypatch.setattr(
-        agent, "start_worker_listener", lambda settings, guest=None: captured.setdefault("s", settings)
+        agent,
+        "start_worker_listener",
+        lambda settings, guest=None: captured.setdefault("s", settings),
     )
     env = {
         "HANDOFF_ENDPOINT_ENABLED": "true",

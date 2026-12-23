@@ -515,6 +515,24 @@ def _livekit_signing_keys(secret: str) -> list[bytes]:
     return keys
 
 
+def effective_hmac_key(key: bytes) -> bytes:
+    """The HMAC key of ``key`` (see :func:`_hmac_effective_key`), for comparisons outside this
+    module: two byte strings with the same effective key are the same key to HMAC."""
+    return _hmac_effective_key(key)
+
+
+def call_action_forbidden_forms(env: Mapping[str, str]) -> tuple[bytes, ...]:
+    """Every byte string the admission key and the LiveKit secret may sign with (their text and,
+    when it decodes, their base64url-decoded form). A secret that is not set adds nothing. The
+    capability key must not be the same HMAC key as any of them (hold-capability.md section 3)."""
+    forms: list[bytes] = []
+    for name in ("ACC_CALL_ADMISSION_KEY", "LIVEKIT_API_SECRET"):
+        text = env.get(name, "").strip()
+        if text:
+            forms.extend(_livekit_signing_keys(text))
+    return tuple(forms)
+
+
 def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
     """``None`` unless ``GUEST_TOKEN_ENABLED=true``. When enabled, everything is required or
     validated, and the handoff listener must be enabled too. Messages name variables only."""

@@ -322,6 +322,8 @@ class CallSupervisor:
         is false the input is dropped (nothing changes); when it is true the input is stamped then,
         so an input processed in between cannot make it late (``time_backwards``)."""
         async with self._lock:
+            if self._closed:  # shut down: no input changes the call or starts anything
+                return None
             if when is not None:
                 if not when():
                     return None
@@ -352,6 +354,8 @@ class CallSupervisor:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._closed:  # no timer is armed after the shutdown
+            return
         nxt = self._machine.next_deadline()
         if nxt is None:
             return
@@ -445,7 +449,8 @@ class CallSupervisor:
         if head == "ai.session_close":
             await self._close_ai_session()
         elif head == "ai.session_start":
-            self._spawn(self._start_recovery_session())
+            if not self._closed:  # nothing starts a session after the shutdown
+                self._spawn(self._start_recovery_session())
         elif head == "floor.verify_silent":
             self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
@@ -876,6 +881,8 @@ class CallSupervisor:
         two identical presentations cannot both pass them. The verified claims are then queued
         through :meth:`capability_input`. Returns ``(status, code)``; ``code`` is None on success.
         A refusal here changes nothing in the call."""
+        if self._closed:  # the call has ended (shut down): E02 answers every capability first
+            return ARRIVAL_REPLY["call_ended"]
         try:
             claims = hc.verify(
                 token,
@@ -902,6 +909,8 @@ class CallSupervisor:
         wall clock when the step runs, not when the request arrived. The input is stamped inside the
         lock. A refused input that the table does not own leaves no state behind."""
         async with self._lock:
+            if self._closed:  # shut down while this input waited: E02, and nothing else runs
+                return ARRIVAL_REPLY["call_ended"]
             await self._advance_timers(self._ports.now_ms())
             tag, epoch = "current", claims.epoch
             try:
@@ -943,6 +952,9 @@ class CallSupervisor:
         if self._closed:
             return
         self._closed = True
+        # A shutdown is an end for every capability: a call that did not go through `ended` still
+        # revokes what was issued before this second (hold-capability.md section 5).
+        self._revoke()
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None

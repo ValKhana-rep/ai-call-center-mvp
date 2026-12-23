@@ -13,7 +13,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import secrets
 import zlib
 from collections.abc import Callable, Mapping
@@ -26,10 +25,10 @@ from aiohttp.streams import StreamReader
 from aiohttp.test_utils import make_mocked_request
 
 from receptionist import call_contract as cc
+from receptionist import handoff_endpoint
 from receptionist import hold_capability as hc
 from receptionist.call_state import CallStateSettings
 from receptionist.config import HandoffSettings, load_handoff_settings
-from receptionist import handoff_endpoint
 from receptionist.handoff_endpoint import (
     CALL_ACTION_BODY_MAX,
     CALL_ACTION_ROUTE,
@@ -61,6 +60,15 @@ NO_STORE = "no-store"
 def _raw_key() -> bytes:
     """A capability key made at run time (never a literal)."""
     return secrets.token_urlsafe(32).encode()
+
+
+def _random_bytes(count: int) -> bytes:
+    """Random key bytes with no ASCII whitespace at either end: the capability key is normalised
+    (stripped) as the issuer strips it, so such an edge would make the key a different one."""
+    while True:
+        raw = secrets.token_bytes(count)
+        if raw.strip() == raw:
+            return raw
 
 
 def _mint(
@@ -775,7 +783,7 @@ def test_a_key_equal_to_the_admission_key_or_the_livekit_secret_is_refused(
     assert livekit not in caplog.text
 
 
-# --- fix round 1: P2-P6 (transport, cancellation, encodings, key file) and B3 (key forms) ----------
+# --- fix round 1: P2-P6 (transport, cancellation, encodings, key file), B3 (key forms) ---------
 
 
 def _broken_request(exc: BaseException | None = None, *, pending: bool = False) -> Any:
@@ -788,7 +796,11 @@ def _broken_request(exc: BaseException | None = None, *, pending: bool = False) 
     elif not pending:
         stream.feed_eof()
     return make_mocked_request(
-        "POST", CALL_ACTION_ROUTE, headers=headers, payload=stream, client_max_size=CALL_ACTION_BODY_MAX
+        "POST",
+        CALL_ACTION_ROUTE,
+        headers=headers,
+        payload=stream,
+        client_max_size=CALL_ACTION_BODY_MAX,
     )
 
 
@@ -903,10 +915,8 @@ def _capability_file(form: str, adm_raw: bytes, adm_text: str, lk_text: str) -> 
         "livekit-decoded",
     ],
 )
-def test_b3_a_key_file_in_any_form_of_either_secret_is_refused(
-    tmp_path: Any, form: str
-) -> None:
-    adm_raw = secrets.token_bytes(32)
+def test_b3_a_key_file_in_any_form_of_either_secret_is_refused(tmp_path: Any, form: str) -> None:
+    adm_raw = _random_bytes(32)
     adm_text = _b64url(adm_raw)
     lk_text = secrets.token_urlsafe(32)
     path = tmp_path / "call-action.key"
@@ -924,12 +934,19 @@ def test_b3_a_capability_equal_to_the_digest_of_a_long_admission_key_is_refused(
     tmp_path: Any,
 ) -> None:
     """A key longer than the HMAC block is hashed first: its digest is the same HMAC key."""
-    adm_raw = secrets.token_bytes(80)
+    adm_raw = _random_bytes(80)
+    while hashlib.sha256(adm_raw).digest().strip() != hashlib.sha256(adm_raw).digest():
+        adm_raw = _random_bytes(80)  # the digest is the capability key: no edge whitespace
     adm_text = _b64url(adm_raw)
     path = tmp_path / "call-action.key"
     path.write_bytes(hashlib.sha256(adm_raw).digest())
     path.chmod(0o600)
-    assert hc.load_call_action_key({"ACC_CALL_ACTION_KEY_FILE": str(path), "ACC_CALL_ADMISSION_KEY": adm_text}) is None
+    assert (
+        hc.load_call_action_key(
+            {"ACC_CALL_ACTION_KEY_FILE": str(path), "ACC_CALL_ADMISSION_KEY": adm_text}
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -944,7 +961,7 @@ def test_b3_a_capability_equal_to_the_digest_of_a_long_admission_key_is_refused(
 def test_b3_a_secret_that_is_not_set_is_not_compared(
     tmp_path: Any, set_secret: str, file_form: str, refused: bool
 ) -> None:
-    adm_raw = secrets.token_bytes(32)
+    adm_raw = _random_bytes(32)
     adm_text = _b64url(adm_raw)
     lk_text = secrets.token_urlsafe(32)
     path = tmp_path / "call-action.key"

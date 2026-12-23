@@ -691,7 +691,10 @@ class HandoffRuntime:
         session_id = self._runtime.session_id
         if admission is None or session_id is None:
             return None
-        present = self._staff_in_room(admission.staff_user)
+        # The participant list is a cache while the worker's own connection is reconnecting or down
+        # (see _room_connected): a person listed then is not present for a capability.
+        connected = self._room is not None and self._room_connected()
+        present = connected and self._staff_in_room(admission.staff_user)
         return CapabilityAdmission(
             session_id=session_id,
             ticket=admission.ticket_id,
