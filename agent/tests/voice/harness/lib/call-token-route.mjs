@@ -73,7 +73,13 @@ export function installTokenRoute(page, { expectedHost, log, onCapture = null })
     used = true;
     try {
       const postData = injectAdmission(request.postData() ?? "", adm);
-      const resp = await route.fetch({ postData });
+      const resp = await route.fetch({ postData, maxRedirects: 0 });
+      // A redirect is never followed with the admission: the page is not handed a 3xx to follow either.
+      if (resp.status() >= 300 && resp.status() < 400) {
+        await route.abort("blockedbyclient");
+        finish({ ok: false, error: "call-token refused: redirect" });
+        return;
+      }
       const text = await resp.text();
       const parsed = parseTokenReply(resp.status(), text, expectedHost);
       // The call key is bound before the page receives the token, so no worker record can arrive unbound.

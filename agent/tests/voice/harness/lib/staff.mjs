@@ -17,7 +17,10 @@ export async function openStaffContext({ browser, deskOrigin, user, password, in
   await context.grantPermissions(["microphone"], { origin: deskOrigin });
   for (const script of initScripts) await context.addInitScript({ content: script });
   await applyPolicy(context);
-  const login = await context.request.post(`${deskOrigin}/api/method/login`, { form: { usr: user, pwd: password } });
+  // A redirect is not followed: the login body is sent once, to this origin only, and a 3xx answer is refused below.
+  const login = await context.request.post(`${deskOrigin}/api/method/login`, {
+    form: { usr: user, pwd: password }, maxRedirects: 0,
+  });
   const ok = login.status() === 200; // the body is never read or logged
   log.event("staff_login", { ok });
   if (!ok) {
