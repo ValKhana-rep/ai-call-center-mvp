@@ -227,7 +227,7 @@ async def test_a_submit_that_raises_closes_the_pending_session(sdk: Sdk) -> None
             raise RuntimeError("MARKER-step")
         return real(event)
 
-    call.sup.machine.step = step  # type: ignore[method-assign]
+    call.sup.machine.step = step  # type: ignore[method-assign,assignment]
     sdk.start_gate.set()
     old = sdk.started[1]
     await _until(lambda: old.closed)
@@ -243,7 +243,7 @@ async def test_a_ready_the_machine_refuses_closes_the_session(sdk: Sdk) -> None:
             return Refused("no_row")
         return real(event)
 
-    call.sup.machine.step = step  # type: ignore[method-assign]
+    call.sup.machine.step = step  # type: ignore[method-assign,assignment]
     sdk.start_gate.set()
     old = sdk.started[1]
     await _until(lambda: old.closed)
@@ -309,7 +309,7 @@ async def test_a_bind_step_that_raises_does_not_lose_the_started_session(sdk: Sd
     def broken(_session: Any) -> None:
         raise RuntimeError("MARKER-bind")
 
-    call.starter._on_started = broken  # type: ignore[attr-defined]
+    call.starter._on_started = broken
     sdk.start_gate.set()
     adopted = await retry_adopted(call, sdk)
     assert adopted is sdk.started[1]

@@ -546,7 +546,7 @@ async def test_a_booking_committed_while_a_real_agent_session_closes_gets_the_ma
         )
         session: AgentSession[None] = AgentSession(llm=FakeLLM(fake_responses=[script]))
         await session.start(agent)
-        run = session.run(user_input="book it")  # the model calls the tool
+        run: Any = session.run(user_input="book it")  # the model calls the tool
         await asyncio.wait_for(sent.wait(), 5)
         ms = ModelSession(session, lambda usage, token=None: None, agent=agent)
         closing = asyncio.ensure_future(ms.aclose())

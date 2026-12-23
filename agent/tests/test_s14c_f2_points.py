@@ -12,12 +12,12 @@ from livekit.agents import Agent
 
 from receptionist import model_session
 from receptionist.booking import BookingRecord
-from receptionist.caller_channel import AdoptedAgent
+from receptionist.caller_channel import RPC_STATE, AdoptedAgent
 from receptionist.config import ApiCredential
 from receptionist.model_session import ModelSessionFactory, worst_booking_record
 from tests.booking_support import OWN_APPOINTMENT, OWN_VERSION
 from tests.contract_fake import FakeSite
-from tests.test_caller_channel import CALLER, RPC_STATE, SLOT_1400, SLOT_1500
+from tests.test_caller_channel import CALLER, SLOT_1500
 from tests.test_s14c_f2_caller_after_recovery import (
     FakeAgentSession,
     Rig,

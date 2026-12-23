@@ -401,9 +401,7 @@ async def _staff_segment(holder: Wired, n: int) -> Any:
     assert sup.machine.state == cc.STATE_TRANSFERRED and sup.ai_session is None
     await sup.staff_left("staff-1", f"s{n}", "CLIENT_INITIATED")
     await _until(
-        lambda: (
-            sup.machine.state == cc.STATE_AI_ACTIVE and sup.ai_session not in (None, previous)
-        )
+        lambda: sup.machine.state == cc.STATE_AI_ACTIVE and sup.ai_session not in (None, previous)
     )
     return sup.ai_session
 
