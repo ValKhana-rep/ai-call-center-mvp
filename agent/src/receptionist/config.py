@@ -155,6 +155,11 @@ class HandoffSettings:
     staff_origins: tuple[str, ...]
     livekit_api_key: Secret
     livekit_api_secret: Secret
+    # The staff call-action route (S1-4c PR D): the Desk's one exact origin (None when missing or
+    # invalid: the route then answers unavailable) and the capability key, read at worker start by
+    # the entrypoint (None when missing or unusable: the route answers unavailable).
+    call_action_origin: str | None = None
+    call_action_key: Secret | None = None
 
     def __repr__(self) -> str:
         return (
@@ -315,7 +320,13 @@ def voice_info(voice: VoiceSettings, llm: LlmSettings) -> VoiceInfo:
 
 def _staff_origin(value: str) -> str:
     """An exact browser origin (``scheme://host[:port]``): no wildcard, path, query or fragment."""
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:  # e.g. an unclosed IPv6 bracket: a config error, never a crash
+        raise ConfigError(
+            "HANDOFF_STAFF_ORIGINS entries must each be one exact origin such as "
+            "http://127.0.0.1:5173"
+        ) from None
     if (
         parts.scheme not in ("http", "https")
         or not parts.hostname
@@ -334,6 +345,19 @@ def _staff_origin(value: str) -> str:
     except ValueError:
         raise ConfigError("HANDOFF_STAFF_ORIGINS has an invalid port") from None
     return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _call_action_origin(env: Mapping[str, str]) -> str | None:
+    """``ACC_CALL_ACTION_ORIGIN``: exactly one origin, the Desk's, and no default. Missing or
+    invalid
+    is ``None``; the route then answers 503 and never allows any origin."""
+    value = env.get("ACC_CALL_ACTION_ORIGIN", "").strip()
+    if not value:
+        return None
+    try:
+        return _staff_origin(value)
+    except ConfigError:
+        return None
 
 
 def _staff_origins(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -385,6 +409,7 @@ def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
         staff_origins=_staff_origins(env),
         livekit_api_key=Secret(_required(env, "LIVEKIT_API_KEY")),
         livekit_api_secret=Secret(_required(env, "LIVEKIT_API_SECRET")),
+        call_action_origin=_call_action_origin(env),
     )
 
 
@@ -494,6 +519,35 @@ def _livekit_signing_keys(secret: str) -> list[bytes]:
     with contextlib.suppress(ValueError):
         keys.append(admission_key_bytes(secret, minimum=1))
     return keys
+
+
+def effective_hmac_key(key: bytes) -> bytes:
+    """The HMAC key of ``key`` (see :func:`_hmac_effective_key`), for comparisons outside this
+    module: two byte strings with the same effective key are the same key to HMAC."""
+    return _hmac_effective_key(key)
+
+
+def secret_forms(text: str) -> tuple[bytes, ...]:
+    """Every byte string a secret may sign with: its text, with and without base64url padding, and
+    its decoded bytes (the padding is not significant, so both texts name the same secret)."""
+    bare = text.rstrip("=")
+    padded = bare + "=" * (-len(bare) % 4)
+    forms: list[bytes] = [text.encode("utf-8"), bare.encode("utf-8"), padded.encode("utf-8")]
+    with contextlib.suppress(ValueError):
+        forms.append(admission_key_bytes(bare, minimum=1))
+    return tuple(dict.fromkeys(forms))
+
+
+def call_action_forbidden_forms(env: Mapping[str, str]) -> tuple[bytes, ...]:
+    """Every byte string the admission key and the LiveKit secret may sign with (see
+    :func:`secret_forms`). A secret that is not set adds nothing. The capability key must not be
+    the same HMAC key as any of them (hold-capability.md section 3)."""
+    forms: list[bytes] = []
+    for name in ("ACC_CALL_ADMISSION_KEY", "LIVEKIT_API_SECRET"):
+        text = env.get(name, "").strip()
+        if text:
+            forms.extend(secret_forms(text))
+    return tuple(forms)
 
 
 def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:

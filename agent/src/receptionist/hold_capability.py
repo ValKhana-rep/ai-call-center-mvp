@@ -1,12 +1,13 @@
 """Hold capability verifier (W8c, S1-6): pure, no Frappe import, stdlib and PyJWT only.
 
 Frappe issues a one-use HS256 token (``ai_call_center.hold_capability``) for a hold, resume,
-return-to-AI or hang-up action. The worker calls :func:`verify` inside the per-call lock, then
-applies the transition and writes the metadata epoch in the same critical section
-(call-state.md, S1-4).
-Nothing here reads the clock, the environment or a store: ``now``, the live call state, the revoked
-generations, the call's revocation instant and the ``jti`` store are injected, so the checks are
-deterministic under a fake clock.
+return-to-AI or hang-up action. The worker runs :func:`verify` on the call's own loop when the
+request arrives (synchronously, before any await, so the ``jti`` reservation is atomic). It does
+not hold the supervisor's lock there. The queued step runs :func:`consume` under that lock, in the
+same critical section as the transition and the metadata epoch (``supervisor.capability_input``).
+Nothing here reads the clock or a store: ``now``, the live call state, the revoked generations, the
+call's revocation instant and the ``jti`` store are injected, so the checks are deterministic under
+a fake clock. The one file read is :func:`read_call_action_key`, once at worker start.
 
 Contract facts this module enforces (``docs/receptionist/contracts/hold-capability.md``,
 ``tokens.md``):
@@ -32,8 +33,10 @@ Contract facts this module enforces (``docs/receptionist/contracts/hold-capabili
   check, at arrival and at consume time.
 * The ``jti`` store is part of the call's state. Every consume of one call must use the same store,
   or a store pinned to that call; otherwise a capability could be replayed through a second store.
-  The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
-  ledger. :class:`MemoryJtiStore` is for tests and single-process use.
+  The worker uses one :class:`MemoryJtiStore` per call (S1-4c PR D): a restart ends every call,
+  and one worker process serves every call, so no store outlives its call and none is shared with
+  another call. The S1-3 SQLite ledger is not used for this (it exists only with
+  ``GUEST_LEDGER_PATH``).
 
 Refusals raise :class:`CapabilityRefused` with a fixed reason code. The token, the key and the claim
 values never appear in an exception, ``repr`` or log line.
@@ -42,10 +45,13 @@ values never appear in an exception, ``repr`` or log line.
 from __future__ import annotations
 
 import hmac
+import logging
+import os
 import re
+import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -54,7 +60,10 @@ from typing import Any, Final, Protocol, runtime_checkable
 # Do not add it there without a lock refresh. tests/test_hold_capability.py asserts this import.
 import jwt
 
+from receptionist.config import call_action_forbidden_forms, effective_hmac_key
 from receptionist.secrets import Secret
+
+logger = logging.getLogger(__name__)
 
 # --- contract constants: must equal ai_call_center/hold_capability_contract.py (parity test) ------
 
@@ -139,9 +148,9 @@ def normalise_key(raw: bytes) -> bytes:
 def key_from_bytes(raw: bytes) -> Secret:
     """The worker key loader: the key file's raw bytes, normalised as the issuer normalises them.
 
-    The S1-4 loader reads the file as bytes and passes them here. The normalised bytes are carried
-    in a ``Secret`` through latin-1, a lossless byte-to-character map, so no text decoding touches
-    the key.
+    :func:`read_call_action_key` reads the file as bytes and passes them here. The normalised
+    bytes are carried in a ``Secret`` through latin-1, a lossless byte-to-character map, so no text
+    decoding touches the key.
     A key shorter than :data:`MIN_KEY_BYTES` after normalising is refused as ``key_unavailable``."""
     material = normalise_key(raw)
     if len(material) < MIN_KEY_BYTES:
@@ -227,8 +236,8 @@ class JtiStore(Protocol):
     and may be dropped after that; :func:`verify` refuses a token past ``exp`` plus the leeway as
     expired before it reaches the store, so no replay window opens.
 
-    The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared
-    between the arrivals and consumes of a call lets a replay through."""
+    The worker uses one :class:`MemoryJtiStore` per call (S1-4c PR D; hold-capability.md section 7).
+    A store that is not shared between the arrivals and consumes of a call lets a replay through."""
 
     def reserve(self, jti: str, exp: float) -> bool:
         """Record ``jti`` as used by one capability. ``False`` if it was recorded before."""
@@ -241,7 +250,8 @@ class JtiStore(Protocol):
 
 
 class MemoryJtiStore:
-    """Per-process one-use store for tests and single-process use.
+    """An in-memory one-use store. The worker creates one per call; a restart ends every call, so
+    nothing outlives the process that recorded it.
 
     Entries are dropped once they are older than ``exp`` plus :data:`JTI_RETENTION_S`."""
 
@@ -294,6 +304,8 @@ def _key_bytes(key: Secret) -> bytes:
 
 
 def _decode(token: str, key: bytes) -> dict[str, Any]:
+    if not token.isascii():  # a lone surrogate or any non-ASCII text is no compact JWT
+        raise _refuse("malformed")
     try:
         payload = jwt.decode(
             token,
@@ -343,6 +355,105 @@ def _same(a: str, b: str | None) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def _window(payload: dict[str, Any], now: float) -> tuple[int, int]:
+    """The time checks of arrival (401): not yet valid, expired by more than the leeway, TTL."""
+    iat = int(payload["iat"])
+    nbf = int(payload["nbf"])
+    exp = int(payload["exp"])
+    if iat > now + LEEWAY_S or nbf > now + LEEWAY_S:
+        raise _refuse("not_yet_valid")
+    if now > exp + LEEWAY_S:
+        raise _refuse("expired")
+    if exp - iat <= 0 or exp - iat > TTL_MAX_S:
+        raise _refuse("ttl_too_long")
+    return iat, exp
+
+
+def _action(payload: dict[str, Any]) -> str:
+    action = str(payload["action"])
+    # A name outside the contract enum is a malformed token, not a table decision.
+    if action not in ACTIONS:
+        raise _refuse("malformed")
+    return action
+
+
+def verified_room(token: str, key: Secret, *, now: float | None = None) -> str:
+    """The room a correctly signed capability names, for routing before the call is known.
+
+    Checks only what the signature and the claim shape decide (401): the key, the algorithm, the
+    audience and issuer, the claim set, ``kid`` and the action enum. Without ``now`` nothing else is
+    checked, so an ended call still answers its own refusal (E02). With ``now`` the time checks of
+    :func:`verify` run as well, for a token that names no registered call. The room is taken from
+    the verified claims only, never from anything else in the request."""
+    if not isinstance(token, str) or not token:
+        raise _refuse("malformed")
+    payload = _decode(token, _key_bytes(key))
+    _check_types(payload)
+    if payload["kid"] != KID:
+        raise _refuse("malformed")
+    _action(payload)
+    if now is not None:
+        _window(payload, now)
+    return str(payload["room"])
+
+
+@dataclass(frozen=True)
+class CapabilityAdmission:
+    """The admission a capability must match, as the call reports it right now: the AI session,
+    the ticket, the admitted staff user and the identity currently in the room (None if absent),
+    and the grant (``claim_gen``). The worker fills the room and the epoch from the call itself."""
+
+    session_id: str
+    ticket: str
+    staff_user: str
+    staff_identity: str | None
+    generation: str
+
+
+def read_call_action_key(path: str, *, forbidden: Iterable[bytes]) -> Secret:
+    """Read the capability key file once: its bytes, normalised as the issuer normalises them.
+
+    Raises :class:`CapabilityRefused` (``key_unavailable``) when the file cannot be read, when it is
+    readable by group or other (its mode must have no group or other bits: hold-capability.md
+    section 3 says 600), when the key is shorter than :data:`MIN_KEY_BYTES`, or when it is the same
+    HMAC key as any ``forbidden`` form (compared by effective key, so zero padding and a key longer
+    than the block, hashed first, are the same key). The comparison is constant time. The message
+    never carries the path or the key."""
+    try:
+        with open(path, "rb") as handle:
+            if os.fstat(handle.fileno()).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+                raise _refuse("key_unavailable")
+            raw = handle.read()
+    except OSError:
+        raise _refuse("key_unavailable") from None
+    key = key_from_bytes(raw)
+    effective = effective_hmac_key(_key_bytes(key))
+    for other in forbidden:
+        # the admission and LiveKit forms are used as they are; only the capability is normalised
+        if hmac.compare_digest(effective, effective_hmac_key(other)):
+            raise _refuse("key_unavailable")
+    return key
+
+
+def load_call_action_key(env: Mapping[str, str]) -> Secret | None:
+    """The worker's capability key at start, from ``ACC_CALL_ACTION_KEY_FILE``. ``None`` (and one
+    log line naming the variable and the reason only) when it is missing or unusable. A missing key
+    never stops the worker: the route then answers 503 and the call runs without staff actions."""
+    path = env.get(KEY_FILE_ENV, "").strip()
+    if not path:
+        logger.error("%s is not set: the call-action route answers unavailable", KEY_FILE_ENV)
+        return None
+    try:
+        return read_call_action_key(path, forbidden=call_action_forbidden_forms(env))
+    except CapabilityRefused as refusal:
+        logger.error(
+            "%s is not usable (%s): the call-action route answers unavailable",
+            KEY_FILE_ENV,
+            refusal.reason,
+        )
+        return None
+
+
 def verify(
     token: str,
     *,
@@ -366,9 +477,11 @@ def verify(
 
     ``revocation_instant`` is the call's current revocation instant (hold-capability.md section 5),
     or ``None`` when the call has never been revoked. A token with ``iat`` at or before it is
-    refused as ``revoked``. The worker supplies it from its call state; S1-4 wires it.
+    refused as ``revoked``. The supervisor supplies it from its call state.
 
-    Call inside the same per-call lock that applies the transition and writes the metadata epoch."""
+    The worker calls this on the call's loop at arrival, without the supervisor's lock: the checks
+    read state that a transition changes only synchronously, so no await separates them from the
+    ``jti`` reservation. The binding is checked again, under the lock, in :func:`consume`."""
     if not isinstance(token, str) or not token:
         raise _refuse("malformed")
     payload = _decode(token, _key_bytes(key))
@@ -378,20 +491,8 @@ def verify(
         raise _refuse("malformed")
     if call_ended:
         raise _refuse("call_ended")
-    iat = int(payload["iat"])
-    nbf = int(payload["nbf"])
-    exp = int(payload["exp"])
-    if iat > now + LEEWAY_S or nbf > now + LEEWAY_S:
-        raise _refuse("not_yet_valid")
-    if now > exp + LEEWAY_S:
-        raise _refuse("expired")
-    if exp - iat <= 0 or exp - iat > TTL_MAX_S:
-        raise _refuse("ttl_too_long")
-
-    action = str(payload["action"])
-    # A name outside the contract enum is a malformed token, not a table decision.
-    if action not in ACTIONS:
-        raise _refuse("malformed")
+    iat, exp = _window(payload, now)
+    action = _action(payload)
 
     if payload["aud"] != AUDIENCE:  # already enforced by PyJWT; kept explicit for the reader
         raise _refuse("wrong_audience")

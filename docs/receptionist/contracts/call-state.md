@@ -58,6 +58,23 @@ The 15-minute production maximum is not exercised by the 6-10-minute campaign ca
 
 Every input is one event. The supervisor processes inputs one at a time (a single serial queue per call); an input that arrives while another is being processed waits. Timers are inputs too (`timer.<name>`), fired from the worker's monotonic clock; a timer that fires while another input is queued or running waits in the queue like any input, so it can be consumed after an input that cancelled it. `timer.floor_verify` therefore carries the stamp of its check and is discarded when stale (G11).
 
+**Which time judges an input.** An input is ordered and judged by the time it **arrived**, never earlier than the machine's own time; a timer input by its exact deadline. A timer pass is an input too: it runs the timers due at the time the pass was made, not at the time it reached the head of the queue. The machine's time never goes back.
+
+**Which time a timer counts from.** A step also has one **effect** time: when the queue takes it, read once, never earlier than the time that judges it. Arrival and effect differ only when the step waited (or a timer ran late).
+
+| Timer | Counts from |
+|---|---|
+| `connect_timeout` | the start of the call (the machine's creation); no row arms it |
+| `max_call` | **arrival** of `call.connected` (also `connected_at`): no wait lengthens a call past its reservation |
+| `transition_line`, `invite_renotify`, `initial_hold_max` | effect |
+| `staff_hold_soft`, `staff_hold_hard` | effect; the hard limit stays capped at `connected_at + max_call_ms - recovery_reserve_ms`, so a hold that took effect after that instant expires at once |
+| `staff_grace`, `guest_grace` | effect |
+| `floor_verify` | effect |
+| `recovery_start` | effect |
+| `end_flush`, `finalize_window` | effect |
+
+So a timer row run late arms its own timers from the effect, and one late pass cannot run through a chain of them.
+
 | Event | Source | Payload |
 |---|---|---|
 | `call.connected` | supervisor: guest present and first model session started | `sid` (guest connection) |
@@ -250,7 +267,7 @@ Rows are tried in order; the first row whose state, event and guard match wins. 
 | C12 | any but ended | `guest.reconnected` |  | (same) | (same) | - / guest_grace |  | `guest.reconnected` |
 | C13 | any but ended | `timer.guest_grace` |  | ended (guest_lost, by system) | none | end_flush, finalize_window / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | C15 | ai_active, escalation_requested, initial_hold, staff_admitting, ai_recovery, returned_to_ai | `session.lost` |  | ended (provider_error, by system) | none | end_flush, finalize_window / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
-| C14 | any but ended | `timer.max_call` (not sent by the worker: the S2-7 guard's stops `max-duration`, `max-turns`, `spend-ceiling`, `context-breach` and `usage-missing` arrive as `spend.stop`, row C16, with the same end and no goodbye line) |  | ended (max_duration, by system) | none | end_flush, finalize_window / * | `ai.say_if_floor:max_duration`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
+| C14 | any but ended | `timer.max_call` (the state machine's own timer: T01 arms `max_call` with the call's reserved length, and the supervisor's timer raises it when that runs out; the S2-7 guard's stops `max-duration`, `max-turns`, `spend-ceiling`, `context-breach` and `usage-missing` do not use this row: they arrive as `spend.stop`, row C16, with the same end). No goodbye is spoken on this row: `ai.say_if_floor:max_duration` runs with the floor `none`, so LineSpeaker skips it |  | ended (max_duration, by system) | none | end_flush, finalize_window / * | `ai.say_if_floor:max_duration`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | C16 | any but ended | `spend.stop` |  | ended (max_duration, by system) | none | end_flush, finalize_window / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | E01 | ended | `timer.end_flush` | not_finalized | (same) | (same) |  | `lk.remove_participants:non_agent` |  |
 | E06 | ended | `timer.end_flush` | finalized | (same) | (same) |  | `lk.remove_participants:non_agent`, `lk.delete_room`, `job.shutdown` |  |

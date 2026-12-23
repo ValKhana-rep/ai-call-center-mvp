@@ -57,21 +57,26 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import os
 import re
 import socket
 import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from aiohttp import web
 
+from receptionist import hold_capability as hc
 from receptionist.config import HandoffSettings
 from receptionist.guest_contract import GUEST_BODY_MAX
 from receptionist.handoff import HandoffRuntime, Rank, RoomGrant
+from receptionist.hold_capability import CapabilityRefused
+from receptionist.secrets import Secret
+from receptionist.supervisor import ARRIVAL_REPLY, UNAVAILABLE, StepClaim
 
 logger = logging.getLogger("receptionist.handoff.endpoint")
 
@@ -95,6 +100,22 @@ MAX_PROBES: Final = 3  # backend validations one request may cause, however many
 PROBE_TIMEOUT: Final = 10.0  # one call's validation; a stalled call never blocks the others
 ROUTE_DEADLINE: Final = 10.0  # the whole of one request's routing, however many calls it tries
 START_TIMEOUT: Final = 5.0
+
+# The staff call-action route (S1-4c PR D, hold-capability.md section 4): POST /handoff/call-action
+# with body {"capability": "<jwt>"}. It exists only on the listener that HANDOFF_ENDPOINT_ENABLED
+# starts. Its body is exactly {} on success or {"error": "<code>"} (the enum of
+# call-token.error.schema.json); nothing else is ever echoed.
+CALL_ACTION_ROUTE: Final = "/handoff/call-action"
+CALL_ACTION_BODY_MAX: Final = 4096  # bytes
+CALL_ACTION_TIMEOUT: Final = (
+    5.0  # the wait for the call's answer; a step that starts after it applies nothing
+)
+# The longest the route waits for the answer once the step has started. From the claim to the
+# commit the step has no await, so a live call answers within milliseconds; this limit is only for
+# a call whose loop stopped after the claim. It is short, but well above any scheduling delay.
+CLAIM_SETTLE_LIMIT: Final = 2.0
+CALL_ACTION_KEYS: Final = frozenset({"capability"})
+NO_STORE_HEADERS: Final = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 class GuestRoutes(Protocol):
@@ -221,7 +242,7 @@ class HandoffEndpoint:
         if request.content_length is None or request.content_length <= BODY_MAX:
             try:
                 body = await asyncio.wait_for(request.read(), READ_TIMEOUT)
-            except TimeoutError, web.HTTPRequestEntityTooLarge, ConnectionError:
+            except Exception:  # a broken body (a bad Content-Encoding): refused, quietly
                 body = None
         return self._response(
             await self.process(
@@ -236,9 +257,15 @@ class HandoffEndpoint:
         # The shared app takes the larger body limit; the handoff route keeps its own 1 KB check
         # (process), so a large guest body never widens a handoff request.
         limit = max(BODY_MAX, GUEST_BODY_MAX) if self._guest is not None else BODY_MAX
+        router = self._handoff if isinstance(self._handoff, HandoffRouter) else None
+        if router is not None:  # the route's own limit: the largest of the routes on this app
+            limit = max(limit, CALL_ACTION_BODY_MAX)
         app = web.Application(client_max_size=limit)
         app.router.add_post(ROUTE, self._post)
         app.router.add_options(ROUTE, self._options)
+        if router is not None:
+            calls = CallActionEndpoint(router, self._settings)
+            app.router.add_route("*", CALL_ACTION_ROUTE, calls.handler)
         if self._guest is not None:
             self._guest.add_routes(app)
         return app
@@ -286,10 +313,17 @@ class HandoffEndpoint:
 # --- one listener for every call of this worker process -------------------------------------------
 
 
+# One call's staff action: verify a capability for this call and queue it into the call's
+# supervisor. Runs on the call's own loop with the refusal-free arguments (token, wall now, key).
+CallAction = Callable[[str, float, Secret, StepClaim], Coroutine[Any, Any, tuple[int, str | None]]]
+
+
 @dataclass(eq=False)
 class _Entry:
     runtime: HandoffRuntime
     loop: asyncio.AbstractEventLoop
+    room: str | None = None
+    capability: CallAction | None = None
 
 
 class HandoffRouter:
@@ -310,11 +344,73 @@ class HandoffRouter:
         self._clock = clock
         self._recent: deque[float] = deque()
 
-    def register(self, runtime: HandoffRuntime) -> _Entry:
-        entry = _Entry(runtime, asyncio.get_running_loop())
+    def register(
+        self,
+        runtime: HandoffRuntime,
+        *,
+        room: str | None = None,
+        capability: CallAction | None = None,
+    ) -> _Entry:
+        entry = _Entry(runtime, asyncio.get_running_loop(), room, capability)
         with self._lock:
             self._entries.append(entry)
         return entry
+
+    def _entry_for_room(self, room: str) -> _Entry | None:
+        with self._lock:
+            return next((e for e in self._entries if e.room == room), None)
+
+    async def call_action(
+        self, token: str, *, now: float, key: Secret, timeout: float
+    ) -> tuple[int, str | None]:
+        """Route one staff capability to the call its VERIFIED room names (the room comes from the
+        signed claims only), then verify and queue it on that call's own loop. Returns
+        ``(status, code)``; ``code`` is None on success. Never raises.
+
+        The route and the call's step share one :class:`StepClaim` with an absolute deadline. When
+        the wait ends first, the route takes the claim "abandoned" and answers 503: the step then
+        applies nothing and the token stays used (a 503 from the wait limit always means "not
+        applied"). When the step has already started, the answer comes at its commit, which is
+        before its effects, so the route answers 200 for an applied action.
+
+        There is no firm bound on how long the call takes to reach its commit: unpublish_track has
+        no limit of its own, LiveKit API calls take up to 10 s per attempt, and ledger.settle waits
+        up to 2 s and then SQLite. That is why the claim exists; the wait limit is not a bound."""
+        try:
+            room = hc.verified_room(token, key)
+        except CapabilityRefused as refusal:
+            return ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE)
+        entry = self._entry_for_room(room)
+        if entry is None or entry.capability is None:
+            try:  # a token for no registered call: its time checks still answer first
+                hc.verified_room(token, key, now=now)
+            except CapabilityRefused as refusal:
+                return ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE)
+            return 403, "capability_mismatch"
+        claim = StepClaim(time.monotonic() + timeout)
+        coroutine = entry.capability(token, now, key, claim)
+        try:
+            asyncio.run_coroutine_threadsafe(coroutine, entry.loop)
+        except RuntimeError:  # the call's loop has closed: the call has ended its own loop
+            coroutine.close()
+            return UNAVAILABLE
+        waiter = asyncio.wrap_future(claim.answer)
+        try:
+            done, _pending = await asyncio.wait({waiter}, timeout=timeout)
+            if not done and claim.abandon():
+                return UNAVAILABLE  # the wait limit, and the step had not started: not applied
+            if not done:  # the step started: its commit (or its failure) answers at once
+                done, _pending = await asyncio.wait({waiter}, timeout=CLAIM_SETTLE_LIMIT)
+                if not done:  # the call's loop stopped after the claim: no answer, no details
+                    waiter.cancel()
+                    logger.error("call action unanswered after its claim")
+                    return UNAVAILABLE
+            return waiter.result()
+        except Exception as exc:
+            logger.error("call action failed (%s)", type(exc).__name__)
+            return UNAVAILABLE
+        finally:
+            claim.abandon()  # a route cancelled before the step started applies nothing
 
     def unregister(self, entry: _Entry) -> None:
         with self._lock:
@@ -532,6 +628,128 @@ class _Budget:
             return True
 
 
+class CallActionEndpoint:
+    """The staff call-action route: transport checks, then the router
+    (:meth:`HandoffRouter.call_action`).
+
+    Transport refusals are checked in the order of call-token-api.md (method, query, content type,
+    size, origin, body shape). Every reply is constant: ``{}`` or ``{"error": code}``, with
+    ``Cache-Control: no-store`` and no CORS header (the Desk is same-origin through the HTTPS
+    front).
+    An origin or key that is missing or invalid answers 503 for every request, never "allow all".
+    The route makes no Frappe call. It refuses to answer from any process other than the one that
+    built it (a forked worker would hold no call registry): 503."""
+
+    def __init__(
+        self,
+        router: HandoffRouter,
+        settings: HandoffSettings,
+        *,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        self._router = router
+        self._settings = settings
+        self._now = now
+        self._pid = os.getpid()
+
+    @staticmethod
+    def _reply(status: int, code: str | None = None) -> Reply:
+        if code is None:
+            body = b"{}"
+        else:
+            body = json.dumps({"error": code}, separators=(",", ":")).encode()
+        return Reply(status, body, None, dict(NO_STORE_HEADERS))
+
+    @staticmethod
+    def _json_type(content_type: str | None) -> bool:
+        parts = [part.strip().lower() for part in (content_type or "").split(";")]
+        if not parts or parts[0] != JSON_TYPE:
+            return False
+        return all(part.replace(" ", "") == "charset=utf-8" for part in parts[1:] if part)
+
+    async def process(
+        self,
+        *,
+        method: str,
+        raw_path: str,
+        origin: str | None,
+        content_type: str | None,
+        body: bytes | None,
+        failure: tuple[int, str] | None = None,
+    ) -> Reply:
+        if method != "POST":
+            return self._reply(405, "method_not_allowed")
+        expected = self._settings.call_action_origin
+        key = self._settings.call_action_key
+        if expected is None or key is None or os.getpid() != self._pid:
+            return self._reply(503, "unavailable")
+        if "?" in raw_path:
+            return self._reply(400, "query_not_allowed")
+        if not self._json_type(content_type):
+            return self._reply(415, "unsupported_media_type")
+        if failure is not None:
+            return self._reply(*failure)
+        if body is None or len(body) > CALL_ACTION_BODY_MAX:
+            return self._reply(413, "body_too_large")
+        if origin != expected:
+            return self._reply(403, "origin_refused")
+        try:
+            data = json.loads(body)
+        except ValueError, RecursionError:
+            return self._reply(400, "invalid_request")
+        if not isinstance(data, dict) or set(data) != CALL_ACTION_KEYS:
+            return self._reply(400, "invalid_request")
+        token = data["capability"]
+        if not isinstance(token, str) or not token:
+            return self._reply(400, "invalid_request")
+        try:
+            status, code = await self._router.call_action(
+                token, now=self._now(), key=key, timeout=CALL_ACTION_TIMEOUT
+            )
+        except Exception as exc:  # never an error page, never a detail: one constant refusal
+            logger.error("call action unavailable (%s)", type(exc).__name__)
+            return self._reply(503, "unavailable")
+        return self._reply(status, code)
+
+    async def handle(self, request: web.Request) -> Reply:
+        """The aiohttp request, read with the route's own size limit. A read that fails has the
+        contract's code for what failed: too large (413), a slow read (503, worker side), or a
+        broken body, such as a bad Content-Encoding or a reset connection (400). No traceback."""
+        body: bytes | None = None
+        failure: tuple[int, str] | None = None
+        declared = request.content_length
+        if request.method == "POST" and declared is not None and declared > CALL_ACTION_BODY_MAX:
+            # A declared body over the route's limit is refused before any read. A chunked body
+            # has no declared length: it stays bounded by the shared limit and READ_TIMEOUT.
+            failure = (413, "body_too_large")
+        elif request.method == "POST":
+            try:
+                body = await asyncio.wait_for(request.read(), READ_TIMEOUT)
+            except web.HTTPRequestEntityTooLarge:
+                failure = (413, "body_too_large")
+            except TimeoutError:
+                failure = (503, "unavailable")
+            except Exception:  # a broken body: never a traceback, never a detail
+                failure = (400, "invalid_request")
+        return await self.process(
+            method=request.method,
+            raw_path=request.raw_path,
+            origin=request.headers.get("Origin"),
+            content_type=request.headers.get("Content-Type"),
+            body=body,
+            failure=failure,
+        )
+
+    async def handler(self, request: web.Request) -> web.Response:
+        reply = await self.handle(request)
+        return web.Response(
+            status=reply.status,
+            body=reply.body,
+            content_type=JSON_TYPE,
+            headers=reply.extra,
+        )
+
+
 class HandoffRegistration:
     """One call's seat on the shared listener. :meth:`aclose` withdraws it (idempotent)."""
 
@@ -658,6 +876,8 @@ async def acquire_handoff_endpoint(
     settings: HandoffSettings,
     *,
     closed: Callable[[], bool] = lambda: False,
+    room: str | None = None,
+    capability: CallAction | None = None,
 ) -> HandoffRegistration | None:
     """Register ``runtime`` on this process's shared listener, starting it for the first call.
 
@@ -702,7 +922,8 @@ async def acquire_handoff_endpoint(
         with _hosts_lock:  # register under the lock `release` takes: a closing host is never joined
             if _hosts.get(key) is host and not host.closing:
                 if not closed():
-                    return HandoffRegistration(host, host.router.register(runtime))
+                    entry = host.router.register(runtime, room=room, capability=capability)
+                    return HandoffRegistration(host, entry)
                 abandoned = True
         if abandoned:  # the call ended meanwhile: close the listener if nobody else uses it
             await host.release(None)

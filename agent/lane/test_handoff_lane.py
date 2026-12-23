@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import secrets
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -23,9 +26,11 @@ from typing import Any, cast
 import httpx2
 from tests.call_log_stub import NoCallLog
 
+from receptionist import hold_capability as hc
 from receptionist import tools
 from receptionist.call_wiring import CurrentSession, EscalationMap, build_effects
 from receptionist.config import ApiCredential
+from receptionist.hold_capability import LiveBinding
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.secrets import Secret
 
@@ -43,6 +48,7 @@ from .test_ah04_lane import (
 STAFF = "staff_agent"
 JOIN_VIEW = "/api/method/ai_call_center.api.call_panel.join_view"
 REQUEST_GRANT = "/api/method/ai_call_center.api.handoff.request_grant"
+ISSUE_CAPABILITY = "/api/method/ai_call_center.api.call_panel.issue_capability"
 SET_LIVE = "calls.set_call_live"
 SET_HEAD = "frappe.call_live_set"
 CLEAR_HEAD = "frappe.call_live_clear"
@@ -62,6 +68,9 @@ REQUIRED_CHECKS = (
     "ticket.transferred",
     "clear.committed",
     "late_on.escalation_closed",
+    "capability.issued",
+    "capability.verified",
+    "capability.replayed",
 )
 
 
@@ -112,6 +121,11 @@ class _Staff:
     async def request_grant(self, ticket: str, call_key: str, n: int) -> dict[str, Any]:
         body = {"ticket_id": ticket, "call_key": call_key, "n": n}
         response = await self._http.post(REQUEST_GRANT, json=body, headers=self._headers())
+        return _envelope(response)
+
+    async def issue_capability(self, ticket: str, action: str, epoch: int) -> dict[str, Any]:
+        body = {"ticket_id": ticket, "action": action, "epoch": epoch}
+        response = await self._http.post(ISSUE_CAPABILITY, json=body, headers=self._headers())
         return _envelope(response)
 
 
@@ -180,7 +194,9 @@ def _worker_effects(
 async def _run(
     ledger: HandoffLedger, frappe_url: str, creds: dict[str, ApiCredential], staff: ApiCredential
 ) -> None:
-    ref = f"lane-handoff-{uuid.uuid4().hex[:12]}"
+    # The call key is the LiveKit room name, in the contract form acc-call-<ulid> (tokens.md 1).
+    # A made-up room of that form; the site signs only that form (call_panel.issue_capability).
+    ref = "acc-call-" + uuid.uuid4().hex[:26]
     inner = httpx2.AsyncHTTPTransport()
     try:
         async with httpx2.AsyncClient(
@@ -268,6 +284,51 @@ async def _run(
                     "ticket.transferred",
                     len(rows) == 1 and rows[0].get("ai_handoff_status") == "transferred",
                 )
+
+                # 4b. S1-4c PR D: a staff capability on the real site. The lane makes a key at run
+                # time and writes it to the file the site reads for capabilities; the site issues a
+                # hold; the worker's verifier accepts it once and refuses its second use.
+                key_path = os.environ.get("ACC_LANE_CALL_ACTION_KEY_FILE", "")
+                if not key_path:
+                    raise LaneEnvError("the capability key file path is not set")
+                Path(key_path).write_bytes(secrets.token_urlsafe(32).encode())
+                os.chmod(key_path, 0o600)  # a key file is mode 600 (hold-capability.md section 3)
+                issued = await staff_http.issue_capability(ticket, "hold", EPOCH)
+                capability = str(_data(issued).get("capability") or "")
+                ledger.check(
+                    "capability.issued", issued.get("http_status") == 200 and bool(capability)
+                )
+                if capability:
+                    lane_key = hc.read_call_action_key(key_path, forbidden=())
+                    live = LiveBinding(
+                        session_id=str(call.runtime.session_id),
+                        room=ref,
+                        ticket=ticket,
+                        staff_user=staff.principal,
+                        staff_identity=staff.principal,
+                        generation=str(validated.data.get("grant_id") or ""),
+                        epoch=EPOCH,
+                        allowed_actions=frozenset(hc.ACTIONS),
+                    )
+                    store = hc.MemoryJtiStore()
+                    verify_args: dict[str, Any] = {
+                        "key": lane_key,
+                        "live": live,
+                        "revoked_generations": frozenset(),
+                        "revocation_instant": None,
+                        "call_ended": False,
+                        "jti_store": store,
+                    }
+                    try:
+                        claims = hc.verify(capability, now=time.time(), **verify_args)
+                        ledger.check("capability.verified", claims.action == "hold")
+                    except hc.CapabilityRefused:
+                        ledger.check("capability.verified", False)
+                    try:
+                        hc.verify(capability, now=time.time(), **verify_args)
+                        ledger.check("capability.replayed", False)
+                    except hc.CapabilityRefused as refused:
+                        ledger.check("capability.replayed", refused.reason == "replayed")
 
                 # 5. The worker's clear commits; a late activation with a new key is answered
                 # `escalation_closed` by the server's own closure record for the -off key.

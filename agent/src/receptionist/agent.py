@@ -24,6 +24,7 @@ import os
 import textwrap
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
@@ -102,6 +103,7 @@ from receptionist.handoff_endpoint import (
     acquire_handoff_endpoint,
     start_worker_listener,
 )
+from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
 from receptionist.model_session import ModelSessionFactory
@@ -116,7 +118,7 @@ from receptionist.session_policy import (
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
 from receptionist.spend import CallSpendGuard
-from receptionist.supervisor import CallSupervisor
+from receptionist.supervisor import CallSupervisor, StepClaim
 from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
 from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
@@ -1194,9 +1196,21 @@ async def receptionist_session(ctx: JobContext) -> None:
             may_complete=lambda: supervisor.machine.ctx.floor == cc.FLOOR_STAFF,
         )
         handoff.attach(ctx.room)
+
         # One listener per worker process serves every call; this call only registers with it.
+        async def call_action(
+            token: str, now: float, key: Secret, claim: StepClaim
+        ) -> tuple[int, str | None]:
+            return await supervisor.capability_token(
+                token, key=key, now=now, live_of=handoff.capability_admission, claim=claim
+            )
+
         endpoint = await acquire_handoff_endpoint(
-            handoff, settings.handoff, closed=lambda: shutdown.closing
+            handoff,
+            settings.handoff,
+            closed=lambda: shutdown.closing,
+            room=binding.call_key,
+            capability=call_action,
         )
         if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
@@ -1222,6 +1236,18 @@ def check_handoff_port(env: Mapping[str, str]) -> None:
     :class:`ConfigError`, which names variables only). Either way :func:`main` exits before the
     worker registers with LiveKit: a worker never runs with the endpoint enabled and not served."""
     settings = load_handoff_settings(env)  # raises ConfigError: never swallowed
+    if settings is not None:
+        # S1-4c PR D: the capability key is read once here. A missing or unusable key never stops
+        # the worker or a call: the route answers unavailable (the log names the variable only).
+        settings = replace(settings, call_action_key=load_call_action_key(env))
+        if env.get("ACC_CALL_ACTION_ORIGIN", "").strip() and settings.call_action_origin is None:
+            logger.error(
+                "ACC_CALL_ACTION_ORIGIN is not one exact origin: the route answers unavailable"
+            )
+        elif settings.call_action_origin is None:
+            logger.warning(
+                "ACC_CALL_ACTION_ORIGIN is not set: the call-action route answers unavailable"
+            )
     guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
         endpoint = build_guest_endpoint(guest, settings) if guest is not None else None

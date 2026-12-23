@@ -14,14 +14,18 @@ latest value wins, and the epoch never goes down.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
+import threading
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, Protocol
 
 from receptionist import call_contract as cc
+from receptionist import hold_capability as hc
 from receptionist.call_state import (
     CallStateMachine,
     CallStateSettings,
@@ -30,6 +34,8 @@ from receptionist.call_state import (
     Transition,
 )
 from receptionist.floor import FloorController, FloorPorts
+from receptionist.hold_capability import CapabilityAdmission, CapabilityRefused, Claims, LiveBinding
+from receptionist.secrets import Secret
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +52,8 @@ CLOCK_MAX_MS = 3_600_000
 #
 # S1-4c F1 review round 2 (P4): the close runs under the supervisor's lock, so a guest hang-up, a
 # transfer and the timers wait for it. The state machine waits at most AI_SILENCE_AFTER_MS (3 s,
-# which covers the 2 s transcript wait; the output stays on until then, because the C14 goodbye is
-# still playing when the close starts, L-66); past that
+# which covers the 2 s transcript wait; the output stays on until then, so a line the AI is still
+# saying is heard; the C14 goodbye is never spoken, L-66); past that
 # the input and output are silenced and the state machine goes on while the close runs in its
 # tracked task. Only a close still open after AI_CLOSE_LIMIT_MS (8 s in total) counts as missing.
 # Not a live measurement.
@@ -61,6 +67,89 @@ _START_SEQ: ContextVar[int] = ContextVar("acc_recovery_start_seq")
 
 class StartRefused(Exception):
     """The session starter found, right before the SDK start, that it is no longer wanted."""
+
+
+# The admitted states: leaving them (or ending) revokes every capability of the call (HC section 5).
+STATE_STAFF_HOLD = "staff_hold"
+ADMITTED_STATES = (cc.STATE_TRANSFERRED, STATE_STAFF_HOLD)
+# How a consume-time refusal is answered: the table row that decides it (HC section 4, checks 0-5).
+CONSUME_CLAIMS: dict[str, str] = {
+    "expired": "expired",
+    "binding_mismatch": "stale",
+    "revoked": "stale",
+    "epoch_stale": "current",
+    "call_ended": "current",
+}
+# An arrival refusal and its constant reply (HC section 4, checks 1-5; the body is code only).
+ARRIVAL_REPLY: dict[str, tuple[int, str]] = {
+    "malformed": (401, "invalid_capability"),
+    "bad_signature": (401, "invalid_capability"),
+    "wrong_audience": (401, "invalid_capability"),
+    "not_yet_valid": (401, "invalid_capability"),
+    "expired": (401, "invalid_capability"),
+    "ttl_too_long": (401, "invalid_capability"),
+    "binding_mismatch": (403, "capability_mismatch"),
+    "revoked": (403, "capability_mismatch"),
+    "replayed": (409, "capability_replayed"),
+    "call_ended": (409, "call_ended"),
+}
+UNAVAILABLE: tuple[int, str] = (503, "unavailable")
+
+
+class StepClaim:
+    """The one atomic claim of a staff action (hold-capability.md section 7, "Timeout"). The route
+    creates it with an absolute monotonic deadline. The step takes it "started" under the call's
+    lock, directly before the consume and the state step. The route takes it "abandoned" when its
+    wait ends. The first one wins: a step that finds "abandoned", or the deadline past, applies
+    nothing; the route's 503 then means "not applied". The answer is set once, at the commit (or
+    with the refusal or failure that ends the step), and is read by the route on its own loop.
+    Thread-safe: the route and the call run on different event loops."""
+
+    def __init__(self, deadline: float = float("inf")) -> None:
+        self._guard = threading.Lock()
+        self._state = "open"
+        self._deadline = deadline
+        self.answer: concurrent.futures.Future[tuple[int, str | None]] = concurrent.futures.Future()
+
+    def start(self) -> bool:
+        """The step's claim: True only when the route has not abandoned it and the deadline is not
+        past. A claim the deadline has passed is abandoned here (nothing is applied)."""
+        with self._guard:
+            if self._state != "open":
+                return False
+            if time.monotonic() >= self._deadline:
+                self._state = "abandoned"
+                return False
+            self._state = "started"
+            return True
+
+    def abandon(self) -> bool:
+        """The route's claim: True only when the step has not started (the wait ended first)."""
+        with self._guard:
+            if self._state != "open":
+                return False
+            self._state = "abandoned"
+            return True
+
+    @property
+    def started(self) -> bool:
+        with self._guard:
+            return self._state == "started"
+
+    def outcome(self) -> tuple[int, str | None]:
+        """The settled answer, or UNAVAILABLE when nothing was settled."""
+        if self.answer.done() and not self.answer.cancelled():
+            return self.answer.result()
+        return UNAVAILABLE
+
+    def settle(self, reply: tuple[int, str | None]) -> None:
+        """The answer, set once: the first settle wins, and a settle after a cancelled route is a
+        no-op."""
+        try:
+            if not self.answer.done():
+                self.answer.set_result(reply)
+        except concurrent.futures.InvalidStateError:
+            pass
 
 
 class AISession(Protocol):
@@ -123,8 +212,14 @@ class CallSupervisor:
         spend_blocked: Callable[[], bool] | None = None,
         close_limit_ms: int = AI_CLOSE_LIMIT_MS,
         silence_after_ms: int | None = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._ports = ports
+        # Capabilities are checked against wall-clock seconds (their iat and exp); the revocation
+        # instant is recorded in the same clock. One jti store per call (HC section 4, check 5).
+        self._wall = wall_clock
+        self._revoked_at: int | None = None
+        self._jti = hc.MemoryJtiStore(clock=wall_clock)
         # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
         self._before_finalize = before_finalize
         # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
@@ -283,16 +378,19 @@ class CallSupervisor:
     ) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
-        is false the input is dropped (nothing changes); when it is true the input is stamped then,
-        so an input processed in between cannot make it late (``time_backwards``)."""
+        is false the input is dropped (nothing changes). An input keeps the time it arrived with:
+        the clamp to the machine's own now is made in :meth:`_dispatch`, for every input. A timer
+        pass is an input too: its time is read here, before the lock, so a pass queued behind a
+        slow step never runs a timer that an input waiting behind it was in time for."""
+        arrived = self._ports.now_ms() if event is None else event.at_ms
         async with self._lock:
-            if when is not None:
-                if not when():
-                    return None
-                if event is not None:
-                    event = replace(event, at_ms=self._ports.now_ms())
-            now = event.at_ms if event is not None else self._ports.now_ms()
-            await self._advance_timers(now)
+            if self._closed:  # shut down: no input changes the call or starts anything
+                return None
+            if when is not None and not when():
+                return None
+            await self._advance_timers(arrived)
+            if self._closed:  # shut down during a timer's effect: the input is not applied
+                return None
             result: Transition | Refused | None = None
             if event is not None:
                 result = await self._dispatch(event)
@@ -316,6 +414,8 @@ class CallSupervisor:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._closed:  # no timer is armed after the shutdown
+            return
         nxt = self._machine.next_deadline()
         if nxt is None:
             return
@@ -329,32 +429,64 @@ class CallSupervisor:
         self._spawn(self.submit(None))
 
     async def _advance_timers(self, now: int) -> None:
-        while True:
+        while not self._closed:  # a shutdown during one timer's effects runs no further timer
             nxt = self._machine.next_deadline()
             if nxt is None or nxt[0] > now:
                 return
             at, name = nxt
             # A silence-check timer carries the stamp of the check it belongs to (row G11).
             check = self._machine.ctx.verify_seq if name == cc.TIMER_FLOOR_VERIFY else None
-            await self._dispatch(Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check))
+            event = Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check)
+            result = await self._dispatch(event)
+            if isinstance(result, Refused) and self._machine.ctx.timers.get(name) == at:
+                # Not possible for a timer the machine armed. Left armed it would be retried for
+                # ever, under the lock: drop it, loudly, and run the rest.
+                logger.error("timer refused and dropped (%s: %s)", name, result.reason)
+                self._ports.audit("timer.dropped")
+                self._machine.drop_timer(name)
 
     # -- transitions ---------------------------------------------------------------------------
 
-    async def _dispatch(self, event: Event) -> Transition | Refused:
+    async def _dispatch(
+        self,
+        event: Event,
+        on_commit: Callable[[tuple[int, str | None]], None] | None = None,
+    ) -> Transition | Refused:
+        before = self._machine.state
+        at_ms = event.at_ms
+        if not event.name.startswith(cc.TIMER_EVENT_PREFIX):
+            # The one clamp for every input (round 4): an input that waited keeps its arrival time,
+            # but never an earlier time than the machine's own now. Timers keep their deadline.
+            at_ms = max(at_ms, self._machine.ctx.now)
+        # When this step takes effect: read once, under the lock. The row's new timers and the
+        # published durations count from it (round 5).
+        effect_ms = max(self._ports.now_ms(), at_ms)
+        event = replace(event, at_ms=at_ms, effect_ms=effect_ms)
         result = self._machine.step(event)
+        if isinstance(result, Refused) and result.reason == "time_backwards":
+            # Not possible for an input of the supervisor after the clamp: loud, never silent.
+            logger.warning("input refused as time_backwards (%s)", event.name)
+            self._ports.audit("event.time_backwards")
+        if on_commit is not None:  # the commit: the answer is handed over before any effect runs
+            on_commit(_reply_of(result))
         if isinstance(result, Refused):
             self._ports.audit("event.refused")
             return result
+        # Hold and resume keep the same admission: only leaving the admitted states, or the end,
+        # revokes (hold-capability.md section 5). It is recorded before the transition's effects.
+        left = before in ADMITTED_STATES and self._machine.state not in ADMITTED_STATES
+        if left or self._machine.ended:
+            self._revoke()
         for name in result.audit:
             self._ports.audit(name)
-        self._track_hold()
+        self._track_hold(effect_ms)
         self._notify_transition(event, result)
         effects = result.effects
         # call-state.md section 4: the final metadata is written before the effects settle the
         # ledger and end the session, so an ended call's record is never behind its end.
         final = result.epoch_changed and self._machine.ended
         if final:
-            self._publish(result)
+            self._publish(result, effect_ms)
         if cc.EFFECT_AWAIT_FINALIZATION in effects:
             # The finalization task runs the Frappe writes listed before the barrier and the
             # effects after it (the end session last), outside this serial queue, retrying each
@@ -370,7 +502,7 @@ class CallSupervisor:
             for effect in effects:
                 await self._run_guarded(effect)
         if result.epoch_changed and not final:
-            self._publish(result)
+            self._publish(result, effect_ms)
         return result
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
@@ -391,21 +523,23 @@ class CallSupervisor:
             logger.warning("call effect failed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
 
-    def _track_hold(self) -> None:
+    def _track_hold(self, effect_ms: int) -> None:
         """Note when the current hold began, for the clock in the room metadata."""
         if self._machine.ctx.hold is None:
             self._hold_since = None
         elif self._hold_since is None:
-            self._hold_since = self._machine.ctx.now
+            self._hold_since = effect_ms
 
     async def _run_effect(self, effect: str) -> None:
         head, _, arg = effect.partition(":")
         if head == "ai.session_close":
             await self._close_ai_session()
         elif head == "ai.session_start":
-            self._spawn(self._start_recovery_session())
+            if not self._closed:  # nothing starts a session after the shutdown
+                self._spawn(self._start_recovery_session())
         elif head == "floor.verify_silent":
-            self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
+            if not self._closed:  # the rest of a row may run after the shutdown: no new task
+                self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
             await self._floor.revoke(arg)
         elif head == "lk.grant_publish":
@@ -444,6 +578,9 @@ class CallSupervisor:
         # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
 
     def _start_finalization(self, rest: tuple[str, ...]) -> None:
+        if self._closed:  # no finalizer starts after the shutdown (P-324); CallShutdown settles
+            self._ports.audit("finalization.not_started")
+            return
         deadline = self._ports.now_ms() + self._machine.settings.finalize_window_ms
         self._finalizer = self._spawn(self._finalize(rest, deadline))
 
@@ -490,7 +627,7 @@ class CallSupervisor:
 
     def start_keepalive(self) -> None:
         """Start the session-bound keep-alive. The worker calls it once the AI Session starts."""
-        if self._keepalive is None:
+        if self._keepalive is None and not self._closed:
             self._keepalive = self._spawn(self._keepalive_loop())
 
     async def _keepalive_loop(self) -> None:
@@ -549,8 +686,9 @@ class CallSupervisor:
 
     async def _close_bounded(self, session: AISession, *, silence_now: bool = False) -> None:
         """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
-        inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
-        is heard there. Past the window the session is silenced
+        inside the silence window, with its output on: a line still playing (for example a
+        recovery line) is heard there; the C14 goodbye is never spoken (L-66). Past the window the
+        session is silenced
         (input and output off; a failed silencing keeps its rule: no second AI session may start
         while it is open) and the state machine goes on; the close runs on in a tracked task. A
         close still open at the limit counts as missing (its usage is charged once by the worker's
@@ -635,9 +773,11 @@ class CallSupervisor:
             except Exception as close_exc:  # the signal must follow: no timer bounds this state
                 logger.warning("held session close failed (%s)", type(close_exc).__name__)
                 self._ports.audit("ai.close_failed")
-            self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
+            if not self._closed:
+                self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_FAILED, token))
             return
-        self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
+        if not self._closed:
+            self._spawn(self._signal_recovery(cc.EVENT_RECOVERY_READY, token))
 
     async def _signal_recovery(self, name: str, token: int) -> None:
         await self.submit(self._event(name), when=lambda: self._claim_release(token))
@@ -742,9 +882,12 @@ class CallSupervisor:
         """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
         Only a request the state machine takes as A01 records the identity, for the current
         escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
+        previous = self._admitted
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            if previous is not None and previous[1] != identity:
+                self._revoke()  # another person is admitted: the previous one's capabilities end
         return result
 
     async def staff_joined(self, identity: str, sid: str) -> None:
@@ -780,6 +923,166 @@ class CallSupervisor:
         reach it. The claims are the verifier's result: current, stale or expired."""
         return await self.submit(self._event(name, epoch=epoch, claims=claims))
 
+    @property
+    def revocation_instant(self) -> int | None:
+        """The wall-clock second of the call's last revocation (HC section 5), or None."""
+        return self._revoked_at
+
+    def _revoke(self) -> None:
+        """Every capability of the call issued at or before this second is refused from now on."""
+        instant = int(self._wall())
+        self._revoked_at = instant if self._revoked_at is None else max(self._revoked_at, instant)
+
+    def _live_binding(self, live_of: Callable[[], CapabilityAdmission | None]) -> LiveBinding:
+        """The binding a capability must match now. With no admission, a binding that matches
+        nothing (every check then refuses it as a mismatch)."""
+        admission = live_of()
+        epoch = self._machine.ctx.epoch
+        if admission is None:
+            return LiveBinding(
+                session_id="",
+                room=self._call_key,
+                ticket="",
+                staff_user="",
+                staff_identity=None,
+                generation="",
+                epoch=epoch,
+                allowed_actions=frozenset(),
+            )
+        return LiveBinding(
+            session_id=admission.session_id,
+            room=self._call_key,
+            ticket=admission.ticket,
+            staff_user=admission.staff_user,
+            staff_identity=admission.staff_identity,
+            generation=admission.generation,
+            epoch=epoch,
+            allowed_actions=frozenset(hc.ACTIONS),
+        )
+
+    async def capability_token(
+        self,
+        token: str,
+        *,
+        key: Secret,
+        now: float,
+        live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim | None = None,
+    ) -> tuple[int, str | None]:
+        """One staff call action, as the worker's route presents it (HC section 4).
+
+        The arrival checks run first and synchronously (no await before the jti is reserved), so
+        two identical presentations cannot both pass them. The verified claims then run as the
+        call's own step (:meth:`capability_input`), and this returns its answer. ``code`` is None
+        on success. A refusal here changes nothing in the call."""
+        claim = claim if claim is not None else StepClaim()
+        arrived = self._ports.now_ms()  # the press keeps its arrival time (round 4, rule 1)
+        if self._closed:  # the call has ended (shut down): E02 answers every capability first
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
+        try:
+            claims = hc.verify(
+                token,
+                key=key,
+                now=now,
+                live=self._live_binding(live_of),
+                revoked_generations=frozenset(),
+                revocation_instant=self._revoked_at,
+                call_ended=self._machine.ended,
+                jti_store=self._jti,
+            )
+        except CapabilityRefused as refusal:
+            return _answer(claim, ARRIVAL_REPLY.get(refusal.reason, UNAVAILABLE))
+        except Exception:  # an arrival failure is not applied; the route is answered now
+            return _answer(claim, UNAVAILABLE)
+        step = self._spawn(
+            self.capability_input(claims, live_of=live_of, claim=claim, arrived_ms=arrived)
+        )
+        try:
+            answer: tuple[int, str | None] = await step
+            return answer
+        except asyncio.CancelledError:
+            # aclose cancelled the step: its claim is settled (call_ended while it was queued, 503
+            # once it had started). A cancel of this caller itself still propagates.
+            task = asyncio.current_task()
+            if step.cancelled() and not (task is not None and task.cancelling()):
+                return claim.outcome()
+            raise
+
+    async def capability_input(
+        self,
+        claims: Claims,
+        *,
+        live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim | None = None,
+        arrived_ms: int | None = None,
+    ) -> tuple[int, str | None]:
+        """The queued step of a verified capability, under the same lock as every transition: the
+        consume-time recheck (HC section 4, checks 0-5), then the state table. The recheck reads the
+        wall clock when the step runs, not when the request arrived. The input keeps its arrival
+        time (``arrived_ms``; without one, the time read before the lock). A refused
+        input that the table does not own leaves no state behind.
+
+        The claim (:class:`StepClaim`) is taken "started" after the timers and the closed checks,
+        directly before the consume and the state step, with no await between the claim and the
+        commit. The answer is handed over at the commit, before the effects run. Any exception
+        before the commit is not applied (503); after it, the answer stays as given."""
+        claim = claim if claim is not None else StepClaim()
+        try:
+            arrived = self._ports.now_ms() if arrived_ms is None else arrived_ms
+            async with self._lock:
+                return await self._claimed_step(
+                    claims, live_of=live_of, claim=claim, arrived_ms=arrived
+                )
+        except BaseException as exc:
+            # Cancelled while it waited behind the lock (the shutdown): the call has ended, so the
+            # answer is call_ended. Any other exception, or a cancel after the start, is not
+            # applied (503). After the commit the settled answer stands (a no-op here).
+            queued = isinstance(exc, asyncio.CancelledError) and not claim.started
+            claim.settle(ARRIVAL_REPLY["call_ended"] if queued and self._closed else UNAVAILABLE)
+            raise
+
+    async def _claimed_step(
+        self,
+        claims: Claims,
+        *,
+        live_of: Callable[[], CapabilityAdmission | None],
+        claim: StepClaim,
+        arrived_ms: int,
+    ) -> tuple[int, str | None]:
+        """The step under the lock (see :meth:`capability_input`). The timers run up to the press's
+        arrival, not the lock: a timer that fell due after the press arrived waits for it (the
+        press arrived in time). Its validity checks are made at consume time, on the wall clock."""
+        if self._closed:  # shut down while this input waited: E02, and nothing else runs
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
+        await self._advance_timers(arrived_ms)
+        if self._closed:  # a shutdown landed during the advance: checked again, after it
+            return _answer(claim, ARRIVAL_REPLY["call_ended"])
+        if not claim.start():  # the route's wait ended first, or the deadline is past
+            self._rearm()
+            return _answer(claim, UNAVAILABLE)
+        tag, epoch = "current", claims.epoch
+        try:
+            hc.consume(
+                claims,
+                now=self._wall(),
+                live=self._live_binding(live_of),
+                revoked_generations=frozenset(),
+                revocation_instant=self._revoked_at,
+                call_ended=self._machine.ended,
+                jti_store=self._jti,
+            )
+        except CapabilityRefused as refusal:
+            if refusal.reason == "replayed":
+                self._rearm()
+                return _answer(claim, ARRIVAL_REPLY["replayed"])
+            tag = CONSUME_CLAIMS.get(refusal.reason, "stale")
+        result = await self._dispatch(
+            replace(self._event(f"cap.{claims.action}", epoch=epoch, claims=tag), at_ms=arrived_ms),
+            on_commit=claim.settle,
+        )
+        self._rearm()
+        return _reply_of(result)
+
     async def escalate(self, *, live: bool, recipients: int | None) -> Transition | Refused | None:
         """The AI asked for a person (ai.escalate); ``live`` and ``recipients`` come from the
         trusted tool result, never from model text."""
@@ -799,6 +1102,9 @@ class CallSupervisor:
         if self._closed:
             return
         self._closed = True
+        # A shutdown is an end for every capability: a call that did not go through `ended` still
+        # revokes what was issued before this second (hold-capability.md section 5).
+        self._revoke()
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -816,7 +1122,8 @@ class CallSupervisor:
 
     async def flush_metadata(self, timeout_ms: int) -> bool:
         """Wait for the pending room-metadata write, at most ``timeout_ms``. True when nothing is
-        pending or the write finished; False on timeout (audited by name). Never raises."""
+        pending or the write finished; False on timeout (audited by name) or when the write itself
+        was cancelled first. A cancel of the caller propagates (P-324)."""
         task = self._meta_task
         if task is None or task.done():
             return True
@@ -826,8 +1133,12 @@ class CallSupervisor:
             self._ports.audit("metadata.flush_timeout")
             return False
         except asyncio.CancelledError:
-            if task.cancelled():
-                return False  # the write was cancelled at shutdown: not confirmed
+            # The caller's own cancel (a shutdown that cancelled this step or finalizer) must go on
+            # as a cancel. Only the metadata write being cancelled first is "not confirmed" (P-324).
+            current = asyncio.current_task()
+            own = current is not None and current.cancelling() > 0
+            if task.cancelled() and not own:
+                return False
             raise
         return True
 
@@ -850,11 +1161,10 @@ class CallSupervisor:
                 return False
         return True
 
-    def _clock(self) -> dict[str, int | None]:
-        """Durations at this write, from the call's own clock (room-metadata.md). Clients add
-        their own elapsed time since the write arrived."""
+    def _clock(self, now: int) -> dict[str, int | None]:
+        """Durations at this write (``now``: when its step took effect), from the call's own clock
+        (room-metadata.md). Clients add their own elapsed time since the write arrived."""
         ctx = self._machine.ctx
-        now = ctx.now
         timers = ctx.timers
 
         def ahead(name: str) -> int | None:
@@ -878,7 +1188,7 @@ class CallSupervisor:
             "max_call_in_ms": bounded(ahead(cc.TIMER_MAX_CALL)),
         }
 
-    def _publish(self, result: Transition) -> None:
+    def _publish(self, result: Transition, effect_ms: int) -> None:
         meta: dict[str, Any] = dict(result.metadata)
         meta[cc.META_ESCALATIONS] = {
             "count": meta[cc.META_ESCALATIONS],
@@ -889,13 +1199,13 @@ class CallSupervisor:
             cc.META_EPOCH: result.epoch,
             cc.META_CALL_KEY: self._call_key,
             **meta,
-            cc.META_CLOCK: self._clock(),
+            cc.META_CLOCK: self._clock(effect_ms),
         }
         payload = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
         latest = self._meta_latest
         if latest is None or result.epoch > latest[0]:
             self._meta_latest = (result.epoch, payload)
-        if self._meta_task is None or self._meta_task.done():
+        if not self._closed and (self._meta_task is None or self._meta_task.done()):
             self._meta_task = self._spawn(self._write_metadata())
 
     async def _write_metadata(self) -> None:
@@ -910,3 +1220,20 @@ class CallSupervisor:
             self._meta_written = epoch
             moved, self._meta_moved = self._meta_moved, asyncio.Event()
             moved.set()
+
+
+def _reply_of(result: Transition | Refused | None) -> tuple[int, str | None]:
+    """The reply a capability transition carries (its ``worker.reply`` effect). A transition
+    without one, or a refused input, is unavailable: the call itself is not changed by it."""
+    if isinstance(result, Transition):
+        for effect in result.effects:
+            if effect.startswith("worker.reply:"):
+                status, _, code = effect[len("worker.reply:") :].partition(" ")
+                return int(status), code or None
+    return UNAVAILABLE
+
+
+def _answer(claim: StepClaim, reply: tuple[int, str | None]) -> tuple[int, str | None]:
+    """Settle the claim with a reply and return it (the step's own refusals and the arrival)."""
+    claim.settle(reply)
+    return reply

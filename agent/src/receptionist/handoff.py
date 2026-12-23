@@ -56,6 +56,7 @@ from receptionist.guest_contract import (
     MAX_PARTICIPANTS,
     ROLE_ATTR,
 )
+from receptionist.hold_capability import CapabilityAdmission
 from receptionist.secrets import Secret
 from receptionist.session_runtime import SessionRuntime
 
@@ -449,6 +450,9 @@ class HandoffRuntime:
         self._lock = asyncio.Lock()
         self._room: RoomView | None = None
         self._admission: Admission | None = None
+        # The last committed admission: the staff member whose capabilities the call accepts
+        # while it is transferred (HC section 4). Kept after the handoff; dropped on reopen.
+        self._completed: Admission | None = None
         self._presentations = 0
         self._hold_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -679,6 +683,26 @@ class HandoffRuntime:
         self._expiry_task = self._spawn(self._watch_expiry(admission))
         self._reevaluate()
 
+    def capability_admission(self) -> CapabilityAdmission | None:
+        """The admission a staff capability must match right now, or None: the current admission,
+        else the completed one; the AI session name is the one the runtime adopted. Runs on the
+        call's loop, like the rest of this runtime."""
+        admission = self._admission or self._completed
+        session_id = self._runtime.session_id
+        if admission is None or session_id is None:
+            return None
+        # The participant list is a cache while the worker's own connection is reconnecting or down
+        # (see _room_connected): a person listed then is not present for a capability.
+        connected = self._room is not None and self._room_connected()
+        present = connected and self._staff_in_room(admission.staff_user)
+        return CapabilityAdmission(
+            session_id=session_id,
+            ticket=admission.ticket_id,
+            staff_user=admission.staff_user,
+            staff_identity=admission.staff_user if present else None,
+            generation=admission.grant_id,
+        )
+
     def _staff_in_room(self, identity: str) -> bool:
         room = self._room
         return room is not None and identity in room.remote_participants
@@ -849,6 +873,7 @@ class HandoffRuntime:
             await self._remove_human(admission.staff_user)
         if verdict == "committed":
             self.transferred = True
+            self._completed = admission
             self._admission = None
             try:
                 await self._on_transferred()
@@ -952,6 +977,7 @@ class HandoffRuntime:
             return
         self.transferred = False
         self._admission = None
+        self._completed = None
         self._generation += 1
 
     async def withdraw_pending(self) -> None:

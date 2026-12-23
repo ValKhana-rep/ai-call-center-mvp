@@ -327,6 +327,7 @@ async def test_end_session_if_started_on_a_never_started_runtime_sends_nothing()
 
 def test_the_effect_table_registers_the_handled_heads_only() -> None:
     assert set(_effects()) == {
+        "worker.reply",  # S1-4c PR D: the staff call-action reply, read from the transition
         "ai.hold",
         "ai.release_hold",
         "ai.say",
@@ -470,3 +471,11 @@ def test_the_supervisor_event_helper_is_a_real_event() -> None:
     ports = FakePorts()
     sup = _supervisor(ports)
     assert isinstance(sup.event(cc.EVENT_AI_LINE_DONE), Event)
+
+
+async def test_worker_reply_is_a_wired_no_op_and_never_audited_as_unhandled() -> None:
+    """The capability route reads its reply from the transition's effects; the adapter must not
+    count the reply as an unhandled effect (S1-4c PR D)."""
+    handlers = _effects()
+    assert "worker.reply" in handlers
+    await handlers["worker.reply"]("worker.reply:200")

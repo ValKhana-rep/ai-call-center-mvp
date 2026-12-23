@@ -34,7 +34,7 @@ Module `ai_call_center.api.call_panel` (new). Roles `Agent`, `Agent Manager` (`h
 | Endpoint | Body | Contract |
 |---|---|---|
 | `POST <worker_path>/handoff/room-token` | `{"handoff_token", "ticket_id"}` (existing, `handoff_endpoint.py`) | refused unless the call state allows admission (rows A01, A02, G07) |
-| `POST <worker_path>/handoff/call-action` | `{"capability"}` | [hold-capability.md](hold-capability.md) §4 |
+| `POST <worker_path>/handoff/call-action` | `{"capability"}` | [hold-capability.md](hold-capability.md) §4; origin, key and single-process rules in §7 |
 
 ## 4. Trusted-runtime methods (worker supervisor)
 
