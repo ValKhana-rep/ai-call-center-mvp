@@ -362,6 +362,8 @@ Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime check
 
 ## 12. Voice worker container (receptionist, S1-2)
 
+**A stop during a call may take up to 15 minutes, because the running call is allowed to finish; with no call it is immediate. Stop once and wait, and do not press Ctrl+C. A second stop or `docker kill` ends every running call at once.** Details and the check before a stop: *Stopping the worker* below.
+
 The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
 
 - **Build:** `bash deploy/build-receptionist.sh` builds the image from [`compose/Containerfile.receptionist`](compose/Containerfile.receptionist) (context allowlist: `compose/Containerfile.receptionist.dockerignore`). Its pins (`receptionist.*`, and the shared `image.python_base`) are read through `lib/pins.py`. uv is the version `agent/pyproject.toml` requires, fetched by its pinned SHA-256. The script prints the value for `RECEPTIONIST_IMAGE`.
@@ -406,13 +408,50 @@ Environment names and placeholders (values are never committed):
 | `ACC_CALL_ACTION_ORIGIN` | `--env-file` file | `<desk-origin>` (section 16) |
 | `FRAPPE_BASE_URL` and the other agent variables | env file | see `agent/.env.example` |
 
-- **Run order:** Frappe stack up → `build-receptionist.sh` → version check → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
+- **Run order:** Frappe stack up → `build-receptionist.sh` → version check → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. `up -d` also stops a running worker that it recreates. A stop during a call may take up to 15 minutes, because the running call is allowed to finish; with no call it is immediate. Stop once and wait. Check first: *Stopping the worker*.
 - **Version check (before `up`):** print the versions and stop unless both meet the minimums above (Engine 28.0.0 or newer, Compose 2.33.1 or newer):
   ```
   docker version --format 'engine {{.Server.Version}}'
   docker compose version --short
   ```
-- **Rollback:** `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> down`. Nothing else depends on the service; the call path falls back to no handoff.
+- **Rollback:** `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> down`. Nothing else depends on the service; the call path falls back to no handoff. A stop during a call may take up to 15 minutes, because the running call is allowed to finish; with no call it is immediate. Stop once and wait. Check first: *Stopping the worker*.
+
+### Stopping the worker
+
+A stop (`stop`, `down`, an `up -d` that recreates the container, or a host reboot) sends the worker a stop signal. The worker then takes no new calls and lets a running call finish, for up to 780 s (the `--drain-timeout` in `compose.receptionist.yaml`). Only then does it end a call still running, with its records (transcript, call log, cost), and exit. The container allows the whole stop 900 s (`stop_grace_period`). With no call running the stop is immediate.
+
+1. **Check that no guest call is running.** Run both commands with the env file of this stack:
+   ```
+   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> exec receptionist python -m receptionist.guest_ledger reconcile --db /var/lib/acc-receptionist/guest-ledger.sqlite3
+   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> exec receptionist python -m receptionist.guest_ledger status --db /var/lib/acc-receptionist/guest-ledger.sqlite3 --campaign <name>
+   ```
+   The first expires unused call tokens past their time. The second prints JSON. Go on only when `"present": true`, and `reserved`, `dispatched` and `active` are missing from `states` or are 0. `"present": false` means the wrong campaign name or database path, not "no call". This check covers guest calls only (`GUEST_TOKEN_ENABLED=true`). A call can still start between this check and the stop; step 3 covers that.
+2. **Stop the worker once.** Pass the timeout so that the wait is not cut short by a shorter default:
+   ```
+   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> stop --timeout 900 receptionist
+   ```
+3. **Wait.** The command returns when the container has exited. To confirm, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> ps -a receptionist` and check that the state is `exited`.
+4. **Never stop it a second time.** A second stop or `docker kill` ends every running call at once, without a goodbye or its records. Do not press Ctrl+C either: the container goes on stopping, but you no longer see when it has exited, and in a foreground `up` it is a stop of its own.
+
+**Planned host reboot:** do steps 1 to 3, then reboot. Rootless Docker runs under the host user's systemd, which may allow it only a few seconds at a reboot, whatever `stop_grace_period` says. So stop the worker first and wait until its container has exited. The host's own limit can be read with `systemctl show "user@$(id -u).service" -p TimeoutStopUSec`.
+
+**What a killed call costs.** The caller hears the voice stop without a goodbye. The call has no transcript and no call-log end. At the next start of the worker, its reservation becomes `ambiguous` and the campaign is halted: every new guest call is refused until an operator settles it.
+
+To settle it:
+- `status` (step 1) shows `"halted": true` and `"halt_reason": "ambiguous"`.
+- Find the reservation id. The ledger's own commands do not print it; this read-only query does (id, room, reserved minutes, reserved cost). Match the room with the provider's records:
+  ```
+  docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> exec receptionist python -c "import sqlite3; [print(*row) for row in sqlite3.connect('file:/var/lib/acc-receptionist/guest-ledger.sqlite3?mode=ro', uri=True).execute('SELECT id, room, reserved_minutes, reserved_cost_micros FROM reservation WHERE state = ?', ('ambiguous',))]"
+  ```
+- Settle it with the figures from the provider's records: `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> exec receptionist python -m receptionist.guest_ledger reconcile --db /var/lib/acc-receptionist/guest-ledger.sqlite3 --reservation <id> --minutes <M> --cost-micros <C>`. It prints `{"cleared": true}` when the row is settled. The campaign is unhalted only when no ambiguous row is left.
+
+**Known limitations of a stop:**
+- (L-91) A crash or an out-of-memory kill of the worker ends every running call as described above.
+- (L-92) A power loss or an unplanned reboot does the same.
+- (L-93) If Frappe is unreachable at the end of a call, the end writes are retried for up to 600 s. The 780 s drain limit cuts those retries short, and the shutdown then tries once more. What the shutdown itself still loses is in the stated limitations of [`agent/README.md`](../agent/README.md).
+
+**First `up -d` after this change:** it stops the old container with its old 30 s limit. Stop the old worker with step 2 first, or run it only with no call running.
+
 ## 13. Demo Wren sidecar (S1-13)
 
 The Demo Wren sidecar ([`wren-sidecar/`](wren-sidecar/README.md), started by [`compose/compose.wren-demo.yaml`](compose/compose.wren-demo.yaml)) answers the connected website's Wren chat from the published facts file only. It serves `POST /azure-haven/api/wren`, `GET /healthz` and `GET /usage`, and nothing else. It has no Frappe access, holds no chat history and writes only `wren-spend.json`. Limits are global: US$1.00 per UTC day, 30 requests per minute and 1000 per day. Any refusal is a non-200 JSON reply, so the website falls back to its local answer.
@@ -631,7 +670,7 @@ Each step must pass before the next one starts. Run from the repository root. `<
 3. **Frappe.** Add `-f <repo>/deploy/compose/compose.call-action.yaml` to `<dc.sh>`. Set `ACC_CALL_ACTION_FRAPPE_KEY_FILE=<FRAPPE_KEY_DIR>/acc_call_action_key` in the file given to that stack's `--env-file`. Set the site config key before the recreate, because gunicorn caches the site config for up to 60 seconds. It holds a path, not a secret:
    `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file /run/secrets/acc_call_action_key`
    Then run **Recreate backend and frontend** above.
-4. **Worker variables.** Note the present value of `HANDOFF_ENDPOINT_ENABLED` in the worker's `--env-file` (not set means `false`): step 6 and Turning off put it back. In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. Use `up -d`: a plain `restart` keeps the old environment. Set the variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`, which the `environment:` block overrides. `<desk-origin>` is the staff Desk's HTTPS origin (`https://<hub-name>:<acc-https-port>`, no path, no trailing slash), the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md).
+4. **Worker variables.** Note the present value of `HANDOFF_ENDPOINT_ENABLED` in the worker's `--env-file` (not set means `false`): step 6 and Turning off put it back. In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then, with no call running (the check in section 12, *Stopping the worker*), run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. Use `up -d`: a plain `restart` keeps the old environment. Set the variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`, which the `environment:` block overrides. `<desk-origin>` is the staff Desk's HTTPS origin (`https://<hub-name>:<acc-https-port>`, no path, no trailing slash), the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md).
 5. **HTTPS mount.** Before adding the mount, check the HTTPS env file: it must have no `WORKER_HOLD_*` entry, since `check.sh` refuses unknown names. A hold path inside `SAME_ORIGIN_PATHS` is not refused by `check.sh`; it fails on its status. Remove any hold mount, or an earlier handoff mount at another path, with `acc_remove_mounts`. That helper removes every mount in its journal, the Desk at `/` included, and reads the journal in `$SNAP_DIR`: set `SNAP_DIR` to the directory of the run that added the mounts. With a new `SNAP_DIR` the journal is empty, nothing is removed, and the helper still succeeds. Section 4 of the runbook adds the mounts back. Then add the worker mounts by following sections 3a to 4 of [`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md), with `WORKER_HANDOFF_PATH=/acc-worker/handoff`, `WORKER_TOKEN_PATH=/azure-haven/api/call-token` and, for `<port>` = `RECEPTIONIST_HANDOFF_PORT`, `WORKER_HANDOFF_TARGET=http://127.0.0.1:<port>/handoff` and `WORKER_TOKEN_TARGET=http://127.0.0.1:<port>/azure-haven/api/call-token`. One mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`. Do not widen it to `/acc-worker` (runbook section 0). An `/acc-worker` mount from an earlier run must go first, in this order: put the new values in the HTTPS env file, edit the `export SNAP_DIR=` line of the preflight block (runbook section 0a) to the earlier run's directory and run the block, load the mount helper block that follows it, then run `acc_remove_mounts`. The preflight block sets `SNAP_DIR` itself, so a value set before it is lost. With the old values the preflight does not pass, and the helper then refuses to remove anything.
 6. **Checks.** The handoff listener must be running (`HANDOFF_ENDPOINT_ENABLED=true`, section 12). Two POSTs to the loopback port: with a Desk origin and an invalid token, `401`; with a foreign origin, `403`:
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: <desk-origin>' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
