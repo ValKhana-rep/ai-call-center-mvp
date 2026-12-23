@@ -159,7 +159,7 @@ class LineSpeaker:
         # generation, and the listener for the model's own reply to the tool result.
         self._in_tool = False
         self._tool_line: tuple[str, int] | None = None
-        self._armed: tuple[AgentSession[Any], Callable[[SpeechCreatedEvent], None]] | None = None
+        self._armed: Callable[[], object] | None = None
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(work)
@@ -265,13 +265,12 @@ class LineSpeaker:
             self._spawn(self._after_own_reply(event.speech_handle))
 
         session.on("speech_created", on_speech)
-        self._armed = (session, on_speech)
+        self._armed = lambda: session.off("speech_created", on_speech)
 
     def _disarm(self) -> None:
         armed, self._armed = self._armed, None
         if armed is not None:
-            session, callback = armed
-            session.off("speech_created", callback)
+            armed()
 
     async def _after_own_reply(self, handle: SpeechHandle) -> None:
         """The hold starts at once only when the caller heard the line. A reply without a word, or
