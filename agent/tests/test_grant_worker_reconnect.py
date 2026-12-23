@@ -609,3 +609,24 @@ async def test_holding_again_ends_the_rounds_of_the_owed_release(
         assert releaser is not None
         await until(releaser.done, 2)
     await call.close()
+
+
+async def test_a_refused_joiner_with_no_failed_grant_changes_nothing_later(
+    server: SocketServer,
+) -> None:
+    """They had the call and left; they rejoin and cannot be removed. No grant of theirs is in
+    doubt, so the next unanswered hold gives the AI back."""
+    call = Call(server, initial_hold_max_ms=1_000)
+    await call.transferred()
+    await call.sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await until(lambda: call.state == cc.STATE_AI_ACTIVE, 10)
+    server.down(600, only="RemoveParticipant")
+    with pytest.raises(Exception, match=r"."):
+        await route_joined(call.sup, call.ports, GUEST, SimpleNamespace(identity=STAFF, sid="s9"))
+    await call.sup.escalate(live=True, recipients=1)
+    await call.sup.submit(call.sup.event(cc.EVENT_AI_LINE_DONE))
+    call.log.clear()
+    call.sup.arm_timers()
+    await until(lambda: "ai.release_hold" in call.log or call.sup.machine.ended, 15)
+    assert "ai.release_hold" in call.log
+    await call.close()
