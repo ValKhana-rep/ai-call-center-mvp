@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
+import os
 import secrets
+import zlib
 from collections.abc import Callable, Mapping
 from typing import Any
 from unittest import mock
@@ -26,9 +29,11 @@ from receptionist import call_contract as cc
 from receptionist import hold_capability as hc
 from receptionist.call_state import CallStateSettings
 from receptionist.config import HandoffSettings, load_handoff_settings
+from receptionist import handoff_endpoint
 from receptionist.handoff_endpoint import (
     CALL_ACTION_BODY_MAX,
     CALL_ACTION_ROUTE,
+    REFUSED_BODY,
     CallActionEndpoint,
     HandoffEndpoint,
     HandoffRouter,
@@ -100,6 +105,10 @@ def _mint(
     for name in drop:
         payload.pop(name)
     return jwt.encode(payload, raw, algorithm=alg, headers={"typ": "JWT", "kid": kid})
+
+
+def _b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
 
 def _b64(value: bytes) -> str:
@@ -195,17 +204,20 @@ def test_the_key_file_is_read_once_and_refused_when_short_or_equal_to_another_se
     raw = _raw_key()
     path = tmp_path / "call-action.key"
     path.write_bytes(raw + b"\n")  # a trailing newline is part of the file, as the issuer reads it
+    path.chmod(0o600)
     loaded = hc.read_call_action_key(str(path), forbidden=())
     assert loaded.reveal().encode("latin-1") == raw
 
     short = tmp_path / "short.key"
     short.write_bytes(_raw_key()[:16])
+    short.chmod(0o600)
     with pytest.raises(hc.CapabilityRefused) as too_short:
         hc.read_call_action_key(str(short), forbidden=())
     assert too_short.value.reason == "key_unavailable"
 
     for same in (raw, _raw_key()):  # the admission key text, then the LiveKit secret
         path.write_bytes(same)
+        path.chmod(0o600)
         with pytest.raises(hc.CapabilityRefused) as equal:
             hc.read_call_action_key(str(path), forbidden=(same,))
         assert equal.value.reason == "key_unavailable"
@@ -750,6 +762,7 @@ def test_a_key_equal_to_the_admission_key_or_the_livekit_secret_is_refused(
     raw = _raw_key()
     path = tmp_path / "call-action.key"
     path.write_bytes(raw)
+    path.chmod(0o600)
     admission_text = raw.decode()
     livekit = _raw_key().decode()
     for env in (
@@ -760,3 +773,186 @@ def test_a_key_equal_to_the_admission_key_or_the_livekit_secret_is_refused(
     assert "ACC_CALL_ACTION_KEY_FILE" in caplog.text
     assert admission_text not in caplog.text
     assert livekit not in caplog.text
+
+
+# --- fix round 1: P2-P6 (transport, cancellation, encodings, key file) and B3 (key forms) ----------
+
+
+def _broken_request(exc: BaseException | None = None, *, pending: bool = False) -> Any:
+    """A request whose body read fails with ``exc``, or never finishes (``pending``)."""
+    loop = asyncio.get_running_loop()
+    headers = {"Origin": DESK_ORIGIN, "Content-Type": JSON}
+    stream = StreamReader(mock.Mock(_reading_paused=False), 2**16, loop=loop)
+    if exc is not None:
+        stream.set_exception(exc)
+    elif not pending:
+        stream.feed_eof()
+    return make_mocked_request(
+        "POST", CALL_ACTION_ROUTE, headers=headers, payload=stream, client_max_size=CALL_ACTION_BODY_MAX
+    )
+
+
+async def test_p2_a_lone_surrogate_in_the_token_is_401_and_logs_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    call = await _transferred_call()
+    endpoint = await _served(call)
+    good = call.token(epoch=call.epoch())
+    bad = good[:20] + "\ud800" + good[20:]
+    reply = await endpoint.handle(_request(json.dumps({"capability": bad}).encode()))
+    assert (reply.status, reply.body) == (401, b'{"error":"invalid_capability"}')
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert call.sup.machine.state == cc.STATE_TRANSFERRED
+
+
+async def test_p3_a_cancelled_step_is_503_and_the_connection_is_answered() -> None:
+    raw = _raw_key()
+    key = hc.key_from_bytes(raw)
+    router = HandoffRouter()
+
+    async def cancelled(token: str, now: float, key: Secret) -> tuple[int, str | None]:
+        raise asyncio.CancelledError()
+
+    router.register(_Stub(), room=CALL_KEY, capability=cancelled)  # type: ignore[arg-type]
+    token = _mint(raw, WALL)
+    assert await router.call_action(token, now=float(WALL), key=key, timeout=5) == (
+        503,
+        "unavailable",
+    )
+
+
+async def test_p4_a_bad_content_encoding_body_is_a_fixed_400_without_a_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    call = await _transferred_call()
+    endpoint = await _served(call)
+    reply = await endpoint.handle(_broken_request(zlib.error("incorrect header check")))
+    assert (reply.status, reply.body) == (400, b'{"error":"invalid_request"}')
+    assert all(record.exc_info is None for record in caplog.records)
+    assert call.sup.machine.state == cc.STATE_TRANSFERRED
+
+
+async def test_p4_the_room_token_route_refuses_a_bad_encoding_body_without_a_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    presenter = mock.AsyncMock()
+    endpoint = HandoffEndpoint(presenter, _settings())
+    response = await endpoint._post(_broken_request(zlib.error("incorrect header check")))
+    assert response.status == 403 and response.body == REFUSED_BODY
+    assert all(record.exc_info is None for record in caplog.records)
+    presenter.present.assert_not_called()
+
+
+async def test_p5_a_slow_body_read_is_503_unavailable_not_body_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "READ_TIMEOUT", 0.05)
+    call = await _transferred_call()
+    endpoint = await _served(call)
+    reply = await endpoint.handle(_broken_request(pending=True))
+    assert (reply.status, reply.body) == (503, b'{"error":"unavailable"}')
+
+
+@pytest.mark.parametrize(
+    ("mode", "accepted"),
+    [(0o600, True), (0o400, True), (0o640, False), (0o644, False), (0o604, False)],
+)
+def test_p6_the_key_file_is_refused_when_group_or_other_can_read_it(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    mode: int,
+    accepted: bool,
+) -> None:
+    path = tmp_path / "call-action.key"
+    path.write_bytes(_raw_key())
+    path.chmod(mode)
+    env = {"ACC_CALL_ACTION_KEY_FILE": str(path)}
+    loaded = hc.load_call_action_key(env)
+    assert (loaded is not None) is accepted
+    if not accepted:
+        assert "ACC_CALL_ACTION_KEY_FILE" in caplog.text
+        assert str(path) not in caplog.text
+
+
+ADMISSION_TEXT_FORMS = ("text", "decoded", "zero-padded")
+LIVEKIT_FORMS = ("text", "decoded")
+
+
+def _capability_file(form: str, adm_raw: bytes, adm_text: str, lk_text: str) -> bytes:
+    """The capability key file as its raw bytes, in each form a secret may take."""
+    lk_raw = base64.urlsafe_b64decode(lk_text + "=" * (-len(lk_text) % 4))
+    return {
+        "admission-text": adm_text.encode(),
+        "admission-decoded": adm_raw,
+        "admission-zero-padded": adm_raw + b"\x00",
+        "livekit-text": lk_text.encode(),
+        "livekit-decoded": lk_raw,
+    }[form]
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "admission-text",
+        "admission-decoded",
+        "admission-zero-padded",
+        "livekit-text",
+        "livekit-decoded",
+    ],
+)
+def test_b3_a_key_file_in_any_form_of_either_secret_is_refused(
+    tmp_path: Any, form: str
+) -> None:
+    adm_raw = secrets.token_bytes(32)
+    adm_text = _b64url(adm_raw)
+    lk_text = secrets.token_urlsafe(32)
+    path = tmp_path / "call-action.key"
+    path.write_bytes(_capability_file(form, adm_raw, adm_text, lk_text))
+    path.chmod(0o600)
+    env = {
+        "ACC_CALL_ACTION_KEY_FILE": str(path),
+        "ACC_CALL_ADMISSION_KEY": adm_text,
+        "LIVEKIT_API_SECRET": lk_text,
+    }
+    assert hc.load_call_action_key(env) is None
+
+
+def test_b3_a_capability_equal_to_the_digest_of_a_long_admission_key_is_refused(
+    tmp_path: Any,
+) -> None:
+    """A key longer than the HMAC block is hashed first: its digest is the same HMAC key."""
+    adm_raw = secrets.token_bytes(80)
+    adm_text = _b64url(adm_raw)
+    path = tmp_path / "call-action.key"
+    path.write_bytes(hashlib.sha256(adm_raw).digest())
+    path.chmod(0o600)
+    assert hc.load_call_action_key({"ACC_CALL_ACTION_KEY_FILE": str(path), "ACC_CALL_ADMISSION_KEY": adm_text}) is None
+
+
+@pytest.mark.parametrize(
+    ("set_secret", "file_form", "refused"),
+    [
+        ("admission", "livekit-decoded", False),  # LiveKit not set: its form is not compared
+        ("admission", "admission-decoded", True),
+        ("livekit", "admission-decoded", False),  # admission not set: its form is not compared
+        ("livekit", "livekit-decoded", True),
+    ],
+)
+def test_b3_a_secret_that_is_not_set_is_not_compared(
+    tmp_path: Any, set_secret: str, file_form: str, refused: bool
+) -> None:
+    adm_raw = secrets.token_bytes(32)
+    adm_text = _b64url(adm_raw)
+    lk_text = secrets.token_urlsafe(32)
+    path = tmp_path / "call-action.key"
+    path.write_bytes(_capability_file(file_form, adm_raw, adm_text, lk_text))
+    path.chmod(0o600)
+    env = {"ACC_CALL_ACTION_KEY_FILE": str(path)}
+    if set_secret == "admission":
+        env["ACC_CALL_ADMISSION_KEY"] = adm_text
+    else:
+        env["LIVEKIT_API_SECRET"] = lk_text
+    assert (hc.load_call_action_key(env) is None) is refused
