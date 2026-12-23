@@ -264,7 +264,7 @@ async def test_the_save_never_goes_through_the_receptionist_client() -> None:
     assert len(site.methods(TRUSTED_PRINCIPAL, SET_METHOD)) == 1
 
 
-# stage 2f: "error" (a 500) left this list: the write can remain, so it is 8b (test_callback_stage2e)
+# stage 2f: "error" (a 500) left this list, the write can remain: 8b (test_callback_stage2e)
 @pytest.mark.parametrize("behaviour", ["refuse", "invalid", "conflict"])
 async def test_a_refused_or_failed_save_gives_line_8a_and_one_attempt(behaviour: str) -> None:
     site = CallbackSite(plan=[behaviour])
