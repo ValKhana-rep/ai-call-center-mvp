@@ -64,15 +64,15 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from aiohttp import web
 
+from receptionist import hold_capability as hc
 from receptionist.config import HandoffSettings
 from receptionist.guest_contract import GUEST_BODY_MAX
-from receptionist import hold_capability as hc
 from receptionist.handoff import HandoffRuntime, Rank, RoomGrant
 from receptionist.hold_capability import CapabilityRefused
 from receptionist.secrets import Secret
@@ -251,14 +251,14 @@ class HandoffEndpoint:
         # The shared app takes the larger body limit; the handoff route keeps its own 1 KB check
         # (process), so a large guest body never widens a handoff request.
         limit = max(BODY_MAX, GUEST_BODY_MAX) if self._guest is not None else BODY_MAX
-        calls_route = isinstance(self._handoff, HandoffRouter)
-        if calls_route:  # the route's own limit: the largest of the routes on this application
+        router = self._handoff if isinstance(self._handoff, HandoffRouter) else None
+        if router is not None:  # the route's own limit: the largest of the routes on this app
             limit = max(limit, CALL_ACTION_BODY_MAX)
         app = web.Application(client_max_size=limit)
         app.router.add_post(ROUTE, self._post)
         app.router.add_options(ROUTE, self._options)
-        if calls_route:
-            calls = CallActionEndpoint(self._handoff, self._settings)
+        if router is not None:
+            calls = CallActionEndpoint(router, self._settings)
             app.router.add_route("*", CALL_ACTION_ROUTE, calls.handler)
         if self._guest is not None:
             self._guest.add_routes(app)
@@ -309,7 +309,7 @@ class HandoffEndpoint:
 
 # One call's staff action: verify a capability for this call and queue it into the call's
 # supervisor. Runs on the call's own loop with the refusal-free arguments (token, wall now, key).
-CallAction = Callable[[str, float, Secret], Awaitable[tuple[int, str | None]]]
+CallAction = Callable[[str, float, Secret], Coroutine[Any, Any, tuple[int, str | None]]]
 
 
 @dataclass(eq=False)
@@ -376,6 +376,7 @@ class HandoffRouter:
             return 403, "capability_mismatch"
         coroutine = entry.capability(token, now, key)
         try:
+            future: concurrent.futures.Future[tuple[int, str | None]]
             future = asyncio.run_coroutine_threadsafe(coroutine, entry.loop)
         except RuntimeError:  # the call's loop has closed: the call has ended its own loop
             coroutine.close()

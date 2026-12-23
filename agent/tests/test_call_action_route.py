@@ -445,9 +445,11 @@ async def test_a_consume_that_raises_changes_nothing_and_the_next_action_still_r
     def broken(_jti: str) -> bool:
         raise RuntimeError("store down")
 
-    with mock.patch.object(call.sup._jti, "mark_consumed", side_effect=broken):
-        with pytest.raises(RuntimeError):
-            await call.cap(token)
+    with (
+        mock.patch.object(call.sup._jti, "mark_consumed", side_effect=broken),
+        pytest.raises(RuntimeError),
+    ):
+        await call.cap(token)
     assert call.sup.machine.state == cc.STATE_TRANSFERRED
     assert await call.cap(call.token(epoch=call.epoch())) == (200, None)
     assert call.sup.machine.state == STAFF_HOLD
@@ -479,7 +481,7 @@ class _Stub:
 
 
 def _register(router: HandoffRouter, call: _Call, room: str = CALL_KEY) -> None:
-    async def action(token: str, now: float, key: hc.Secret) -> tuple[int, str | None]:
+    async def action(token: str, now: float, key: Secret) -> tuple[int, str | None]:
         return await call.sup.capability_token(token, key=key, now=now, live_of=call.live)
 
     router.register(_Stub(), room=room, capability=action)  # type: ignore[arg-type]
@@ -535,7 +537,7 @@ async def test_an_exception_in_the_call_is_503_and_the_call_is_unchanged() -> No
     call = await _transferred_call()
     router = HandoffRouter()
 
-    async def broken(token: str, now: float, key: hc.Secret) -> tuple[int, str | None]:
+    async def broken(token: str, now: float, key: Secret) -> tuple[int, str | None]:
         raise RuntimeError("the call's step broke")
 
     router.register(_Stub(), room=CALL_KEY, capability=broken)  # type: ignore[arg-type]
@@ -566,7 +568,7 @@ async def test_a_call_loop_that_is_closed_is_503_and_never_ends_the_call() -> No
 # --- the endpoint: transport refusals, constant bodies, the configured origin and key ------------
 
 
-def _settings(*, origin: str | None = DESK_ORIGIN, key: hc.Secret | None = None) -> HandoffSettings:
+def _settings(*, origin: str | None = DESK_ORIGIN, key: Secret | None = None) -> HandoffSettings:
     return HandoffSettings(
         host="127.0.0.1",
         port=8787,
@@ -736,9 +738,7 @@ def test_the_route_is_on_the_handoff_listener_only() -> None:
 def test_a_missing_key_file_never_blocks_the_start_and_names_only_the_variable(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    key = hc.load_call_action_key(
-        {"ACC_CALL_ACTION_KEY_FILE": "/nonexistent-path-for-test/key"}
-    )
+    key = hc.load_call_action_key({"ACC_CALL_ACTION_KEY_FILE": "/nonexistent-path-for-test/key"})
     assert key is None
     assert "ACC_CALL_ACTION_KEY_FILE" in caplog.text
     assert "/nonexistent-path-for-test/key" not in caplog.text

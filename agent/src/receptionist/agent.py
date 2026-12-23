@@ -23,8 +23,8 @@ import logging
 import os
 import textwrap
 import time
-from dataclasses import replace
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
@@ -103,13 +103,13 @@ from receptionist.handoff_endpoint import (
     acquire_handoff_endpoint,
     start_worker_listener,
 )
+from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
 from receptionist.model_session import ModelSessionFactory
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
-from receptionist.hold_capability import load_call_action_key
 from receptionist.secrets import Secret
 from receptionist.session_policy import (
     CloseWatch,
@@ -1196,6 +1196,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             may_complete=lambda: supervisor.machine.ctx.floor == cc.FLOOR_STAFF,
         )
         handoff.attach(ctx.room)
+
         # One listener per worker process serves every call; this call only registers with it.
         async def call_action(token: str, now: float, key: Secret) -> tuple[int, str | None]:
             return await supervisor.capability_token(

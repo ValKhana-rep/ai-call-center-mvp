@@ -349,9 +349,8 @@ def _same(a: str, b: str | None) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def _window(payload: dict[str, Any], now: float) -> tuple[int, int, int]:
-    """The time checks of arrival (401): not yet valid, expired past the leeway, TTL out of range.
-    """
+def _window(payload: dict[str, Any], now: float) -> tuple[int, int]:
+    """The time checks of arrival (401): not yet valid, expired by more than the leeway, TTL."""
     iat = int(payload["iat"])
     nbf = int(payload["nbf"])
     exp = int(payload["exp"])
@@ -361,7 +360,7 @@ def _window(payload: dict[str, Any], now: float) -> tuple[int, int, int]:
         raise _refuse("expired")
     if exp - iat <= 0 or exp - iat > TTL_MAX_S:
         raise _refuse("ttl_too_long")
-    return iat, nbf, exp
+    return iat, exp
 
 
 def _action(payload: dict[str, Any]) -> str:
@@ -441,8 +440,11 @@ def load_call_action_key(env: Mapping[str, str]) -> Secret | None:
     try:
         return read_call_action_key(path, forbidden=forbidden)
     except CapabilityRefused as refusal:
-        logger.error("%s is not usable (%s): the call-action route answers unavailable",
-                     KEY_FILE_ENV, refusal.reason)
+        logger.error(
+            "%s is not usable (%s): the call-action route answers unavailable",
+            KEY_FILE_ENV,
+            refusal.reason,
+        )
         return None
 
 
@@ -481,7 +483,7 @@ def verify(
         raise _refuse("malformed")
     if call_ended:
         raise _refuse("call_ended")
-    iat, nbf, exp = _window(payload, now)
+    iat, exp = _window(payload, now)
     action = _action(payload)
 
     if payload["aud"] != AUDIENCE:  # already enforced by PyJWT; kept explicit for the reader

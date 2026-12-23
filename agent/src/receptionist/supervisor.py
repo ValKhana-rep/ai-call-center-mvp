@@ -23,6 +23,7 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 from receptionist import call_contract as cc
+from receptionist import hold_capability as hc
 from receptionist.call_state import (
     CallStateMachine,
     CallStateSettings,
@@ -30,7 +31,6 @@ from receptionist.call_state import (
     Refused,
     Transition,
 )
-from receptionist import hold_capability as hc
 from receptionist.floor import FloorController, FloorPorts
 from receptionist.hold_capability import CapabilityAdmission, CapabilityRefused, Claims, LiveBinding
 from receptionist.secrets import Secret
