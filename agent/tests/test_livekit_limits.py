@@ -193,10 +193,13 @@ async def test_no_late_removal_of_somebody_admitted_again(server: SocketServer, 
     ports = _ports(server)
     await _timed_out(ports.remove_participant(STAFF, 0))
     await _until(lambda: len(server.requests) == 2)  # the first late try is in flight
+    late = ports.floor._late[STAFF]
     if newer == "admitted":
         ports.supersede(STAFF)
     else:
         await ports.floor.set_permission(STAFF, permission_for("staff", publishing=True))
+    await asyncio.wait({late}, timeout=SHORT / 3)
+    assert late.cancelled()  # the request in flight is cut off at once, not at its limit
     await _until(lambda: server.cancelled.count("RemoveParticipant") == 2)
     await asyncio.sleep(SHORT * 2)
     assert server.methods().count("RemoveParticipant") == 2
