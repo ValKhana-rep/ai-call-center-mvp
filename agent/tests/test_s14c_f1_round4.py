@@ -122,6 +122,7 @@ class Call:
 
     def __init__(self, sdk: Sdk, **spend: Any) -> None:
         self.sdk = sdk
+        self.sup: CallSupervisor
         self.ports = Ports()
         self.binder: Any = _Binder()
         self.ends: list[str] = []
@@ -156,7 +157,12 @@ class Call:
         self.ledger = CallUsageLedger(
             CallUsage(VOICE, clock=lambda: 0.0, room="room-1", guard=self.guard)
         )
-        self.ref = SimpleNamespace(machine=None, ai_session=None)
+        self.ref = SimpleNamespace(
+            machine=None,
+            ai_session=None,
+            block_session=lambda session: self.sup.block_session(session),
+            unblock_session=lambda session: self.sup.unblock_session(session),
+        )
         self.wiring = wiring = close_wiring(
             supervisor_ref=self.ref,
             closing=lambda _event: None,
@@ -181,6 +187,8 @@ class Call:
             attach_usage=attach,
             on_close=wiring.on_close,
             usage_sink=self.ledger.add,
+            on_start_failed=wiring.on_start_failed,
+            on_start_gone=wiring.on_start_gone,
         )
         starter = RecoveryStarter(
             factory=self.factory,
@@ -190,9 +198,7 @@ class Call:
             origin_of=lambda: None,
             on_started=lambda _session: None,
             may_start=lambda: self.sup.start_allowed(),
-            still_current=lambda: self.sup.start_current(),
             ledger=self.ledger,
-            guard=self.guard,
         )
         self.ports.start_ai_session = starter.start  # type: ignore[method-assign,assignment]
 
@@ -477,7 +483,8 @@ async def test_a_normal_recovery_is_measured_and_not_charged(sdk: Sdk) -> None:
     assert call.charged == 0 and not call.stops
 
 
-async def test_a_failed_start_on_a_running_call_leaves_the_retry_measured(sdk: Sdk) -> None:
+async def test_a_failed_start_on_a_running_call_is_missing_and_charged(sdk: Sdk) -> None:
+    # Round 6: what a start that raised used is not known, also on a running call.
     call = Call(sdk)
     await call.reach("transferred")
     sdk.fail_starts = 1
@@ -486,31 +493,9 @@ async def test_a_failed_start_on_a_running_call_leaves_the_retry_measured(sdk: S
     assert len(sdk.started) == 3  # the first session, the failed start and its retry
     await call.hang_up()
     await _until(lambda: bool(call.binder.settled))
-    assert call.aggregate().fields["llm_in"] == "2000"
-    assert call.charged == 0
+    assert call.aggregate().fields == {}
+    assert call.charged == pytest.approx(call.reserve)
     assert call.guard._open == []  # a failed start leaves no session open on the guard
-
-
-class _Mute:
-    """A session that cannot be silenced (and whose close is not this test's subject)."""
-
-    def silence(self) -> None:
-        raise RuntimeError("no audio switch")
-
-
-@pytest.mark.parametrize("held", ["revoke", "start"])
-async def test_a_block_that_appears_while_the_start_waits_stops_it(sdk: Sdk, held: str) -> None:
-    call = Call(sdk)
-    await call.reach("transferred")
-    (call.revoke_gate if held == "revoke" else sdk.start_gate).clear()
-    await call.staff_leave()
-    call.sup._silence_session(_Mute())  # type: ignore[arg-type]
-    (call.revoke_gate if held == "revoke" else sdk.start_gate).set()
-    await _until(lambda: call.sup.machine.ended)
-    assert len(sdk.started) == (1 if held == "revoke" else 2)
-    assert call.sup.ai_session is None and call.ends == ["T65"]
-    if held == "start":
-        assert sdk.sessions[1].closed and sdk.sessions[1].silent
 
 
 # --- finding 2: the charge and the spend ceiling ----------------------------------------------

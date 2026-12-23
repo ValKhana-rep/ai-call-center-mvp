@@ -239,6 +239,15 @@ class CallSupervisor:
             and not (self._spend_blocked is not None and self._spend_blocked())
         )
 
+    def block_session(self, session: AISession) -> None:
+        """A start that raised and could not be silenced: no second AI session while it may
+        still speak (the rule of a raised close)."""
+        self._blocked[id(session)] = session
+
+    def unblock_session(self, session: AISession) -> None:
+        """That session is gone."""
+        self._blocked.pop(id(session), None)
+
     def may_stop_for_charge(self) -> bool:
         """Whether a charge past the spend ceiling may end the call: not once it has ended."""
         return not self._closed and not self._machine.ended
@@ -662,6 +671,12 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("recovery session did not start (%s)", type(exc).__name__)
             self._ports.audit("recovery.start_failed")
+            # A publish that was in flight may have left a track behind.
+            if self._ai is None and seq == self._recovery_seq:
+                try:
+                    await self._ports.unpublish_ai_audio()
+                except Exception as unpublish_exc:
+                    logger.warning("ai audio not unpublished (%s)", type(unpublish_exc).__name__)
             if self.start_current():
                 await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
             return

@@ -20,6 +20,10 @@
   (L-71).
 - A worst-case charge past the spend ceiling stops the call when another AI session is open. No
   new session starts once the ceiling rule holds; the call then ends through `spend.stop`.
+- A model session start that raises after the SDK began is cleaned up by the worker (the SDK
+  closes nothing then), its usage is missing and charged once, and a retry starts only when it is
+  silenced or gone (L-73).
+- A charge past the ceiling during the staff part silences the AI sessions at once.
 - While staff have the call, no stop of an AI session ends it (spend ceiling, turn limit, missing
   usage, context breach): the AI is silenced at once and the stop is remembered. It ends the call
   when the call would go back to an AI. The duration limit still ends a staff call (L-72).

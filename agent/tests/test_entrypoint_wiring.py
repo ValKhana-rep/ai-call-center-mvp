@@ -144,9 +144,6 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         def start_allowed(self) -> bool:
             return bool(self.kwargs["probe_answers"].pop("start_allowed"))
 
-        def start_current(self) -> bool:
-            return bool(self.kwargs["probe_answers"].pop("start_current"))
-
         def staff_has_call(self) -> bool:
             return bool(self.kwargs["probe_answers"].pop("staff_has_call"))
 
@@ -489,11 +486,13 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     trigger._spend_requested = True
     assert supervisor.kwargs["stopping"]() is True
     (starter,) = starters
-    assert starter["ledger"] is kwargs["ledger"] and starter["guard"] is guard
-    answers = {"start_allowed": False, "start_current": False, "may_stop_for_charge": False}
+    assert starter["ledger"] is kwargs["ledger"]
+    answers = {"start_allowed": False, "may_stop_for_charge": False}
     answers["staff_has_call"] = False
     supervisor.kwargs["probe_answers"] = answers
-    assert starter["may_start"]() is False and starter["still_current"]() is False
+    assert starter["may_start"]() is False
+    assert factory.kwargs["on_start_failed"] is wiring.on_start_failed
+    assert factory.kwargs["on_start_gone"] is wiring.on_start_gone
     assert guard._charge_stops is not None and guard._charge_stops() is False
     assert guard._staff_call is not None and guard._staff_call() is False
     # The guard's own stop asks its stop_applies under the lock (round 5).

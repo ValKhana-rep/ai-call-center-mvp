@@ -31,6 +31,8 @@ Stored in `AI Settings` with bounds validation (S1-6). The worker reads them at 
 
 **Staff part (S1-4c F1).** While the call is `transferred` or `staff_hold`, the guard sends no `spend.stop` for `max-turns`, `spend-ceiling`, `context-breach` or `usage-missing`: the AI sessions are interrupted and silenced at once, and the stop is remembered. A `spend.stop` of these reasons that was queued before the call became `transferred` is dropped when the supervisor takes it (checked under the lock, as for `session.lost`). When the call would go back to an AI, no session starts and the remembered stop is sent then (row C16, one end, `max_duration`). `max-duration` is not held back. The rows of the table are unchanged; this is the worker's rule for when it sends the input.
 
+**A session start that raises (S1-4c F1).** When a model session start raises after the SDK began (or the job's shutdown cancels it), the worker closes what the SDK left itself, counts that session's usage as missing, and only then signals `recovery.failed` (or `session.failed` for the first start). A retry starts a session only if the failed one is silenced or gone; otherwise it counts as blocked and the retries fail, as after a session close that raised.
+
 | Setting | Default | Rule |
 |---|---|---|
 | `connect_timeout_ms` | 130000 | guest token TTL (120 s) plus 10 s |

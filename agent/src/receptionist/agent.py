@@ -1025,6 +1025,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_close=wiring.on_close,
         usage_sink=usage_ledger.add,
         history_sink=capture_history,
+        on_start_failed=wiring.on_start_failed,
+        on_start_gone=wiring.on_start_gone,
     )
     starter = RecoveryStarter(
         factory=factory,
@@ -1034,9 +1036,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         origin_of=lambda: supervisor_ref.machine.ctx.recovery_origin,
         on_started=bind_guard,
         may_start=lambda: supervisor_ref.start_allowed(),
-        still_current=lambda: supervisor_ref.start_current(),
         ledger=usage_ledger,
-        guard=guard,
     )
 
     async def revoke_grants() -> None:

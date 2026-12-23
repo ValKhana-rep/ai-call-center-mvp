@@ -78,6 +78,7 @@ class Room:
             publish_track=self._publish,
             unpublish_track=self._unpublish,
             register_rpc_method=lambda *_a, **_k: None,
+            set_attributes=self._set_attributes,
         )
         self.remote_participants = {
             GUEST: SimpleNamespace(
@@ -114,6 +115,9 @@ class Room:
     def unregister_text_stream_handler(self, topic: str) -> None:
         self.handlers.discard(topic)
 
+    async def _set_attributes(self, _attributes: Any) -> None:
+        return None
+
     async def _publish(self, track: Any, _options: Any = None) -> Any:
         self.publishes += 1
         sid = f"TR_{self.publishes}"
@@ -134,7 +138,7 @@ class Room:
         return sum(len(items) for items in self.listeners.values())
 
 
-class _Model(FakeRealtimeModel):
+class _Model(FakeRealtimeModel):  # type: ignore[misc]
     """The first session fails its bring-up after the output track is published."""
 
     def __init__(self, room: Room, *, fail: bool) -> None:
@@ -151,7 +155,7 @@ class _Model(FakeRealtimeModel):
                 await _until(lambda: bool(room.published))
                 raise RuntimeError("no model")
 
-            made._update_session = fail_after_publish  # type: ignore[method-assign]
+            made._update_session = fail_after_publish
         return made
 
 
@@ -202,10 +206,17 @@ class Real:
             await session.aclose()
 
 
+def _sdk_start() -> tuple[Any, Any]:
+    """The names the factory starts a session with, as they are now."""
+    names = ("AgentSession", "start_session")
+    first, second = (getattr(model_session, name) for name in names)
+    return first, second
+
+
 @pytest.fixture
 def real_sdk() -> tuple[Any, Any]:
     """Taken before the ``sdk`` fixture replaces them."""
-    return model_session.AgentSession, model_session.start_session
+    return _sdk_start()
 
 
 async def _recover(
@@ -217,7 +228,7 @@ async def _recover(
 ) -> Real:
     real = Real(sdk, stage, **spend)
     # the call up to the staff's part runs on the fake SDK (again, after an earlier real call)
-    fakes = sdk.__dict__.setdefault("fakes", (model_session.AgentSession, model_session.start_session))
+    fakes = sdk.__dict__.setdefault("fakes", _sdk_start())
     monkeypatch.setattr(model_session, "AgentSession", fakes[0])
     monkeypatch.setattr(model_session, "start_session", fakes[1])
     await real.call.reach("transferred")
@@ -335,6 +346,49 @@ async def test_a_cleanup_that_fails_is_bounded_and_never_makes_a_second_voice(
         await real.close()
 
 
+async def test_a_failed_start_that_is_gone_is_retried_even_if_a_switch_failed(
+    real_sdk: tuple[Any, Any], sdk: Sdk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.agents.voice.io import AgentInput
+
+    real_switch = AgentInput.set_audio_enabled
+
+    def cannot_switch_off(self: Any, enabled: bool) -> None:
+        if not enabled:
+            raise RuntimeError("no audio switch")
+        real_switch(self, enabled)
+
+    monkeypatch.setattr(AgentInput, "set_audio_enabled", cannot_switch_off)
+    real = await _recover(real_sdk, sdk, monkeypatch, "activity")
+    call = real.call
+    await call.staff_leave()
+    await _until(lambda: call.sup.machine.state == cc.STATE_AI_ACTIVE, timeout=5)
+    assert len(real.sessions) == 2 and call.sup._unsilenced == 0
+    await real.close()
+
+
+async def test_a_hung_activity_close_is_bounded(
+    real_sdk: tuple[Any, Any], sdk: Sdk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.agents.voice.agent_activity import AgentActivity
+
+    broken = _Broken("hangs")
+    monkeypatch.setattr(model_session, "START_CLEANUP_LIMIT_S", 0.3)
+    original = AgentActivity.aclose
+    monkeypatch.setattr(AgentActivity, "aclose", broken.__call__)
+    real = await _recover(real_sdk, sdk, monkeypatch, "activity")
+    call = real.call
+    await call.staff_leave()
+    await _until(lambda: call.sup.machine.state == cc.STATE_AI_ACTIVE, timeout=5)
+    failed, retry = real.sessions
+    assert failed.output.audio_enabled is False and retry.output.audio_enabled
+    assert len(real.room.published) == 1  # only the retry's track
+    assert call.guard._live == [failed, retry]  # not known to be gone
+    broken.release.set()
+    monkeypatch.setattr(AgentActivity, "aclose", original)
+    await real.close()
+
+
 async def test_a_blocked_failed_start_with_a_remembered_stop_ends_max_duration(
     real_sdk: tuple[Any, Any], sdk: Sdk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -372,6 +426,7 @@ async def test_a_start_cancelled_by_the_shutdown_is_cleaned_missing_and_charged(
     (failed,) = real.sessions
     assert failed.input.audio_enabled is False and failed.output.audio_enabled is False
     assert real.room.published == {} and real.room.listener_count == 0
+    assert real.room.handlers == set()
     assert real.models[0].active_session.closed
     assert call.aggregate().fields == {}
     assert call.charged == pytest.approx(call.reserve)
@@ -441,5 +496,3 @@ def test_the_private_sdk_names_the_cleanup_relies_on_are_still_there() -> None:
 def test_the_factory_takes_the_cleanup_hooks() -> None:
     parameters = inspect.signature(ModelSessionFactory.__init__).parameters
     assert {"on_start_failed", "on_start_gone"} <= set(parameters)
-
-

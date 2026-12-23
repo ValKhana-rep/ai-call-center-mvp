@@ -455,8 +455,14 @@ class CallSpendGuard:
     def _stop_after_charge(self) -> None:
         """After a worst-case charge (S1-4c F1, review round 4): end the call at once when another
         AI session is open and the ceiling rule holds. With none open there is nothing to stop;
-        no new session may start (:meth:`refuses_new_session`)."""
-        if not self._open or not self._over_ceiling():
+        no new session may start (:meth:`refuses_new_session`). While staff have the call the stop
+        is held back at once, open or not: every live session is silenced (round 6)."""
+        if not self._over_ceiling():
+            return
+        if self._staff_has_call():
+            self.stop("spend-ceiling")
+            return
+        if not self._open:
             return
         if self._charge_stops is None or self._charge_stops():
             self.stop("spend-ceiling")
@@ -579,8 +585,8 @@ class CallSpendGuard:
         """
         if self._closed:
             return
+        self._retire(session)  # first: a stop held back by its charge silences it too
         self._live = [item for item in self._live if item is not session]
-        self._retire(session)
 
     def _retire(self, session: Any) -> None:
         """Charge and retire the generations of a session that can report no more."""

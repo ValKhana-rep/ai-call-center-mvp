@@ -288,6 +288,19 @@ class CallUsageLedger:
             self._expected.append(token)
         self._collector.charge_unfinished(token)
 
+    def fail_start(self, session: object) -> None:
+        """A start that raised after the SDK began: its session's usage is missing for good and
+        charged once. The pending token of a recovery start is the one kept."""
+        pending = next(
+            (
+                item
+                for item in self._expected
+                if isinstance(item, PendingStart) and item.session is session
+            ),
+            None,
+        )
+        self.fail(pending or PendingStart(session))
+
     def add(self, usage: AgentSessionUsage, token: object | None = None) -> None:
         """Keep one session's finalized usage. Usages are never replaced or removed. A snapshot of a
         session that was expected clears the expectation; a session already counted adds nothing."""

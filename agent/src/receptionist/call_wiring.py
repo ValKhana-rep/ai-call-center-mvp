@@ -602,6 +602,8 @@ class CloseWiring:
     on_close_timeout: Callable[[Any], None]
     on_close_open: Callable[[Any], None]
     on_close_failed: Callable[[Any], None]
+    on_start_failed: Callable[[Any, bool], None]
+    on_start_gone: Callable[[Any], None]
 
 
 def close_wiring(
@@ -659,11 +661,25 @@ def close_wiring(
         # The close raised (review round 4): missing for good, charged once by the ledger.
         ledger.fail(session)
 
+    def on_start_failed(session: Any, silent: bool) -> None:
+        # A start that raised after the SDK began (round 6): missing and charged, like a raised
+        # close; one that could not be silenced blocks a second session (first, whatever follows).
+        if not silent:
+            supervisor_ref.block_session(session)
+        ledger.fail_start(session)
+
+    def on_start_gone(session: Any) -> None:
+        if guard is not None:
+            guard.session_closed(session)  # it never closes by itself
+        supervisor_ref.unblock_session(session)
+
     return CloseWiring(
         on_close=on_close,
         on_close_timeout=on_close_timeout,
         on_close_open=on_close_open,
         on_close_failed=on_close_failed,
+        on_start_failed=on_start_failed,
+        on_start_gone=on_start_gone,
     )
 
 

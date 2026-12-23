@@ -32,7 +32,6 @@ from receptionist.supervisor import StartRefused
 from receptionist.usage import PendingStart
 
 if TYPE_CHECKING:
-    from receptionist.spend import CallSpendGuard
     from receptionist.usage import CallUsageLedger
 
 logger = logging.getLogger(__name__)
@@ -273,9 +272,7 @@ class RecoveryStarter:
         origin_of: Callable[[], str | None],
         on_started: Callable[[ModelSession], None],
         may_start: Callable[[], bool] | None = None,
-        still_current: Callable[[], bool] | None = None,
         ledger: CallUsageLedger | None = None,
-        guard: CallSpendGuard | None = None,
     ) -> None:
         self._factory = factory
         self._trusted = trusted
@@ -284,9 +281,7 @@ class RecoveryStarter:
         self._origin_of = origin_of
         self._on_started = on_started
         self._may_start = may_start
-        self._still_current = still_current
         self._ledger = ledger
-        self._guard = guard
         self._pending = ""
 
     def pending_instructions(self) -> str:
@@ -339,17 +334,8 @@ class RecoveryStarter:
             pending.append(PendingStart(agent_session))
             ledger.expect(pending[0])
 
-        try:
-            session = await self._factory.start(seed, before_start=starting)
-        except Exception:
-            if pending:
-                # A start that failed on a running call ran no session. On a call that is ending
-                # or has moved on, what it used is unknown: it stays missing.
-                if self._still_current is None or self._still_current():
-                    ledger.withdraw(pending[0])
-                if self._guard is not None:
-                    self._guard.session_closed(pending[0].session)  # it never closes by itself
-            raise
+        # A start that raises keeps its pending token: the factory's cleanup marks it missing.
+        session = await self._factory.start(seed, before_start=starting)
         # The session has its own token from here: adopted, or expected again as its late close
         # starts (the supervisor, with no await in between).
         for token in pending:
