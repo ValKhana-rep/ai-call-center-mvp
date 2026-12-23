@@ -64,15 +64,17 @@ async def _queued(call: _Call, press: str, leave: str) -> tuple[Any, Any, Any]:
     return await pressed, await queued_leave, holder
 
 
-# (leave, press) -> the row that applies the leave, and the state after it (the table's answer:
-# a refused transient staff leave starts the staff grace; the other leaves end the call).
+# (leave, press) -> the contract row that applies the leave, and the state once the call has
+# settled. A recovery row (T54, T75) enters ai_recovery; the silent floor then gives T60 (the
+# session start) and T62 (recovery.ready): ai_active. A transient loss keeps the state (T55, T76:
+# "=") and starts the staff grace. A deliberate guest leave ends the call (C10).
 ROWS: dict[tuple[str, str], tuple[str, str]] = {
-    ("staff_left", "accepted"): ("T75", "ended"),
-    ("staff_left", "refused"): ("T54", "ended"),
-    ("staff_left", "stale"): ("T75", "ended"),
-    ("staff_lost", "accepted"): ("T76", "ended"),
+    ("staff_left", "accepted"): ("T75", "ai_active"),  # held, then left
+    ("staff_left", "refused"): ("T54", "ai_active"),  # still transferred, then left
+    ("staff_left", "stale"): ("T75", "ai_active"),
+    ("staff_lost", "accepted"): ("T76", "staff_hold"),  # held, then lost: grace
     ("staff_lost", "refused"): ("T55", "transferred"),
-    ("staff_lost", "stale"): ("T76", "ended"),
+    ("staff_lost", "stale"): ("T76", "staff_hold"),
     ("guest_left", "accepted"): ("C10", "ended"),
     ("guest_left", "refused"): ("C10", "ended"),
     ("guest_left", "stale"): ("C10", "ended"),
@@ -103,14 +105,13 @@ async def test_a_leave_queued_behind_a_press_is_applied_not_refused_as_time_back
     await settle()
     assert call.sup.machine.state == state
     _timers_match_the_machine(call)
-    if state == "ended":
-        assert call.ports.effects.count("frappe.end_session") == 1
+    assert call.ports.effects.count("frappe.end_session") == (1 if state == "ended" else 0)
     await call.sup.aclose()
 
 
 async def test_b_hang_up_then_a_staff_leave_queued_behind_it_ends_the_call_once() -> None:
-    """The brief's reconnect-with-slow-grant step is not modelled here (no grant port in the fake);
-    this keeps its end: a queued Hang up, then the staff leave behind it."""
+    """A queued Hang up, then the staff leave behind it. The same with a slow reconnect grant
+    holding the lock is in test_call_timer_base.py."""
     call = await _transferred_call()
     gate = asyncio.Event()
     holder = asyncio.ensure_future(_hold(call.sup, gate))
@@ -131,7 +132,8 @@ async def test_b_hang_up_then_a_staff_leave_queued_behind_it_ends_the_call_once(
 
 
 async def test_c_a_guest_leave_queued_behind_recovery_ready_is_applied_and_ends_the_call() -> None:
-    """recovery.ready goes through the when= path (F1): it is re-stamped at the lock today."""
+    """recovery.ready goes through the when= path (F1); the leave behind it keeps its arrival
+    time."""
     call = await _transferred_call()
     sup, ports = call.sup, call.ports
     start_gate = asyncio.Event()
@@ -165,20 +167,48 @@ async def test_c_a_guest_leave_queued_behind_recovery_ready_is_applied_and_ends_
     await sup.aclose()
 
 
-async def test_d_a_guest_leave_queued_behind_a_timer_pass_that_ran_a_later_timer() -> None:
+async def test_d_a_guest_leave_behind_a_timer_pass_made_before_the_deadline_wins() -> None:
+    """The pass is an input: it is judged at the time it was made, not at the lock. Made before the
+    deadline and taken at it, it runs no timer, and the guest leave behind it ends the call (C10).
+    The max_call timer (C14) does not run first."""
     call = await _transferred_call()
     sup, ports = call.sup, call.ports
     deadline = sup.machine.next_deadline()
     assert deadline is not None
-    at = deadline[0]
     gate = asyncio.Event()
     holder = asyncio.ensure_future(_hold(sup, gate))
     await settle()
-    timer_pass = asyncio.ensure_future(sup.submit(None))  # the pass runs due timers up to now
+    timer_pass = asyncio.ensure_future(sup.submit(None))  # made before the deadline
     await settle()
-    guest = asyncio.ensure_future(sup.submit(_leave_event(call, "guest_left")))  # arrived earlier
+    guest = asyncio.ensure_future(sup.submit(_leave_event(call, "guest_left")))
     await settle()
-    ports.now = at  # the pass is taken at the deadline of the timer it runs
+    ports.now = deadline[0]  # both are taken at the deadline
+    gate.set()
+    await holder
+    await timer_pass
+    result = await guest
+    assert isinstance(result, Transition) and result.row_id == "C10"
+    assert sup.machine.ctx.end_reason == "guest_hangup"
+    _timers_match_the_machine(call)
+    await sup.aclose()
+
+
+async def test_d2_a_guest_leave_queued_behind_a_timer_pass_that_ran_a_later_timer() -> None:
+    """The pass is made at the deadline (C14 runs); the leave arrived earlier and waits behind it.
+    It is clamped to the machine's now, not refused: the ended call ignores it (E05)."""
+    call = await _transferred_call()
+    sup, ports = call.sup, call.ports
+    deadline = sup.machine.next_deadline()
+    assert deadline is not None
+    gate = asyncio.Event()
+    holder = asyncio.ensure_future(_hold(sup, gate))
+    await settle()
+    leave = _leave_event(call, "guest_left")  # arrived before the deadline
+    ports.now = deadline[0]
+    timer_pass = asyncio.ensure_future(sup.submit(None))
+    await settle()
+    guest = asyncio.ensure_future(sup.submit(leave))
+    await settle()
     gate.set()
     await holder
     await timer_pass
