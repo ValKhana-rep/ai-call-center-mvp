@@ -1088,6 +1088,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript.observe(event, result)
         lifecycle.observe(event, result)
         connected_once.observe(result)
+        if guard is not None and "call.connected" in result.audit:
+            guard.call_connected()
         escalations.observe(result.audit)
         if handoff is not None and (
             "ai.recovered" in result.audit or "returned_to_ai" in result.audit

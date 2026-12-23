@@ -176,6 +176,7 @@ class Call:
 
         def attach(session: Any) -> None:
             self.guard.attach(session)
+            self.guard.call_connected()  # the calls here are connected (armed once)
             session.on("close", lambda _e, s=session: self.guard.session_closed(s))
 
         self.factory = ModelSessionFactory(

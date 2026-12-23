@@ -8,3 +8,5 @@
   a failed admission). The worker also revokes and removes, because a request that timed out may
   have worked.
 - A late retry never removes or grants after a newer step for the same person.
+- The spend guard's maximum duration counts from the connected call, not from the first AI
+  session, so waiting for the guest no longer shortens it.
