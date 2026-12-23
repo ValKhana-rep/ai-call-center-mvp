@@ -548,19 +548,19 @@
     }
   ],
   "never_connected": {
-    "description": "A call that never reached call.connected (call-state rows T02-T05, never_connected: true). Not a counted scenario; S1-7, S1-8 and S2-8 assert these records when a call fails before connect.",
+    "description": "A call that never reached call.connected (call-state rows T02-T06, never_connected: true). Not a counted scenario; S1-7, S1-8 and S2-8 assert these records when a call fails before connect.",
     "call_vectors": [
       "V12a",
       "V16a",
       "V16b",
-      "V24"
-    ],
+      "V24",
+      "V42"],
     "end_reasons": [
       "guest_hangup",
       "no_show",
       "ai_unavailable",
-      "guest_lost"
-    ],
+      "guest_lost",
+      "max_duration"],
     "records": {
       "AI Session": {
         "count": "0 or 1",
