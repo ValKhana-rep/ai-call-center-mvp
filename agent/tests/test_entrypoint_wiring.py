@@ -531,16 +531,20 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     assert not answers  # each question went to this call's supervisor
 
 
-async def test_the_caller_channel_is_registered_once_even_when_the_first_session_fails(
-    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_the_caller_channel_is_registered_once_after_a_first_start_that_succeeded(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, first_fails: bool
 ) -> None:
-    """S1-4c F2: one registration of the caller's RPC methods per call, whichever session starts
-    first. The first start fails here; the later ones are reached through the same registration."""
+    """S1-4c F2 with F1's rule: one registration of the caller's RPC methods per call, and none
+    when the first start failed (that call is ending)."""
     from receptionist.caller_channel import RPC_METHODS
 
     monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
-    probe.start_errors.append(RuntimeError("MARKER-start"))
+    if first_fails:
+        probe.start_errors.append(RuntimeError("MARKER-start"))
     ctx = _Ctx(CALL_KEY, probe.events)
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
-    assert ctx.room.local_participant.registered == list(RPC_METHODS)
-    assert f"submit:{cc.EVENT_SESSION_FAILED}" in probe.events  # the call went on without it
+    for _ in range(3):
+        await asyncio.sleep(0)  # the failure is submitted from its own task
+    assert ctx.room.local_participant.registered == ([] if first_fails else list(RPC_METHODS))
+    assert (f"submit:{cc.EVENT_SESSION_FAILED}" in probe.events) is first_fails
