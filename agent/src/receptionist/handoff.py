@@ -1035,10 +1035,13 @@ class ConversationHold:
     not confirmed, or the human left, so the AI conversation continues. After a committed
     completion nothing is released: :func:`finish_handover` closes the session."""
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, *, stopped: Callable[[], bool] | None = None) -> None:
         self._session = session
         self._tasks: set[asyncio.Task[None]] = set()
         self._on = False
+        # True once the call's stop has begun (S1-4c F1, P8): a release that runs after it does
+        # not switch the conversation on again.
+        self._stopped = stopped
 
     @property
     def held(self) -> bool:
@@ -1063,6 +1066,9 @@ class ConversationHold:
         its switches still work, and the hold on; the first error is raised."""
         for task in list(self._tasks):
             task.cancel()
+        if self._stopped is not None and self._stopped():
+            self._on = False  # the call is ending: nothing is switched on again (P8)
+            return
         try:
             self._session.output.set_audio_enabled(True)
             self._session.input.set_audio_enabled(True)

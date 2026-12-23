@@ -942,7 +942,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         return agent_session_of(supervisor_ref.ai_session)
 
     current = CurrentSession(current_agent_session)
-    hold = ConversationHold(current)
+    hold = ConversationHold(current, stopped=lambda: trigger.stopping)
     silence = SilenceKeepalive()  # the silence frames that keep a held realtime session open
 
     def say_status(instructions: str) -> None:
