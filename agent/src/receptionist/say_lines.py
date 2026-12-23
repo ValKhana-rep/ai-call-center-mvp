@@ -6,8 +6,10 @@ The state machine emits ``ai.say:<line>`` (``transition``, ``no_recipients``, ``
 to :class:`LineSpeaker`. ``call-state.md`` lists the effects; only ``transition`` emits
 ``ai.line_done``, which the state machine waits for before it holds the caller.
 
-No pre-rendered audio exists yet (L-a in S1-5), so every line uses the agent's ``generate_reply``
-fallback. ``audio_for`` is the hook for pre-rendered audio.
+No pre-rendered audio exists yet (L-a in S1-5), so a line uses the agent's ``generate_reply``
+fallback, except a line asked for while the ``escalate`` tool call is open: with a realtime model it
+travels in the tool result (:meth:`LineSpeaker.in_tool`). ``audio_for`` is the hook for pre-rendered
+audio.
 
 The handler never waits on playout: it runs inside the supervisor lock, and submitting
 ``ai.line_done`` takes that lock. Playout is awaited in a tracked background task.
@@ -22,6 +24,7 @@ from typing import Any, Final
 
 from livekit import rtc
 from livekit.agents import AgentSession
+from livekit.agents.voice.events import SpeechCreatedEvent
 from livekit.agents.voice.speech_handle import SpeechHandle
 
 from receptionist.model_session import ModelSession
@@ -74,6 +77,12 @@ RECOVERY_TAIL: Final = (
     "told you."
 )
 
+# The lines the machine asks for while the escalate tool call is still open (T10 and T11).
+TOOL_LINES: Final = frozenset({LINE_TRANSITION, LINE_NO_RECIPIENTS})
+# The tool result stays in the conversation, so the rule is for this one reply only.
+TOOL_LINE_TAIL: Final = " Do not call any tool in this reply; afterwards carry on as normal."
+ESCALATE_TOOL: Final = "escalate"  # the tool whose result carries the line
+
 AudioSource = Callable[[str], AsyncIterable[rtc.AudioFrame] | None]
 
 
@@ -89,6 +98,31 @@ def agent_session_of(ai: object) -> AgentSession[Any] | None:
     if isinstance(ai, AgentSession):
         return ai
     return None
+
+
+def answers_tool_results(session: Any) -> bool:
+    """Whether the session's model answers a tool result by itself (a realtime model such as
+    Gemini Live). The text pipeline does not: its session has no realtime model."""
+    try:
+        capabilities = session.current_agent.realtime_llm_session.capabilities
+        return bool(capabilities.auto_tool_reply_generation)
+    except AttributeError, RuntimeError:
+        return False
+
+
+def escalate_results(session: Any, words: str) -> int:
+    """How many ``escalate`` results that carry ``words`` the SDK has handed to the session's model
+    plugin. The result of another escalation (a callback, a message) does not count. The SDK hands
+    a result over when no speech is current or queued (livekit-agents 1.8.12,
+    agent_activity.py:5044, update_chat_ctx); the plugin then queues it for Gemini."""
+    items = session.current_agent.realtime_llm_session.chat_ctx.items
+    return sum(
+        1
+        for item in items
+        if item.type == "function_call_output"
+        and item.name == ESCALATE_TOOL
+        and words in item.output
+    )
 
 
 class LineSpeaker:
@@ -121,6 +155,11 @@ class LineSpeaker:
         # Bumped by every line request and every cut: a line waiting on the callback record speaks
         # only if nothing newer has been asked or cut in the meantime.
         self._generation = 0
+        # The escalate tool call that is open now (in_tool): the line it asked for, with its
+        # generation, and the listener for the model's own reply to the tool result.
+        self._in_tool = False
+        self._tool_line: tuple[str, int] | None = None
+        self._armed: Callable[[], object] | None = None
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(work)
@@ -131,6 +170,7 @@ class LineSpeaker:
         head, _, arg = effect.partition(":")
         if head == "ai.say_cut":
             self._generation += 1
+            self._disarm()
             handle = self._handle
             if handle is not None and not handle.done():
                 handle.interrupt(force=True)
@@ -145,6 +185,108 @@ class LineSpeaker:
             return
         await self._say(arg)
 
+    async def in_tool[T](self, work: Awaitable[T]) -> tuple[T, str | None]:
+        """Run ``work`` (the machine's step for an escalation) while the ``escalate`` tool call is
+        open. Returns its result and the words the tool result must carry, or ``None``.
+
+        A reply asked for from inside an open tool call is never heard. Gemini answers nothing until
+        it has the tool's result, and the SDK sends that result only when no speech is current or
+        queued (livekit-agents 1.8.12, agent_activity.py:5044): the two wait for each other until
+        the plugin gives up after 5 s (realtime_api.py:970). So a line asked for here (T10, T11) is
+        put in the tool result, and the model's own reply to that result is the line. A recorded
+        line, once there is one, plays at once instead; if it cannot, the tool result takes over.
+        For ``transition`` the first reply after the result is followed and its end starts the hold;
+        the machine's ``transition_line`` timer stays the backstop. A model that does not answer
+        tool results by itself keeps the requested reply."""
+        self._in_tool = True
+        self._tool_line = None
+        try:
+            result = await work
+            return result, await self._tool_words()
+        finally:
+            self._in_tool = False
+            self._tool_line = None
+
+    async def _tool_words(self) -> str | None:
+        """The words for the tool result, chosen before the tool returns; ``None`` when no line
+        was asked for, it is no longer wanted, or a recorded line plays instead."""
+        asked = self._tool_line
+        if asked is None:
+            return None
+        line, generation = asked
+        promised = await self._may_promise() if self._promises_callback(line) else False
+        if not self._still_wanted(generation):
+            return None
+        text = self._text_for(line, promised=promised)
+        session = agent_session_of(self._current_ai())
+        if text is None or session is None:
+            return None
+        handle = self._say_recorded(line, session)
+        if handle is not None:
+            self._follow(line, handle)  # local audio: it needs neither the model nor the result
+            return None
+        words = text + TOOL_LINE_TAIL
+        if line == LINE_TRANSITION:
+            self._follow_next_reply(session, words)
+        self._audit(f"say.in_tool_result:{line}")
+        return words
+
+    def _follow_next_reply(self, session: AgentSession[Any], words: str) -> None:
+        """Take the first reply the model starts by itself AFTER the SDK handed the tool result with
+        ``words`` to the plugin as the transition line. Armed before the tool returns. A reply that
+        starts earlier (the caller spoke while the tool call was open) is not the line and does not
+        use up the listener; when no later reply starts, the ``transition_line`` timer starts the
+        hold. A reply that arrives between the hand-over and Gemini reading the result is taken as
+        the line (README L-83)."""
+        try:
+            given = escalate_results(session, words)
+        except Exception as exc:  # the escalation is committed: its tool result must not fail
+            logger.warning("line reply not followed (%s)", type(exc).__name__)
+            self._audit("say.not_followed")
+            return
+
+        def on_speech(event: SpeechCreatedEvent) -> None:
+            if event.user_initiated:
+                return  # a reply somebody asked for: not the answer to the tool result
+            if (
+                agent_session_of(self._current_ai()) is not session
+                or not self._floor_is_ai()
+                or (self._stopping is not None and self._stopping())
+            ):
+                self._disarm()  # another session, a hold, an end or a stop: no longer wanted
+                return
+            if escalate_results(session, words) <= given:
+                self._audit("say.reply_before_result")
+                return
+            self._disarm()
+            self._cut = False
+            self._handle = event.speech_handle
+            self._audit(f"say.played:{LINE_TRANSITION}")
+            self._spawn(self._after_own_reply(event.speech_handle))
+
+        session.on("speech_created", on_speech)
+        self._armed = lambda: session.off("speech_created", on_speech)
+
+    def _disarm(self) -> None:
+        armed, self._armed = self._armed, None
+        if armed is not None:
+            armed()
+
+    async def _after_own_reply(self, handle: SpeechHandle) -> None:
+        """The hold starts at once only when the caller heard the line. A reply without a word, or
+        one the caller talked over, leaves the hold to the ``transition_line`` timer."""
+        try:
+            await handle.wait_for_playout()
+        except Exception as exc:
+            logger.warning("line playout wait failed (%s)", type(exc).__name__)
+        if self._cut or self._handle is not handle:
+            return
+        words = any(getattr(item, "role", None) == "assistant" for item in handle.chat_items)
+        if handle.interrupted or not words:
+            self._audit(f"say.unspoken:{LINE_TRANSITION}")
+            return
+        await self._line_done()
+
     def _promises_callback(self, line: str) -> bool:
         """The lines that name a callback: the no-recipients line and the unanswered recovery."""
         if line == LINE_NO_RECIPIENTS:
@@ -153,6 +295,12 @@ class LineSpeaker:
 
     async def _say(self, line: str) -> None:
         self._generation += 1
+        self._disarm()
+        if self._in_tool and line in TOOL_LINES:
+            session = agent_session_of(self._current_ai())
+            if session is not None and answers_tool_results(session):
+                self._tool_line = (line, self._generation)
+                return
         if self._promises_callback(line):
             # The choice waits for the callback record: it is made in the playout task, never here.
             self._spawn(self._choose_then_play(line, self._generation))
@@ -163,23 +311,34 @@ class LineSpeaker:
             return
         await self._play(line, text)
 
-    async def _choose_then_play(self, line: str, generation: int) -> None:
-        promised = False
-        if self._promise is not None:
-            try:
-                promised = await self._promise()
-            except Exception as exc:
-                logger.warning("callback promise not decided (%s)", type(exc).__name__)
-        # The record was awaited: say nothing if the floor moved (or the call ended, whose floor is
-        # none) or another line was asked or cut meanwhile. Nothing is spoken over anyone.
+    async def _may_promise(self) -> bool:
+        """Whether the callback may be promised; a check that fails is no promise."""
+        if self._promise is None:
+            return False
+        try:
+            return await self._promise()
+        except Exception as exc:
+            logger.warning("callback promise not decided (%s)", type(exc).__name__)
+            return False
+
+    def _still_wanted(self, generation: int) -> bool:
+        """Read after the callback record was awaited: say nothing if the floor moved (or the call
+        ended, whose floor is none), another line was asked or cut meanwhile, or the call stopped.
+        Nothing is spoken over anyone."""
         if not self._floor_is_ai():
             self._audit("say.skipped_floor")
-            return
+            return False
         if generation != self._generation:
             self._audit("say.cut")
-            return
+            return False
         if self._stopping is not None and self._stopping():
             self._audit("say.skipped_stopping")  # the call stopped while the record was awaited
+            return False
+        return True
+
+    async def _choose_then_play(self, line: str, generation: int) -> None:
+        promised = await self._may_promise()
+        if not self._still_wanted(generation):
             return
         text = self._text_for(line, promised=promised)
         if text is None:
@@ -199,6 +358,23 @@ class LineSpeaker:
             return LINE_NO_RECIPIENTS_TWIN
         return LINE_INSTRUCTIONS.get(line) or None
 
+    def _say_recorded(self, line: str, session: AgentSession[Any]) -> SpeechHandle | None:
+        """The recorded audio of ``line``, asked for once; ``None`` without one or when it fails."""
+        frames = self._audio_for(line)
+        if frames is None:
+            return None
+        try:
+            return session.say("", audio=frames, add_to_chat_ctx=False, allow_interruptions=False)
+        except Exception as exc:
+            logger.warning("line audio failed (%s)", type(exc).__name__)
+            return None
+
+    def _follow(self, line: str, handle: SpeechHandle) -> None:
+        self._cut = False
+        self._handle = handle
+        self._audit(f"say.played:{line}")
+        self._spawn(self._after(line, handle))
+
     async def _play(self, line: str, text: str) -> None:
         session = agent_session_of(self._current_ai())
         if session is None:
@@ -207,16 +383,7 @@ class LineSpeaker:
                 # Nobody can play the line: the hold must not wait for it.
                 self._spawn(self._line_done())
             return
-        self._cut = False
-        handle: SpeechHandle | None = None
-        frames = self._audio_for(line)
-        if frames is not None:
-            try:
-                handle = session.say(
-                    "", audio=frames, add_to_chat_ctx=False, allow_interruptions=False
-                )
-            except Exception as exc:
-                logger.warning("line audio failed (%s)", type(exc).__name__)
+        handle = self._say_recorded(line, session)
         if handle is None:
             try:
                 handle = session.generate_reply(instructions=text, allow_interruptions=False)
@@ -227,9 +394,7 @@ class LineSpeaker:
                 if line == LINE_TRANSITION:
                     self._spawn(self._line_done())
                 return
-        self._handle = handle
-        self._audit(f"say.played:{line}")
-        self._spawn(self._after(line, handle))
+        self._follow(line, handle)
 
     async def _after(self, line: str, handle: SpeechHandle) -> None:
         try:
