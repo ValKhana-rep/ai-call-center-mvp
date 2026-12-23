@@ -48,6 +48,7 @@ async def _wired(
             await call.ports.remove_participant(identity, 0)
 
         runtime._on_transferred = committed
+        runtime._on_late_commit = sup.late_commit
         runtime._remove = remove
         runtime._admit_staff = sup.admit_staff
         runtime._admitting = sup.admitting

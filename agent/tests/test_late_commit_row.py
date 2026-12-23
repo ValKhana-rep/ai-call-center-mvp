@@ -104,3 +104,17 @@ async def test_an_end_racing_the_row_marks_nothing(how: str) -> None:
     await asyncio.sleep(0.1)
     assert sent == [("handoff.reset_after_recovery", "staff_left")]
     await sup.aclose()
+
+
+async def test_a_late_commit_during_an_admission_goes_through_the_hold_to_the_ai() -> None:
+    ports = _Wired()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    await _at(sup, ports, 10, cc.EVENT_AI_ESCALATE, live=True, recipients=2)
+    await _at(sup, ports, 13, cc.EVENT_AI_LINE_DONE)
+    await _at(sup, ports, 20, cc.EVENT_STAFF_CLAIMED, sid="s1", identity="staff-1")
+    assert await sup.late_commit()
+    assert (sup.machine.state, sup.machine.ctx.recovery_reason) == ("ai_recovery", "staff_left")
+    assert not await sup.late_commit()  # nothing left to take it
+    await sup.aclose()
+    assert not await sup.late_commit()
