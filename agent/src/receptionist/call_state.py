@@ -4,8 +4,10 @@ in ``docs/receptionist/contracts/tools/check-call-state.mjs`` (contract ``acc-re
 The rows come from ``call_state.json`` (a byte copy of the contract's vectors document), so the
 table is data, not a second transcription. This module has no asyncio, no livekit and no I/O at
 step time: :class:`CallStateMachine` takes events with absolute times and returns what the
-supervisor must do. Time never goes backwards, a timer event is accepted only for the instant it
-is armed, and ``ended`` is terminal. A step that cannot be applied returns :class:`Refused` and
+supervisor must do. It reads no clock: an event's ``at_ms`` judges it, and its ``effect_ms`` (when
+the caller's step takes effect) is what the new timers count from. Time never goes backwards, a
+timer event is accepted only for the instant it is armed, and ``ended`` is terminal. A step that
+cannot be applied returns :class:`Refused` and
 leaves the state unchanged; nothing here raises for bad input.
 """
 
@@ -97,6 +99,9 @@ class Event:
     # A timer input that was queued before the previous input was consumed. It is accepted only
     # by a row that ignores late events (audit late_event.ignored), so it cannot end a live call.
     queued: bool = False
+    # When the step takes effect, read once by the caller: the timers the row arms count from it,
+    # except max_call, which counts from at_ms. None, or earlier than at_ms: at_ms.
+    effect_ms: int | None = None
 
 
 @dataclass
@@ -386,6 +391,10 @@ class CallStateMachine:
             if at <= now_ms
         ]
 
+    def drop_timer(self, name: str) -> None:
+        """Disarm a timer whose own event the machine refused: left armed, it stays due for ever."""
+        self._ctx.timers.pop(name, None)
+
     def step(self, ev: Event) -> Transition | Refused:
         ctx = self._ctx
         if ev.at_ms < ctx.now:
@@ -454,8 +463,13 @@ class CallStateMachine:
                 ctx.timers.clear()
             else:
                 ctx.timers.pop(name, None)
+        # ctx.now stays the event's time (inputs are ordered and judged by it). The new timers
+        # count from the effect, so a wait never eats them. max_call does not: the call may never
+        # outlast its reservation because of a wait (call-state.md section 3).
+        effect = ctx.now if ev.effect_ms is None else max(ev.effect_ms, ctx.now)
         for name in timers.get("start") or ():
-            at = timer_deadline(name, ctx, self._settings, ctx.now)
+            base = ctx.now if name == cc.TIMER_MAX_CALL else effect
+            at = timer_deadline(name, ctx, self._settings, base)
             if at is not None:
                 ctx.timers[name] = at
 

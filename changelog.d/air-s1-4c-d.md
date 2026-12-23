@@ -6,3 +6,4 @@
 - A closed call refuses every action (409 `call_ended`) and arms nothing; a shutdown revokes its capabilities. The staff member is present only while the worker's own room connection is up. The capability key is refused when it is the same HMAC key as the admission key or the LiveKit secret, and when group or other can read its file.
 - Hold and resume keep the same admission; leaving the admitted states, a change of staff member and the end of the call revoke the call's capabilities.
 - `worker.reply` is a wired no-op, so the reply is no longer audited as unhandled.
+- A step that waited for the call's queue no longer ends the call by its own wait: the timers it arms count from when it takes effect (the call's maximum length still counts from the join, by arrival), and a timer pass is judged at the time it was made, so a return in time is not beaten by a late pass. A timer the state table refuses is dropped and audited instead of being retried for ever.

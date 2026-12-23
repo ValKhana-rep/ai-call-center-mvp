@@ -379,14 +379,16 @@ class CallSupervisor:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time. ``when`` is read inside the lock: when it
         is false the input is dropped (nothing changes). An input keeps the time it arrived with:
-        the clamp to the machine's own now is made in :meth:`_dispatch`, for every input."""
+        the clamp to the machine's own now is made in :meth:`_dispatch`, for every input. A timer
+        pass is an input too: its time is read here, before the lock, so a pass queued behind a
+        slow step never runs a timer that an input waiting behind it was in time for."""
+        arrived = self._ports.now_ms() if event is None else event.at_ms
         async with self._lock:
             if self._closed:  # shut down: no input changes the call or starts anything
                 return None
             if when is not None and not when():
                 return None
-            now = event.at_ms if event is not None else self._ports.now_ms()
-            await self._advance_timers(now)
+            await self._advance_timers(arrived)
             result: Transition | Refused | None = None
             if event is not None:
                 result = await self._dispatch(event)
@@ -432,7 +434,14 @@ class CallSupervisor:
             at, name = nxt
             # A silence-check timer carries the stamp of the check it belongs to (row G11).
             check = self._machine.ctx.verify_seq if name == cc.TIMER_FLOOR_VERIFY else None
-            await self._dispatch(Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check))
+            event = Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check)
+            result = await self._dispatch(event)
+            if isinstance(result, Refused) and self._machine.ctx.timers.get(name) == at:
+                # Not possible for a timer the machine armed. Left armed it would be retried for
+                # ever, under the lock: drop it, loudly, and run the rest.
+                logger.error("timer refused and dropped (%s: %s)", name, result.reason)
+                self._ports.audit("timer.dropped")
+                self._machine.drop_timer(name)
 
     # -- transitions ---------------------------------------------------------------------------
 
@@ -442,10 +451,15 @@ class CallSupervisor:
         on_commit: Callable[[tuple[int, str | None]], None] | None = None,
     ) -> Transition | Refused:
         before = self._machine.state
+        at_ms = event.at_ms
         if not event.name.startswith(cc.TIMER_EVENT_PREFIX):
             # The one clamp for every input (round 4): an input that waited keeps its arrival time,
             # but never an earlier time than the machine's own now. Timers keep their deadline.
-            event = replace(event, at_ms=max(event.at_ms, self._machine.ctx.now))
+            at_ms = max(at_ms, self._machine.ctx.now)
+        # When this step takes effect: read once, under the lock. The row's new timers and the
+        # published durations count from it (round 5).
+        effect_ms = max(self._ports.now_ms(), at_ms)
+        event = replace(event, at_ms=at_ms, effect_ms=effect_ms)
         result = self._machine.step(event)
         if isinstance(result, Refused) and result.reason == "time_backwards":
             # Not possible for an input of the supervisor after the clamp: loud, never silent.
@@ -463,14 +477,14 @@ class CallSupervisor:
             self._revoke()
         for name in result.audit:
             self._ports.audit(name)
-        self._track_hold()
+        self._track_hold(effect_ms)
         self._notify_transition(event, result)
         effects = result.effects
         # call-state.md section 4: the final metadata is written before the effects settle the
         # ledger and end the session, so an ended call's record is never behind its end.
         final = result.epoch_changed and self._machine.ended
         if final:
-            self._publish(result)
+            self._publish(result, effect_ms)
         if cc.EFFECT_AWAIT_FINALIZATION in effects:
             # The finalization task runs the Frappe writes listed before the barrier and the
             # effects after it (the end session last), outside this serial queue, retrying each
@@ -486,7 +500,7 @@ class CallSupervisor:
             for effect in effects:
                 await self._run_guarded(effect)
         if result.epoch_changed and not final:
-            self._publish(result)
+            self._publish(result, effect_ms)
         return result
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
@@ -507,12 +521,12 @@ class CallSupervisor:
             logger.warning("call effect failed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
 
-    def _track_hold(self) -> None:
+    def _track_hold(self, effect_ms: int) -> None:
         """Note when the current hold began, for the clock in the room metadata."""
         if self._machine.ctx.hold is None:
             self._hold_since = None
         elif self._hold_since is None:
-            self._hold_since = self._machine.ctx.now
+            self._hold_since = effect_ms
 
     async def _run_effect(self, effect: str) -> None:
         head, _, arg = effect.partition(":")
@@ -999,8 +1013,9 @@ class CallSupervisor:
     ) -> tuple[int, str | None]:
         """The queued step of a verified capability, under the same lock as every transition: the
         consume-time recheck (HC section 4, checks 0-5), then the state table. The recheck reads the
-        wall clock when the step runs, not when the request arrived. The input is stamped inside the
-        lock. A refused input that the table does not own leaves no state behind.
+        wall clock when the step runs, not when the request arrived. The input keeps its arrival
+        time (``arrived_ms``; without one, the time read before the lock). A refused
+        input that the table does not own leaves no state behind.
 
         The claim (:class:`StepClaim`) is taken "started" after the timers and the closed checks,
         directly before the consume and the state step, with no await between the claim and the
@@ -1008,8 +1023,8 @@ class CallSupervisor:
         before the commit is not applied (503); after it, the answer stays as given."""
         claim = claim if claim is not None else StepClaim()
         try:
+            arrived = self._ports.now_ms() if arrived_ms is None else arrived_ms
             async with self._lock:
-                arrived = self._ports.now_ms() if arrived_ms is None else arrived_ms
                 return await self._claimed_step(
                     claims, live_of=live_of, claim=claim, arrived_ms=arrived
                 )
@@ -1141,11 +1156,10 @@ class CallSupervisor:
                 return False
         return True
 
-    def _clock(self) -> dict[str, int | None]:
-        """Durations at this write, from the call's own clock (room-metadata.md). Clients add
-        their own elapsed time since the write arrived."""
+    def _clock(self, now: int) -> dict[str, int | None]:
+        """Durations at this write (``now``: when its step took effect), from the call's own clock
+        (room-metadata.md). Clients add their own elapsed time since the write arrived."""
         ctx = self._machine.ctx
-        now = ctx.now
         timers = ctx.timers
 
         def ahead(name: str) -> int | None:
@@ -1169,7 +1183,7 @@ class CallSupervisor:
             "max_call_in_ms": bounded(ahead(cc.TIMER_MAX_CALL)),
         }
 
-    def _publish(self, result: Transition) -> None:
+    def _publish(self, result: Transition, effect_ms: int) -> None:
         meta: dict[str, Any] = dict(result.metadata)
         meta[cc.META_ESCALATIONS] = {
             "count": meta[cc.META_ESCALATIONS],
@@ -1180,7 +1194,7 @@ class CallSupervisor:
             cc.META_EPOCH: result.epoch,
             cc.META_CALL_KEY: self._call_key,
             **meta,
-            cc.META_CLOCK: self._clock(),
+            cc.META_CLOCK: self._clock(effect_ms),
         }
         payload = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
         latest = self._meta_latest

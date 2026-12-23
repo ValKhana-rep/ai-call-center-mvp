@@ -433,8 +433,9 @@ class CallEndTrigger:
     still queued after ``END_BACKSTOP_MS``, and only while the state is not ``ended`` (so a running
     finalization is never cut off). The job is shut down at most once.
 
-    The inputs are stamped inside the supervisor's lock (``when``), so a queued input never goes
-    back in time. A provider error is applied only if ``when`` still holds there (its session is the
+    An input is stamped when it is made, before the supervisor's lock; ``when`` is read inside it,
+    and the supervisor never lets a queued input go back in time. A provider error is applied only
+    if ``when`` still holds there (its session is the
     current one and the state has its row); otherwise it is ignored, the pending flag is cleared,
     and nothing is shut down. :attr:`stopping` is true from the request until its outcome is
     known, so no model turn starts after a stop, and it stays true once a stop or an error has

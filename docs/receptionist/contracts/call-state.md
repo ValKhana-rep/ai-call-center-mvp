@@ -58,6 +58,23 @@ The 15-minute production maximum is not exercised by the 6-10-minute campaign ca
 
 Every input is one event. The supervisor processes inputs one at a time (a single serial queue per call); an input that arrives while another is being processed waits. Timers are inputs too (`timer.<name>`), fired from the worker's monotonic clock; a timer that fires while another input is queued or running waits in the queue like any input, so it can be consumed after an input that cancelled it. `timer.floor_verify` therefore carries the stamp of its check and is discarded when stale (G11).
 
+**Which time judges an input.** An input is ordered and judged by the time it **arrived**, never earlier than the machine's own time; a timer input by its exact deadline. A timer pass is an input too: it runs the timers due at the time the pass was made, not at the time it reached the head of the queue. The machine's time never goes back.
+
+**Which time a timer counts from.** A step also has one **effect** time: when the queue takes it, read once, never earlier than the time that judges it. Arrival and effect differ only when the step waited (or a timer ran late).
+
+| Timer | Counts from |
+|---|---|
+| `connect_timeout` | the start of the call (the machine's creation); no row arms it |
+| `max_call` | **arrival** of `call.connected` (also `connected_at`): no wait lengthens a call past its reservation |
+| `transition_line`, `invite_renotify`, `initial_hold_max` | effect |
+| `staff_hold_soft`, `staff_hold_hard` | effect; the hard limit stays capped at `connected_at + max_call_ms - recovery_reserve_ms`, so a hold that took effect after that instant expires at once |
+| `staff_grace`, `guest_grace` | effect |
+| `floor_verify` | effect |
+| `recovery_start` | effect |
+| `end_flush`, `finalize_window` | effect |
+
+So a timer row run late arms its own timers from the effect, and one late pass cannot run through a chain of them.
+
 | Event | Source | Payload |
 |---|---|---|
 | `call.connected` | supervisor: guest present and first model session started | `sid` (guest connection) |

@@ -45,7 +45,7 @@ async def _lock(call_or_sup: Any) -> tuple[asyncio.Event, asyncio.Task[None]]:
 
 async def _start(work: Any) -> asyncio.Task[Any]:
     """Run ``work`` as far as it can now: it queues behind the lock."""
-    task = asyncio.ensure_future(work)
+    task: asyncio.Task[Any] = asyncio.ensure_future(work)
     await settle()
     return task
 
@@ -477,5 +477,3 @@ async def test_a_timer_the_machine_refuses_is_audited_dropped_and_the_others_sti
     await settle()
     _goes_on(call, "ai_active")  # the hard limit behind it ran (T74)
     await call.sup.aclose()
-
-
