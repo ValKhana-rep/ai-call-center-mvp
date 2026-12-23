@@ -10,3 +10,7 @@
   T34), instead of leaving them in the hold.
 - A failed grant whose first step was answered asks for no second removal, so the silence check is
   not used up.
+- A planned shutdown with a live call deletes the room, after the records are written, so a
+  stalled deletion holds up none of them. Restart when no call is live (L-88).
+- An answered revoke or removal proves silence also while a microphone or leave waits; only the
+  guest's and the call's staff's waits leave the connection unproven.
