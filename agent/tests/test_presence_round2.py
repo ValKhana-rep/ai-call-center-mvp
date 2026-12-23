@@ -16,7 +16,6 @@ from receptionist.room_adapter import LiveKitFloorPorts
 from tests.grant_support import STAFF, Call, server, short_limits, until
 from tests.livekit_socket import SocketServer
 from tests.real_room import DOWN, HUNG_UP, UP, RealRoom
-from tests.test_late_commit_row import _late_commit
 from tests.test_lost_connections import SECOND, _at, _Wired
 from tests.test_supervisor import _connected, _supervisor
 
@@ -138,9 +137,9 @@ async def test_the_runtime_is_free_for_the_next_handoff_after_a_late_commit(
     credential: Any,
     trusted_credential: Any,
 ) -> None:
+    from tests.handoff_support import STAFF_USER, live_mic
     from tests.test_grant_completion import _wired
     from tests.test_grant_late_commit import _SlowReply
-    from tests.handoff_support import STAFF_USER, live_mic
 
     call = Call(server)
     async with _wired(call, site, credential, trusted_credential) as h:
@@ -189,8 +188,6 @@ async def test_a_loss_after_the_shutdown_is_not_noted() -> None:
 
 
 def test_every_row_that_ends_a_hold_says_how() -> None:
-    table = json.loads(
-        (Path(cc.__file__).parent / "call_state.json").read_text(encoding="utf-8")
-    )
+    table = json.loads((Path(cc.__file__).parent / "call_state.json").read_text(encoding="utf-8"))
     rows = {row["id"] for row in table["transitions"] if "hold.ended" in row["audit"]}
     assert rows - set(HOLD_END_HOW) == set()

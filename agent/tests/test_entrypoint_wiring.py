@@ -20,11 +20,11 @@ from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
 from receptionist.call_wiring import close_wiring
 from receptionist.config import ConfigError
 from receptionist.handoff import ConversationHold
+from receptionist.presence import RoomPresence
 from receptionist.recovery import RecoveryStarter
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
 from receptionist.usage import CallUsageLedger, UsageAggregate
-from receptionist.presence import RoomPresence
 from tests.test_spend_guard import spend_settings
 
 CALL_KEY = "acc-call-" + "0" * 26

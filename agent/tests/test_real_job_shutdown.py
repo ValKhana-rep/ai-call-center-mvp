@@ -285,7 +285,7 @@ async def test_the_records_are_written_before_the_room_is_deleted(
             await crash.wait()
             raise RuntimeError("synthetic crash in the middle of the call")
 
-        real = agent.CallSupervisor
+        real = agent.CallSupervisor  # type: ignore[attr-defined]
         monkeypatch.setattr(
             real, "done", property(lambda _self: SimpleNamespace(wait=fail, set=lambda: None))
         )
