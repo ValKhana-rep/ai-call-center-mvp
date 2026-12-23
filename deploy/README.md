@@ -545,13 +545,11 @@ The key is 32 random bytes, written as base64url text without padding (43 charac
 - `ACC_CALL_ACTION_KEY` in `RECEPTIONIST_SECRETS_DIR`, owned by the worker's user (UID 10001). The worker reads it at `/run/secrets/ACC_CALL_ACTION_KEY`. The entrypoint does not load it into the environment.
 - `acc_call_action_key` in a host directory you choose (`<FRAPPE_KEY_DIR>`), owned by Frappe's user (UID 1000). The overlay `compose.call-action.yaml` mounts it read-only at `/run/secrets/acc_call_action_key`, in the `backend` service only.
 
-Why two files: the worker refuses a key file that group or others can read, and the two sides run as different users, so one file cannot serve both at mode 400. Why text: the worker's checks can refuse a raw 32-byte file, so the key is stored as base64url text, which both sides read the same way (they strip whitespace and use the file's text bytes, at least 32 bytes).
-
-The key must differ from `ACC_CALL_ADMISSION_KEY` and from `LIVEKIT_API_SECRET`. The worker refuses a call-action key equal to either. Never print the key, never commit it, and never paste it into a chat or an issue.
+Why two files: the worker refuses a key file that group or others can read, and the two sides run as different users. Why text: both sides read the same text bytes. The key must differ from `ACC_CALL_ADMISSION_KEY` and from `LIVEKIT_API_SECRET`. The worker refuses a call-action key equal to either. Never print the key, never commit it, and never paste it into a chat or an issue.
 
 ### Make the two files
 
-Under rootless Docker the host sees the subordinate UIDs, not 1000 and 10001, so the owners must be set from inside a container. This one command runs once, with the receptionist image you already built (`RECEPTIONIST_IMAGE`, a Debian-based image with `sh` and the coreutils). Its entrypoint is the worker's, so `--entrypoint sh` replaces it. The command uses no network, sets `umask 077`, refuses to overwrite either file, stops if a directory does not exist (`--mount` never creates one), and prints nothing of the key:
+Under rootless Docker the host sees the subordinate UIDs, not 1000 and 10001, so the owners must be set from inside a container. If the command stops part way, remove whatever it wrote (Turning off, step 4) before you run it again. This one command runs once, with the receptionist image you already built (`RECEPTIONIST_IMAGE`, a Debian-based image with `sh` and the coreutils). Its entrypoint is the worker's, so `--entrypoint sh` replaces it. The command uses no network, sets `umask 077`, refuses to overwrite either file, stops if a directory does not exist (`--mount` never creates one), and prints nothing of the key:
 
 ```bash
 docker run --rm --network none --user 0 --entrypoint sh \
@@ -572,7 +570,7 @@ docker run --rm --network none --user 0 --entrypoint sh \
   '
 ```
 
-If the command stops part way, remove whatever it wrote (see Turning off, step 4) before you run it again. Check owners and modes, which shows names, numbers and modes only, never content:
+Check owners and modes, which shows names, numbers and modes only, never content:
 
 ```bash
 docker run --rm --network none --user 0 --entrypoint stat \
@@ -581,7 +579,7 @@ docker run --rm --network none --user 0 --entrypoint stat \
   <RECEPTIONIST_IMAGE> -c '%u:%g %a %n' /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key
 ```
 
-Expect `10001:0 400` for the worker file and `1000:1000 400` for Frappe's file. A host-side `stat` shows the subordinate UIDs and is not the check. The check above runs as root, so it does not show that the worker can read its file. Run this one as the worker's user, UID 10001. It prints nothing and exits 0 when the file is readable:
+Expect `10001:0 400` for the worker file and `1000:1000 400` for Frappe's file. This check runs as root, so it does not prove that the worker can read its file. This one runs as the worker's user, prints nothing on success, and needs the secrets directory traversable for UID 10001 (fix the directory, never the key file):
 
 ```bash
 docker run --rm --network none --user 10001:0 --entrypoint test \
@@ -589,60 +587,61 @@ docker run --rm --network none --user 10001:0 --entrypoint test \
   <RECEPTIONIST_IMAGE> -r /worker/ACC_CALL_ACTION_KEY
 ```
 
-The secrets directory must be traversable for UID 10001 (search permission), or this check fails. Fix the directory's owner or mode. Do not widen the key file.
+### Recreate backend and frontend
+
+Used by operator step 3, Turning off step 3 and New key step 3. Run it only when no call is running. `$SNAP_DIR` is the runbook's snapshot directory.
+
+1. **Header overlay.** `<dc.sh>` does not add it. If `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, pass it before the subcommand in every call below, as `refresh.sh` does: `HDR_ARGS=(-f "$HOME/acc-hub-https/compose.nginx-header.yaml")`, otherwise `HDR_ARGS=()`. If the file is missing but `$HOME/acc-hub-https/header-overlay.required` exists, stop: the deployment requires it.
+2. **Mounts before.** Save the backend's mount destinations (paths only): `docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)" > "$SNAP_DIR/backend-mounts.before"`
+3. **Order.** `backend` first, then `frontend`. nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated:
+   `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate backend`
+   `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate --wait frontend`
+4. **Checks.**
+   a. The mounts differ from the saved list only by the key path (added in operator step 3, removed in Turning off step 3): `diff "$SNAP_DIR/backend-mounts.before" <(docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)")`
+   b. `backend` starts without `--wait`, so repeat for up to 60 seconds. If `ACC_FRONTEND_URL` is not set in your shell, set it as `refresh.sh` does: `ACC_FRONTEND_URL="${ACC_FRONTEND_URL:-http://$(<dc.sh> port frontend 8080 | head -n 1 | sed 's/^0\.0\.0\.0/127.0.0.1/')}"`
+   ```bash
+   for i in $(seq 12); do login=$(curl -s -o /dev/null -w '%{http_code}' "$ACC_FRONTEND_URL/login"); ping=$(curl -s -o /dev/null -w '%{http_code}' "$ACC_FRONTEND_URL/api/method/ping"); [ "$login" = 200 ] && [ "$ping" = 200 ] && break; sleep 5; done; echo "login $login ping $ping"
+   ```
+   Both must read 200. Otherwise stop.
+   c. With the header overlay in use (`HDR_ARGS` is set), the running nginx must still blank the identity headers: the gate of runbook section 3a(d), on a fresh dump. Continue only if the capture prints `capture ok` and the grep shows `"proxy_locations_failing":0` and `"identity_headers_logged":false`. Only these values print, no header value or dump content:
+   ```bash
+   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.conf" -- <dc.sh> "${HDR_ARGS[@]}" exec -T frontend nginx -T
+   bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-header-gate.json"
+   grep -o '"proxy_locations_failing":[0-9]*\|"identity_headers_logged":[a-z]*' "$SNAP_DIR/check-header-gate.json"
+   ```
 
 ### Operator order
 
-Each step must pass before the next one starts. Run the Frappe and worker commands from the repository root. `<dc.sh>` is the stack's own wrapper (section 14). Do not use the `FRAPPE_COMPOSE` array of section 3 for these commands: it does not carry the stack's other layers, so a recreate through it drops their mounts, such as the flow-runtime mount.
+Each step must pass before the next one starts. Run from the repository root. `<dc.sh>` is the stack's wrapper (section 14), but it does not carry the header overlay.
 
 1. **Versions.** Deploy the server and the worker versions that contain S1-4c A, B, C, D and F1. Server first, worker second.
 2. **Files.** Make the two files (above).
-3. **Frappe.** Add `-f <repo>/deploy/compose/compose.call-action.yaml` to `<dc.sh>`. Set `ACC_CALL_ACTION_FRAPPE_KEY_FILE=<FRAPPE_KEY_DIR>/acc_call_action_key` in the file given to that stack's `--env-file`. Check the wrapper before any recreate:
-   `<dc.sh> config` prints every value of the stack, so show only the mount lines:
-   `<dc.sh> config | grep -E '^ +(source|target):'`
-   The `backend` service must list its existing mounts and `/run/secrets/acc_call_action_key`. If one is missing, stop.
-   Set the site config key next. It holds the path inside the container, which is not a secret. Set it before the recreate, because gunicorn caches the site config for up to 60 seconds:
+3. **Frappe.** Add `-f <repo>/deploy/compose/compose.call-action.yaml` to `<dc.sh>`. Set `ACC_CALL_ACTION_FRAPPE_KEY_FILE=<FRAPPE_KEY_DIR>/acc_call_action_key` in the file given to that stack's `--env-file`. Set the site config key before the recreate, because gunicorn caches the site config for up to 60 seconds. It holds a path, not a secret:
    `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file /run/secrets/acc_call_action_key`
-   Then, with no call running (the worker uses Frappe during a call), recreate `backend`, and then `frontend`. nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated:
-   `<dc.sh> up -d --no-deps --force-recreate backend`
-   `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
-   Check that `/login` and `/api/method/ping` answer 200 through the frontend, as in section 8, step 5. Do not go on until both do:
-   `curl -s -o /dev/null -w '%{http_code}\n' "$ACC_FRONTEND_URL/login"`
-   `curl -s -o /dev/null -w '%{http_code}\n' "$ACC_FRONTEND_URL/api/method/ping"`
-4. **Worker variables.** In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d` with no call running. Use `up -d`: a changed Compose variable reaches the container only when Compose recreates it. A plain `restart` keeps the old environment. Put the two variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`: the `environment:` block sets them from `--env-file` first, so a value in `RECEPTIONIST_ENV_FILE` is replaced by the empty value.
-   `<desk-origin>` is the HTTPS origin the staff Desk is served from: scheme, host and port, with no path and no trailing slash. It is the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md). The placeholder form is `https://<hub-name>:<acc-https-port>`.
-5. **HTTPS mount.** Before adding the mount, check the HTTPS env file. It must have no `WORKER_HOLD_*` entry and no hold path in `SAME_ORIGIN_PATHS`; `check.sh` refuses those names. Remove any hold mount, or an earlier handoff mount at another path, first with the runbook's rollback helper, `acc_remove_mounts` ([`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md), section 7). Then add the `/acc-worker` mount by following sections 3a to 4 of that runbook, with `WORKER_HANDOFF_PATH=/acc-worker`. That one mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix.
-6. **Checks.** The handoff listener must be running (`HANDOFF_ENDPOINT_ENABLED=true`, section 12). Both checks are POSTs to the loopback port. The first, with a Desk origin and a token that is not valid, must print `401`. The second, with a foreign origin, must print `403`:
+   Then run **Recreate backend and frontend** above.
+4. **Worker variables.** In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. Use `up -d`: a plain `restart` keeps the old environment. Set the variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`, which the `environment:` block overrides. `<desk-origin>` is the staff Desk's HTTPS origin (`https://<hub-name>:<acc-https-port>`, no path, no trailing slash), the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md).
+5. **HTTPS mount.** Check the HTTPS env file first: it must have no `WORKER_HOLD_*` entry, since `check.sh` refuses unknown names. A hold path inside `SAME_ORIGIN_PATHS` is not refused by `check.sh`; it fails on its status. Remove any hold mount, or an earlier handoff mount at another path, with `acc_remove_mounts`. That helper removes every mount in its journal, the Desk at `/` included, and reads the journal in `$SNAP_DIR`: set `SNAP_DIR` to the directory of the run that added the mounts. With a new `SNAP_DIR` the journal is empty, nothing is removed, and the helper still succeeds. Section 4 of the runbook adds the mounts back. Then add the `/acc-worker` mount by following sections 3a to 4 of [`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md), with `WORKER_HANDOFF_PATH=/acc-worker`. One mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix. Section 4 also adds the website's call-token mount. That path does not work through Serve yet: Serve removes the prefix, and the worker answers only the full path. Its `SAME_ORIGIN_PATHS` entry would fail the after-check and stop the rollout. Solve this before you run this step.
+6. **Checks.** The handoff listener must be running (`HANDOFF_ENDPOINT_ENABLED=true`, section 12). Two POSTs to the loopback port: with a Desk origin and an invalid token, `401`; with a foreign origin, `403`:
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: <desk-origin>' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://foreign.invalid' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
-   Then check the Frappe side, still before the switch. The first command prints nothing and must exit 0: the backend's own user can read the key file. The second prints `set` and reads the key name only, not the value:
+   Then the Frappe side, still before the switch. The first command prints nothing and must exit 0 (the backend's user can read the key). The second prints `set` and names the key only:
    `<dc.sh> exec -T backend test -r /run/secrets/acc_call_action_key`
    `<dc.sh> exec -T backend grep -q '"ai_call_center_call_action_key_file"' sites/<site>/site_config.json && echo set`
-   `SAME_ORIGIN_PATHS` in the HTTPS env file must list both external paths, each with status `405`, next to its other entries:
-   `<WORKER_HANDOFF_PATH>/handoff/room-token|405,<WORKER_HANDOFF_PATH>/handoff/call-action|405`
-   `check.sh` sends a GET to each path, and the worker answers 405 to a GET on both: the room-token route accepts only POST and OPTIONS, and the call-action route answers 405 to every method except POST. Then run the after-check in the runbook (section 6).
-   Any other result stops the rollout. Do not continue to step 7.
+   Set `SAME_ORIGIN_PATHS` in the HTTPS env file to the two external paths with status `405`:
+   `SAME_ORIGIN_PATHS=<WORKER_HANDOFF_PATH>/handoff/room-token|405,<WORKER_HANDOFF_PATH>/handoff/call-action|405`
+   `check.sh` sends a GET. The worker answers 405 to a GET on both: room-token accepts only POST and OPTIONS, and call-action answers 405 to every method but POST. Run the after-check (runbook section 6). Any other result stops the rollout.
 7. **Last: the switch.** In the Desk, open AI Settings and set the Check field `call_hold_recovery_enabled` to 1, then save. Nothing before this step may enable it.
 
 ### Turning off
 
-1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed: Frappe reads the flag on each request. A signed request stays valid for up to 60 seconds (the default). The panel does not read this flag: it still shows the buttons on a live call, and a press answers with an error. That is expected.
-2. Wait 60 seconds. Then, in the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values, and, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
-3. Remove the site config key (the value `None` deletes it): `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Then remove `-f <repo>/deploy/compose/compose.call-action.yaml` from `<dc.sh>`. With no call running, recreate `backend`, and then `frontend`:
-   `<dc.sh> up -d --no-deps --force-recreate backend`
-   `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
-   Check `/login` and `/api/method/ping` as in operator step 3.
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed. A signed request is valid for up to 60 seconds, and the panel keeps its buttons until reload; a press then answers with an error.
+2. Wait 60 seconds. Then set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values in the worker's `--env-file`, and, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
+3. Remove the site config key (`None` deletes it): `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Remove `-f <repo>/deploy/compose/compose.call-action.yaml` from `<dc.sh>`, then run **Recreate backend and frontend** above.
 4. Delete both files with a container, the same way they were made:
    `docker run --rm --network none --user 0 --entrypoint rm --mount type=bind,source="<RECEPTIONIST_SECRETS_DIR>",target=/worker --mount type=bind,source="<FRAPPE_KEY_DIR>",target=/frappe <RECEPTIONIST_IMAGE> -f /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key`
 
 ### New key
 
-There is no overlap: a new key is never accepted next to the old one.
-
-1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed. Wait 60 seconds.
-2. Delete both files (Turning off, step 4), then make the two files again with the same command. Run these two steps back to back, with no recreate in between: a `backend` that starts with the overlay listed and no key file does not start.
-3. With no call running, recreate `backend`, then `frontend`, and check `/login` and `/api/method/ping` as in operator step 3:
-   `<dc.sh> up -d --no-deps --force-recreate backend`
-   `<dc.sh> up -d --no-deps --force-recreate --wait frontend`
-   Then recreate the worker, still with no call running: `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d --force-recreate`. `--force-recreate` is required: the settings did not change, so a plain `up -d` leaves the worker running with the old key.
-4. Check as in operator step 6, then set `call_hold_recovery_enabled` to 1 last.
+1. Set `call_hold_recovery_enabled` to 0 in AI Settings, then wait 60 seconds. There is no overlap: a new key is never accepted next to the old one.
+2. Delete both files (Turning off, step 4) and make the two files again. Run these back to back: a `backend` that starts with the overlay listed and no key file does not start.
+3. Run **Recreate backend and frontend** above. Then, with no call running, recreate the worker with `--force-recreate` (`docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d --force-recreate`). A plain `up -d` would leave the old key in the worker. Check as in operator step 6, then set `call_hold_recovery_enabled` to 1 last.
