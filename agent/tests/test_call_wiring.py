@@ -268,6 +268,8 @@ async def test_ledger_settle_flushes_then_settles_and_end_session_follows_the_fl
     order: list[str] = []
 
     class Supervisor:
+        machine = SimpleNamespace(ctx=SimpleNamespace(end_reason=None))
+
         async def flush_metadata(self, timeout_ms: int) -> bool:
             order.append(f"flush:{timeout_ms}")
             return True

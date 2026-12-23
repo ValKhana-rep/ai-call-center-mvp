@@ -356,9 +356,11 @@ def _disconnect_name(participant: Any) -> str:
 
 async def route_joined(supervisor: Any, ports: Any, guest_identity: str, participant: Any) -> None:
     """A participant joined: the guest goes to the guest path; anyone else to the staff path,
-    which refuses and removes an identity that is not the admitted one."""
-    del ports
+    which refuses and removes an identity that is not the admitted one. A new connection starts
+    from its token's permission, so the floor first drops what it sent to an earlier one: a
+    replaced connection can join before the old one has left."""
     identity = participant.identity
+    ports.floor.forget(identity)
     if identity == guest_identity:
         await supervisor.guest_joined(identity, participant.sid)
     else:

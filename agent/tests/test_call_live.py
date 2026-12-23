@@ -97,7 +97,8 @@ class StubSupervisor:
     admission (closed once a recovery or a return to the AI has begun)."""
 
     def __init__(self, *, epoch: int = 5, ended: bool = False, written: bool = True) -> None:
-        self.machine = SimpleNamespace(ctx=SimpleNamespace(epoch=epoch), ended=ended)
+        ctx = SimpleNamespace(epoch=epoch, end_reason=None)
+        self.machine = SimpleNamespace(ctx=ctx, ended=ended)
         self._written = written
         self._admitting = True
         self.waited: list[tuple[int, int]] = []

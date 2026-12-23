@@ -71,7 +71,7 @@ class _Harness:
         )
 
 
-def test_a_late_close_of_an_old_session_leaves_the_reason_and_the_keeper_alone() -> None:
+def test_a_late_close_of_an_old_session_leaves_the_keeper_alone() -> None:
     newer, older = object(), object()
     harness = _Harness(cc.STATE_AI_ACTIVE, newer)
     harness.wiring().on_close(SimpleNamespace(reason="x"), older)
@@ -87,7 +87,7 @@ def test_a_late_error_of_an_old_session_is_ignored_and_does_not_end_the_call() -
     assert harness.audits == ["session.late_error_ignored"]
 
 
-def test_our_own_close_with_no_current_session_is_recorded_and_silences_the_keeper() -> None:
+def test_our_own_close_with_no_current_session_silences_the_keeper() -> None:
     harness = _Harness(cc.STATE_AI_ACTIVE, None)
     event = SimpleNamespace(reason="worker")
     harness.wiring().on_close(event, object())

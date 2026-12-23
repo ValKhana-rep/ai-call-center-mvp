@@ -160,7 +160,7 @@ def _worker_effects(
         return True
 
     supervisor = SimpleNamespace(
-        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH), ended=False),
+        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH, end_reason=None), ended=False),
         metadata_written=metadata_written,
         admitting=lambda: True,  # no recovery in this lane scenario (S1-4c PR B adds its own)
     )

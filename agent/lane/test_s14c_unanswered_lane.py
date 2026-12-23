@@ -101,7 +101,7 @@ def _handlers(
         return True
 
     supervisor = SimpleNamespace(
-        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH), ended=False),
+        machine=SimpleNamespace(ctx=SimpleNamespace(epoch=EPOCH, end_reason=None), ended=False),
         metadata_written=metadata_written,
         flush_metadata=flush_metadata,
         admitting=lambda: admitting["open"],

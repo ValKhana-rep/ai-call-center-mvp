@@ -1,5 +1,6 @@
-"""How the session is started: recording policy, audio-only room input, RPC tracing off and the
-left. Hermetic; no LiveKit connection (a live LiveKit Cloud project is not tested)."""
+"""How the session is started (recording policy, audio-only room input, RPC tracing off) and where
+"the caller left" comes from. Hermetic; no LiveKit connection (a live LiveKit Cloud project is not
+tested)."""
 
 from __future__ import annotations
 

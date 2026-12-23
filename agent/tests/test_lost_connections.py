@@ -27,7 +27,9 @@ from receptionist.call_wiring import (
     route_left,
 )
 from receptionist.config import ApiCredential
+from receptionist.floor import Permission, permission_for
 from receptionist.keepalive import SilenceKeepalive
+from receptionist.room_adapter import LiveKitFloorPorts
 from receptionist.supervisor import CallSupervisor, disconnect_reason
 from tests import test_call_state_vectors as vectors
 from tests.contract_fake import FakeSite
@@ -83,8 +85,10 @@ async def _at(sup: CallSupervisor, ports: FakePorts, second: int, name: str, **k
     await settle()
 
 
-async def _in_state(state: str) -> tuple[CallSupervisor, FakePorts]:
+async def _in_state(state: str, floor: Any = None) -> tuple[CallSupervisor, FakePorts]:
     ports = _Ports()
+    if floor is not None:
+        ports.floor = floor
     sup = _supervisor(ports)
     if state == "connecting":
         return sup, ports
@@ -171,6 +175,9 @@ async def test_every_disconnect_reason_of_staff_is_handled_or_named(state: str) 
 async def test_a_duplicate_identity_in_both_event_orders(
     state: str, role: str, new_first: bool
 ) -> None:
+    """``staff_admitting`` is not here: with the new connection first there, the join is ignored
+    (Z01) and the old one's disconnect releases the admission (T45). The pinned SDK cannot deliver
+    that order: ``rtc.Room`` raises for a participant that is still present."""
     sup, ports = await _in_state(state)
     identity, old, new = (GUEST, "g1", "g2") if role == "guest" else (STAFF, "s1", "s2")
     timer = cc.TIMER_GUEST_GRACE if role == "guest" else cc.TIMER_STAFF_GRACE
@@ -199,6 +206,68 @@ async def test_a_second_connection_that_never_comes_ends_the_grace(role: str) ->
     await sup.submit(None)
     expected = cc.TERMINAL_STATE if role == "guest" else "ai_recovery"
     assert sup.machine.state == expected
+    await sup.aclose()
+
+
+# --- a new connection starts from its token's permission -----------------------------------------
+
+
+class _Floor(LiveKitFloorPorts):
+    """The real floor ports, permission cache included, over a recording API. Silence is not under
+    test."""
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+        async def update_participant(request: Any) -> None:
+            self.sent.append(request)
+
+        api_client: Any = SimpleNamespace(
+            room=SimpleNamespace(update_participant=update_participant)
+        )
+        room: Any = SimpleNamespace(remote_participants={})
+        super().__init__(api_client, CALL_KEY, room)
+
+    def staff_silent(self, identity: str) -> bool:
+        return True
+
+    def ai_silent(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize(("state", "publish"), [("transferred", True), ("staff_hold", False)])
+@pytest.mark.parametrize("new_first", [True, False])
+async def test_a_new_staff_connection_is_sent_the_permission_again(
+    state: str, publish: bool, new_first: bool
+) -> None:
+    floor = _Floor()
+    sup, ports = await _in_state(state, floor)
+    assert floor.sent[-1].identity == STAFF  # the old connection was sent the same permission
+    assert floor.sent[-1].permission.can_publish is publish
+    before = len(floor.sent)
+    if new_first:
+        await _joins(sup, ports, STAFF, "s2")
+        await _leaves(sup, ports, STAFF, "s1", "DUPLICATE_IDENTITY")
+    else:
+        await _leaves(sup, ports, STAFF, "s1", "DUPLICATE_IDENTITY")
+        await _joins(sup, ports, STAFF, "s2")
+    again = floor.sent[before:]
+    assert [(r.identity, r.permission.can_publish) for r in again] == [(STAFF, publish)]
+    assert bool(again[0].permission.can_publish_sources) is publish  # the microphone, or nothing
+    assert sup.machine.state == state
+    await sup.aclose()
+
+
+async def test_a_guests_new_connection_drops_the_cached_permission() -> None:
+    floor = _Floor()
+    sup, ports = await _in_state("connecting", floor)
+    await _joins(sup, ports, GUEST, "g1")
+    assert sup.machine.state == "ai_active" and floor.sent == []  # a first join sends nothing
+    permission: Permission = permission_for(cc.ROLE_GUEST, publishing=True)
+    await floor.set_permission(GUEST, permission)
+    await _joins(sup, ports, GUEST, "g2")
+    await floor.set_permission(GUEST, permission)
+    assert [r.identity for r in floor.sent] == [GUEST, GUEST]
     await sup.aclose()
 
 
