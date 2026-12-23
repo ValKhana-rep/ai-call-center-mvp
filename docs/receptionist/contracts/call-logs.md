@@ -48,7 +48,7 @@ Called once in the `ended` entry order ([call-state.md](call-state.md) §4), aft
 
 | Field | Rule (both rows unless stated) |
 |---|---|
-| `status` | `Completed` for end reasons `guest_hangup`, `staff_hangup`, `max_duration`; `Failed` for `guest_lost`, `recovery_failed`, `floor_unverifiable`. A call that never reached `call.connected` (rows T02-T05: `no_show`, `ai_unavailable`, or `guest_hangup` / `guest_lost` before connect) has no row and no end update ([call-state.md](call-state.md) §4 "Never connected"). |
+| `status` | `Completed` for end reasons `guest_hangup`, `staff_hangup`, `max_duration`; `Failed` for `guest_lost`, `recovery_failed`, `floor_unverifiable`, `provider_error` (S1-4c F1: a voice provider error with an open AI session). A call that never reached `call.connected` (rows T02-T05: `no_show`, `ai_unavailable`, or `guest_hangup` / `guest_lost` before connect) has no row and no end update ([call-state.md](call-state.md) §4 "Never connected"). |
 | `end_time`, `duration` | end time; `duration` = end - connect in whole seconds, staff segment and holds included |
 | `receiver` | `staff_user` if given: it must be the `staff_user` of a grant this session consumed (`handoff.complete`), else 403 `policy_refused` (`receiver_not_admitted`); else unchanged |
 | `links` | add the session's verified Contact (if it exists now) and every HD Ticket of this session that `ticket_id` names under the CALL-01 ticket-scope rule (`_ticket_in_session`) |

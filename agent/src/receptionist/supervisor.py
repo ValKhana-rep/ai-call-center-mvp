@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -36,10 +37,40 @@ logger = logging.getLogger(__name__)
 FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
+# P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
+# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
+# activity: a speech that does not stop on interruption is cancelled by the SDK after
+# INTERRUPTION_TIMEOUT (speech_handle.py, 5.0 s). Only then does it wait for the last user
+# transcript (session_close_transcript_timeout, 2.0 s, not overridden here), and it closes the
+# realtime model (a network round trip, not measured: no live call ran for this change).
+#
+# S1-4c F1 review round 2 (P4): the close runs under the supervisor's lock, so a guest hang-up, a
+# transfer and the timers wait for it. The state machine waits at most AI_SILENCE_AFTER_MS (3 s,
+# which covers the 2 s transcript wait; the output stays on until then, because the C14 goodbye is
+# still playing when the close starts, L-66); past that
+# the input and output are silenced and the state machine goes on while the close runs in its
+# tracked task. Only a close still open after AI_CLOSE_LIMIT_MS (8 s in total) counts as missing.
+# Not a live measurement.
+AI_SILENCE_AFTER_MS = 3_000
+AI_CLOSE_LIMIT_MS = 8_000
+# The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
+STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
+# The recovery start this task is, so the session starter can ask whether it is still wanted.
+_START_SEQ: ContextVar[int] = ContextVar("acc_recovery_start_seq")
+
+
+class StartRefused(Exception):
+    """The session starter found, right before the SDK start, that it is no longer wanted."""
 
 
 class AISession(Protocol):
     async def aclose(self) -> None: ...
+
+    def silence(self) -> None:
+        """Input and output of this session off (no audio in or out). Called at the silence
+        window (S1-4c F1, P4), before the state machine goes on. May raise: nothing is then proven
+        silent."""
+        ...
 
 
 class SupervisorPorts(Protocol):
@@ -85,10 +116,40 @@ class CallSupervisor:
         settings: CallStateSettings | None = None,
         on_transition: Callable[[Event, Transition], None] | None = None,
         before_finalize: Callable[[int], Awaitable[None]] | None = None,
+        on_close_timeout: Callable[[AISession], None] | None = None,
+        on_close_open: Callable[[AISession], None] | None = None,
+        on_close_failed: Callable[[AISession], None] | None = None,
+        stopping: Callable[[], bool] | None = None,
+        spend_blocked: Callable[[], bool] | None = None,
+        close_limit_ms: int = AI_CLOSE_LIMIT_MS,
+        silence_after_ms: int | None = None,
     ) -> None:
         self._ports = ports
         # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
         self._before_finalize = before_finalize
+        # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
+        self._on_close_timeout = on_close_timeout
+        # S1-4c F1, review round 3 (B5): a close still open at the silence window is announced.
+        self._on_close_open = on_close_open
+        # S1-4c F1, review round 4: a close that raised (its usage is missing for good).
+        self._on_close_failed = on_close_failed
+        # True once the call is stopping (the end trigger), and True when the spend ceiling
+        # allows no new session (the guard then ends the call): no recovery session starts.
+        self._stopping = stopping
+        self._spend_blocked = spend_blocked
+        self._close_limit_ms = close_limit_ms
+        # Never after the limit: a silence window longer than the limit is the limit.
+        silence_after = AI_SILENCE_AFTER_MS if silence_after_ms is None else silence_after_ms
+        self._silence_after_ms = min(silence_after, close_limit_ms)
+        # Sessions already recorded as missing (a close is counted once).
+        self._missing: set[int] = set()
+        # Closes that went past the limit and are still running (tracked; see _close_bounded).
+        self._closing: set[asyncio.Task[None]] = set()
+        # Sessions that could not be silenced and are not known to be gone: no second AI session
+        # may start while there is one (the same rule as a failed hold release, #190). And those
+        # that were silenced, which stay silent whatever their close does.
+        self._blocked: dict[int, AISession] = {}
+        self._silent: dict[int, AISession] = {}
         self._call_key = call_key
         self._guest_identity = guest_identity
         self._on_transition = on_transition
@@ -152,6 +213,48 @@ class CallSupervisor:
             and ctx.state == cc.STATE_AI_ACTIVE
             and ctx.escalations < self._machine.settings.max_escalations
         )
+
+    @property
+    def _unsilenced(self) -> int:
+        return len(self._blocked)
+
+    def start_current(self) -> bool:
+        """Whether this task's recovery start is still the newest one of a live call in a
+        recovery state that is not stopping."""
+        seq = _START_SEQ.get(self._recovery_seq)
+        return (
+            seq == self._recovery_seq
+            and not self._closed
+            and not self._machine.ended
+            and self._machine.state in cc.RECOVERY_STATES
+            and not (self._stopping is not None and self._stopping())
+        )
+
+    def start_allowed(self) -> bool:
+        """The one gate of a recovery start, read right before it with no await after it. When
+        only the spend ceiling forbids it, the guard ends the call here."""
+        return (
+            self.start_current()
+            and not self._blocked
+            and not (self._spend_blocked is not None and self._spend_blocked())
+        )
+
+    def block_session(self, session: AISession) -> None:
+        """A start that raised and could not be silenced: no second AI session while it may
+        still speak (the rule of a raised close)."""
+        self._blocked[id(session)] = session
+
+    def unblock_session(self, session: AISession) -> None:
+        """That session is gone."""
+        self._blocked.pop(id(session), None)
+
+    def may_stop_for_charge(self) -> bool:
+        """Whether a charge past the spend ceiling may end the call: not once it has ended."""
+        return not self._closed and not self._machine.ended
+
+    def staff_has_call(self) -> bool:
+        """Whether staff have the call: no stop of an AI session ends it then (the spend guard)."""
+        return self._machine.state in STAFF_CALL_STATES
 
     def _admitted_identity(self) -> str | None:
         """The staff identity the handoff returned for the current escalation, or None."""
@@ -399,14 +502,111 @@ class CallSupervisor:
     async def _close_ai_session(self) -> None:
         session, self._ai = self._ai, None
         if session is not None:
-            try:
-                await session.aclose()
-            except Exception as exc:
-                logger.warning("ai session close failed (%s)", type(exc).__name__)
-                self._ports.audit("ai.close_failed")
+            await self._close_bounded(session)
         # RoomIO.aclose does not unpublish the agent's audio track: do it here, then the floor
         # check reads the room (no local audio publication may remain).
         await self._ports.unpublish_ai_audio()
+
+    async def _aclose_one(self, session: AISession) -> None:
+        try:
+            await session.aclose()
+        except BaseException as exc:  # a raised close is not a finished one (review round 4)
+            logger.warning("ai session close failed (%s)", type(exc).__name__)
+            self._ports.audit("ai.close_failed")
+            self._close_raised(session)
+            if not isinstance(exc, Exception):
+                raise
+        else:
+            self._blocked.pop(id(session), None)  # the session is gone
+
+    def _close_raised(self, session: AISession) -> None:
+        """The session may still be open: it is silenced, and its usage is missing for good."""
+        self._silence_session(session)
+        if self._on_close_failed is not None:
+            try:
+                self._on_close_failed(session)
+            except Exception as exc:  # the charge is best effort; the call goes on
+                logger.warning("failed session charge failed (%s)", type(exc).__name__)
+
+    def _silence_session(self, session: AISession) -> None:
+        """Input and output off. A failure blocks a second session unless this one was silenced
+        before; the block is lifted only when the session is silent or gone."""
+        try:
+            session.silence()
+        except Exception as exc:
+            logger.warning("ai session not silenced (%s)", type(exc).__name__)
+            self._ports.audit("ai.silence_failed")
+            if id(session) not in self._silent:
+                self._blocked[id(session)] = session
+            return
+        self._silent[id(session)] = session
+        self._blocked.pop(id(session), None)
+
+    async def _close_bounded(self, session: AISession, *, silence_now: bool = False) -> None:
+        """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
+        inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
+        is heard there. Past the window the session is silenced
+        (input and output off; a failed silencing keeps its rule: no second AI session may start
+        while it is open) and the state machine goes on; the close runs on in a tracked task. A
+        close still open at the limit counts as missing (its usage is charged once by the worker's
+        hook). A close that ends between the two is measured normally."""
+        closing = asyncio.ensure_future(self._aclose_one(session))
+        silenced = False
+        if silence_now:
+            # A late recovery session has no goodbye to finish: its input and output go off at once.
+            self._silence(session, closing)
+            silenced = True
+        try:
+            await asyncio.wait({closing}, timeout=self._silence_after_ms / 1000)
+        except asyncio.CancelledError:
+            # A shutdown cancels the wait. A close that is still open goes on in its task, recorded
+            # as missing; one that has just finished is not missing (review round 3, item 4).
+            if not closing.done():
+                if not silenced:
+                    self._silence(session, closing)
+                self._missing_close(session, closing)
+            raise
+        if closing.done():
+            return
+        if not silenced:
+            self._silence(session, closing)
+        self._spawn(self._watch_close(session, closing))
+
+    async def _watch_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        """The rest of the limit after the silence window: a close still open then is missing."""
+        try:
+            await asyncio.wait(
+                {closing}, timeout=(self._close_limit_ms - self._silence_after_ms) / 1000
+            )
+        except asyncio.CancelledError:
+            self._missing_close(session, closing)
+            raise
+        if not closing.done():
+            self._missing_close(session, closing)
+
+    def _silence(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        self._ports.audit("ai.close_silenced")
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        self._silence_session(session)
+        if self._on_close_open is not None and not closing.done():
+            try:
+                self._on_close_open(session)
+            except Exception as exc:  # the expectation is best effort; the call goes on
+                logger.warning("open session not expected (%s)", type(exc).__name__)
+
+    def _missing_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        if id(session) in self._missing:
+            return
+        self._missing.add(id(session))
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        self._ports.audit("ai.close_timeout")
+        if self._on_close_timeout is not None:
+            try:
+                self._on_close_timeout(session)
+            except Exception as exc:  # the charge is best effort; the call goes on
+                logger.warning("unfinished session charge failed (%s)", type(exc).__name__)
 
     def attach_ai_session(self, session: AISession) -> None:
         """Adopt the first session (started by the entrypoint) so it is closed on transfer."""
@@ -452,28 +652,41 @@ class CallSupervisor:
     async def _start_recovery_session(self) -> None:
         self._recovery_seq += 1
         seq = self._recovery_seq
+        _START_SEQ.set(seq)  # this task's own context
+        if self._blocked:
+            # P-309: an old session that could not be silenced may still speak. No second AI
+            # session starts (it would be a second voice); the recovery fails as a failed release.
+            await self._start_skipped()
+            return
         # Pending grants die before any session can speak again (invariant 5).
         try:
             await self._ports.revoke_pending_grants()
+            if not self.start_allowed():  # no await between this and the start
+                await self._start_skipped()
+                return
             session = await self._ports.start_ai_session()
+        except StartRefused:
+            await self._start_skipped()
+            return
         except Exception as exc:
             logger.warning("recovery session did not start (%s)", type(exc).__name__)
             self._ports.audit("recovery.start_failed")
-            if seq == self._recovery_seq and not self._machine.ended:
+            # Takes down a track already on the room. A publish still in flight when the start
+            # raised can appear later, silent, and stay until the job ends (L-73).
+            if self._ai is None and seq == self._recovery_seq:
+                try:
+                    await self._ports.unpublish_ai_audio()
+                except Exception as unpublish_exc:
+                    logger.warning("ai audio not unpublished (%s)", type(unpublish_exc).__name__)
+            if self.start_current():
                 await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
             return
-        if (
-            seq != self._recovery_seq
-            or self._machine.ended
-            or self._machine.state not in cc.RECOVERY_STATES
-        ):
-            # A start that finished after its timeout (T66), a refusal or the call's end: it never
-            # speaks.
+        if not self.start_current() or self._blocked:
+            # A start that finished after its timeout (T66), a refusal, a stop or the call's end:
+            # it is never adopted and never speaks.
             self._ports.audit("recovery.late_session_closed")
-            try:
-                await session.aclose()
-            except Exception as exc:
-                logger.warning("late recovery session close failed (%s)", type(exc).__name__)
+            # The same windows as any close (review P1); silenced at its start (review round 3).
+            await self._close_bounded(session, silence_now=True)
             # Unpublish only when no newer AI can own the track on the room: no session is adopted,
             # and either this is the newest start or the state is not a recovery state (STAFF holds
             # the call, or it ended). In a recovery state a newer start may be pending: leave it.
@@ -481,9 +694,24 @@ class CallSupervisor:
                 seq == self._recovery_seq or self._machine.state not in cc.RECOVERY_STATES
             ):
                 await self._ports.unpublish_ai_audio()
+            if self._blocked and self.start_current():
+                await self._start_skipped()
             return
         self._ai = session
         await self.submit(self._event(cc.EVENT_RECOVERY_READY))
+
+    async def _start_skipped(self) -> None:
+        """No session for this start. A standing block on a wanted start fails the recovery (the
+        retries, then the call's end); otherwise what made it unwanted ends or moves the call. A
+        stop remembered from the staff's part comes first: it ends the call here."""
+        if self.start_current() and self._spend_blocked is not None and self._spend_blocked():
+            self._ports.audit("recovery.start_skipped")
+            return
+        if self._blocked and self.start_current():
+            self._ports.audit("recovery.refused_unsilenced")
+            await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+            return
+        self._ports.audit("recovery.start_skipped")
 
     # -- participants --------------------------------------------------------------------------
 

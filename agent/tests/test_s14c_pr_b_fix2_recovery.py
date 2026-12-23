@@ -62,6 +62,7 @@ class Rig:
         hold: asyncio.Event | None = None,
         hold_for: Callable[[str, dict[str, Any]], bool] = lambda method, params: True,
         settle_before_end: bool = False,
+        trusted: Any | None = None,
     ) -> None:
         self.ports = Wired()
         self.escalations = EscalationMap()
@@ -72,7 +73,10 @@ class Rig:
             SET_LIVE: [committed(SET_LIVE, changed=True, live=True)],
         }
         default_routes.update(routes or {})
-        self.trusted = Router(default_routes, order=self.order, hold=hold, hold_for=hold_for)
+        # A caller may supply the trusted client (the real FrappeClient over a scripted transport).
+        self.trusted = trusted or Router(
+            default_routes, order=self.order, hold=hold, hold_for=hold_for
+        )
         self.sup = CallSupervisor(
             self.ports,
             call_key=CALL_KEY,
@@ -255,6 +259,9 @@ async def test_a_failed_release_closes_the_held_session_before_another_one_start
         def __init__(self, name: str) -> None:
             self.name = name
             open_now.append(name)
+
+        def silence(self) -> None:
+            return None
 
         async def aclose(self) -> None:
             if self.name in open_now:

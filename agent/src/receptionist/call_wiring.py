@@ -76,6 +76,7 @@ END_REASONS: Final = (
     "floor_unverifiable",
     "no_show",
     "ai_unavailable",
+    "provider_error",
 )
 END_BY: Final = ("guest", "staff", "system")
 STAFF_LEFT_HOWS: Final = ("left", "lost")
@@ -381,6 +382,325 @@ def spawn_tracked(tasks: set[asyncio.Task[Any]], work: Awaitable[Any]) -> None:
     task = asyncio.ensure_future(work)
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
+# S1-4c F1: the backstop of a spend stop or a provider error (call-state.md section 4, "Backstop").
+END_BACKSTOP_MS: Final = 10_000
+# The states with an open AI session: the only states where a provider error ends the call (C15).
+SESSION_LOST_STATES: Final = frozenset(
+    {
+        "ai_active",
+        "escalation_requested",
+        "initial_hold",
+        "staff_admitting",
+        "ai_recovery",
+        "returned_to_ai",
+    }
+)
+_END_POLL_S: Final = 0.05
+
+
+def provider_error_ends_call(state: str, current: object | None, closed: object) -> bool:
+    """Whether a voice provider error of the session ``closed`` ends the call (row C15). Only the
+    call's CURRENT session counts, and only when the worker did not close it itself: our own close
+    clears the current session before it runs, so its error finds no current session. A late error
+    of an old session, a session in another state, and every state with no open AI session (the
+    staff's part, the end) leave the call alone."""
+    return (
+        current is not None
+        and agent_session_of(current) is closed
+        and not getattr(current, "closed", True)
+        and state in SESSION_LOST_STATES
+    )
+
+
+def first_session_lost(supervisor: Any) -> Callable[[], bool]:
+    """The ``lost_when`` of a FIRST session start that raised (S1-4c F1): no session was ever
+    adopted, so it holds while none is attached and the state has row C15. Once any session is
+    attached it is false: that one is not the failed start's."""
+
+    def lost() -> bool:
+        return supervisor.ai_session is None and supervisor.machine.state in SESSION_LOST_STATES
+
+    return lost
+
+
+class CallEndTrigger:
+    """Ends the call from the worker's side: the spend guard's stop (``spend.stop``) and a voice
+    provider error with an open AI session (``session.lost``). Each goes to the state machine, which
+    runs the finalization (the same ``ended`` entry order as every other end). The job's
+    ``ctx.shutdown`` is only the backstop: a refused stop, a submit that raises, or a submit that is
+    still queued after ``END_BACKSTOP_MS``, and only while the state is not ``ended`` (so a running
+    finalization is never cut off). The job is shut down at most once.
+
+    The inputs are stamped inside the supervisor's lock (``when``), so a queued input never goes
+    back in time. A provider error is applied only if ``when`` still holds there (its session is the
+    current one and the state has its row); otherwise it is ignored, the pending flag is cleared,
+    and nothing is shut down. :attr:`stopping` is true from the request until its outcome is
+    known, so no model turn starts after a stop, and it stays true once a stop or an error has
+    ended the call.
+    """
+
+    def __init__(
+        self,
+        *,
+        supervisor: Callable[[], Any],
+        shutdown: Callable[[str], None],
+        tasks: set[asyncio.Task[Any]],
+        audit: Callable[[str], None],
+        backstop_ms: int = END_BACKSTOP_MS,
+    ) -> None:
+        self._supervisor = supervisor
+        self._shutdown = shutdown
+        self._tasks = tasks
+        self._audit = audit
+        self._backstop_ms = backstop_ms
+        self._spend_requested = False
+        self._lost_pending = 0  # provider errors requested and not yet decided
+        self._lost_applied = False  # a provider error ended the call
+        self._shut_down = False
+
+    @property
+    def stopping(self) -> bool:
+        return self._spend_requested or self._lost_pending > 0 or self._lost_applied
+
+    def gate_speech(
+        self, speak: Callable[[str], Awaitable[None]]
+    ) -> Callable[[str], Awaitable[None]]:
+        """A line effect that speaks nothing once the call is stopping (a queued line)."""
+
+        async def gated(name: str) -> None:
+            if self.stopping:
+                self._audit("speech.skipped_after_end")
+                return
+            await speak(name)
+
+        return gated
+
+    def gate_status(self, status: Callable[[str], None]) -> Callable[[str], None]:
+        """A status note (a generated reply), dropped once the call is stopping."""
+
+        def gated(instructions: str) -> None:
+            if self.stopping:
+                self._audit("speech.skipped_after_end")
+                return
+            status(instructions)
+
+        return gated
+
+    def request(self, name: str, when: Callable[[], bool] | None = None) -> None:
+        """Submit ``name`` (``spend.stop``, or ``session.lost`` with its ``when``) without blocking
+        the caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always
+        applies."""
+        sup = self._supervisor()
+        held_back: list[bool] = []
+        if name == cc.EVENT_SPEND_STOP:
+            self._spend_requested = True
+            if when is not None:
+                when = self._held_back_when(when, held_back)
+        else:
+            self._lost_pending += 1
+        spawn_tracked(self._tasks, self._run(sup, name, when, held_back))
+
+    def _held_back_when(
+        self, applies: Callable[[], bool], held_back: list[bool]
+    ) -> Callable[[], bool]:
+        """A spend stop's ``when``: when it says no (staff have the call) the stop is held back, so
+        the call is no longer stopping. Done here, under the lock, before the next input."""
+
+        def when() -> bool:
+            if applies():
+                return True
+            if not held_back:
+                held_back.append(True)
+                self._spend_requested = False
+                self._audit("end.held_back")
+            return False
+
+        return when
+
+    def request_session_failed(self, lost_when: Callable[[], bool]) -> None:
+        """A model session failed (``session.failed``). It is T03 while the call is connecting.
+        Queued behind the connect, the state has moved on: then the same failure is a provider
+        error of the session, applied only while ``lost_when`` holds (the session is still the
+        current one)."""
+        sup = self._supervisor()
+        spawn_tracked(self._tasks, self._run_failed(sup, lost_when))
+
+    async def _run_failed(self, sup: Any, lost_when: Callable[[], bool]) -> None:
+        submit = asyncio.ensure_future(
+            sup.submit(
+                sup.event(cc.EVENT_SESSION_FAILED),
+                when=lambda: sup.machine.state == cc.STATE_CONNECTING,
+            )
+        )
+        await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
+        decided = submit.done() and not submit.cancelled() and submit.exception() is None
+        if decided and submit.result() is not None:
+            return  # applied (T03) or refused by the machine: nothing is left to do here
+        # Dropped (the state moved on) or not decided in time: a provider error, if it still holds.
+        self._lost_pending += 1
+        await self._run(sup, cc.EVENT_SESSION_LOST, lost_when)
+
+    async def _run(
+        self,
+        sup: Any,
+        name: str,
+        when: Callable[[], bool] | None,
+        held_back: list[bool] | None = None,
+    ) -> None:
+        submit = asyncio.ensure_future(sup.submit(sup.event(name), when=when or _always))
+        # Waits at most the backstop window; it never cancels the submit (a running event finishes).
+        await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
+        if not submit.done():
+            # Review round 2, P1: the window passed under a held lock. A provider error is checked
+            # again first: when the staff have taken the call meanwhile, nothing is shut down (the
+            # queued submit re-checks inside the lock and drops it too).
+            if when is not None and not when():
+                if name == cc.EVENT_SPEND_STOP:
+                    return  # held back: no backstop
+                self._audit("end.ignored")
+                self._decided(name, applied=False)
+                return
+            self._audit("end.backstop_queued")
+            self._decided(name, applied=False)
+            self._backstop(sup)
+            return
+        if held_back:
+            return  # held back: the start gate ends the call later
+        if submit.cancelled() or submit.exception() is not None:
+            logger.warning("call end not submitted")
+            self._audit("end.submit_failed")
+            self._decided(name, applied=False)
+            self._backstop(sup)
+            return
+        result = submit.result()
+        applied = isinstance(result, Transition) and result.row_id != "Z01"
+        self._decided(name, applied=applied)
+        if applied:
+            return
+        if name == cc.EVENT_SPEND_STOP:
+            self._backstop(sup)  # a refused stop is never lost silently
+        else:
+            self._audit("end.ignored")  # dropped or ignored: the call goes on, nothing is shut down
+
+    def _decided(self, name: str, *, applied: bool) -> None:
+        if name == cc.EVENT_SPEND_STOP:
+            # a stop, once requested, keeps the call stopping (its backstop decides the rest)
+            return
+        self._lost_pending = max(self._lost_pending - 1, 0)
+        if applied:
+            self._lost_applied = True
+
+    def _backstop(self, sup: Any) -> None:
+        if sup.machine.ended or self._shut_down:
+            return  # ended: the finalization runs to its own end, never cut off here
+        self._shut_down = True
+        self._audit("end.backstop")
+        self._shutdown("call end not reached the state machine")
+
+
+def _always() -> bool:
+    return True
+
+
+@dataclass(frozen=True)
+class CloseWiring:
+    """The worker's two session-close hooks: the close handler each voice session calls, and the
+    supervisor's callback for a close that went past the limit (S1-4c F1)."""
+
+    on_close: Callable[[Any, Any], None]
+    on_close_timeout: Callable[[Any], None]
+    on_close_open: Callable[[Any], None]
+    on_close_failed: Callable[[Any], None]
+    on_start_failed: Callable[[Any, bool], None]
+    on_start_gone: Callable[[Any], None]
+
+
+def close_wiring(
+    *,
+    supervisor_ref: Any,
+    closing: Callable[[Any], None],
+    silence_stop: Callable[[], None],
+    voice_error: Callable[[Any], bool],
+    trigger: Any,
+    audit: Callable[[str], None],
+    guard: Any,
+    ledger: Any,
+) -> CloseWiring:
+    """Build the close hooks of one call. ``closing`` records the close reason, ``silence_stop``
+    stops the silence keeper of the held session, ``voice_error`` logs a voice error and says
+    whether there was one, and ``trigger`` takes the provider error (S1-4c F1, rows C15 and T03)."""
+
+    def on_close(event: Any, session: Any) -> None:
+        # A late close of an OLD session must not record its reason over the newer session's, nor
+        # stop the silence keeper of the held session (review polish 6). Only the current
+        # session's close, or a close with no current session (the worker's own), counts.
+        current = supervisor_ref.ai_session
+        if current is None or agent_session_of(current) is session:
+            closing(event)
+            silence_stop()  # the session that was holding is closing
+        if not voice_error(event):
+            return
+
+        def provider_error_applies() -> bool:
+            return provider_error_ends_call(
+                supervisor_ref.machine.state, supervisor_ref.ai_session, session
+            )
+
+        if supervisor_ref.machine.state == cc.STATE_CONNECTING:
+            # T03 while connecting; queued behind the connect, the same error is C15 (polish 7).
+            trigger.request_session_failed(provider_error_applies)
+            return
+        # S1-4c F1 (row C15): only the call's CURRENT session, closed by the provider and not by the
+        # worker, ends the call. The check is repeated inside the supervisor's lock (trigger).
+        if provider_error_applies():
+            trigger.request(cc.EVENT_SESSION_LOST, when=provider_error_applies)
+        else:
+            audit("session.late_error_ignored")
+
+    def on_close_timeout(session: Any) -> None:
+        # P-309: a session that did not close in time is charged at the guard's worst case, once.
+        close_timed_out(session, guard, ledger)
+
+    def on_close_open(session: Any) -> None:
+        # The silence window ended with the close still open (review round 3, B5): the ledger
+        # expects the session now, so the call cannot settle as measured before it finishes.
+        ledger.expect(session)
+
+    def on_close_failed(session: Any) -> None:
+        # The close raised (review round 4): missing for good, charged once by the ledger.
+        ledger.fail(session)
+
+    def on_start_failed(session: Any, silent: bool) -> None:
+        # A start that raised after the SDK began (round 6): missing and charged, like a raised
+        # close; one that could not be silenced blocks a second session (first, whatever follows).
+        if not silent:
+            supervisor_ref.block_session(session)
+        ledger.fail_start(session)
+
+    def on_start_gone(session: Any) -> None:
+        if guard is not None:
+            guard.session_closed(session)  # it never closes by itself
+        supervisor_ref.unblock_session(session)
+
+    return CloseWiring(
+        on_close=on_close,
+        on_close_timeout=on_close_timeout,
+        on_close_open=on_close_open,
+        on_close_failed=on_close_failed,
+        on_start_failed=on_start_failed,
+        on_start_gone=on_start_gone,
+    )
+
+
+def close_timed_out(session: Any, guard: Any, ledger: Any) -> None:
+    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing, so
+    the call's aggregate is not measured until its snapshot arrives (the reservation settles at its
+    full value), and the guard charges it at its worst case, once."""
+    ledger.expect(session)
+    if guard is not None:
+        guard.charge_unfinished(agent_session_of(session))
 
 
 @dataclass
@@ -806,7 +1126,9 @@ def build_effects(
         delay, cap = retry_ms
         while True:
             try:
-                outcome = await trusted.call(method, params, idempotency_key=key)
+                # One send per check (condition h, S1-4c F1): the client's own transport retry
+                # would send after the window closed or the escalation closed. This loop owns them.
+                outcome = await trusted.call(method, params, idempotency_key=key, max_attempts=1)
             except Exception as exc:
                 logger.warning("keyed write not confirmed (%s)", type(exc).__name__)
                 outcome = None

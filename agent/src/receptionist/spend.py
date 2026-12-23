@@ -126,10 +126,22 @@ class CallSpendGuard:
         end_call: Callable[[str], None],
         clock: Callable[[], float] = time.monotonic,
         schedule: Scheduler | None = None,
+        charge_stops: Callable[[], bool] | None = None,
+        staff_call: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         self._room = room
         self._end_call = end_call
+        # Whether a charge past the ceiling may end the call now (not after it ended).
+        self._charge_stops = charge_stops
+        # Whether staff have the call now (S1-4c F1, round 5): then only the duration limit ends it.
+        self._staff_call = staff_call
+        self._reason: str | None = None  # the reason of the stop now in effect
+        self._held_back: str | None = None  # a stop remembered while staff have the call
+        self._duration_over = False
+        self._logged: set[str] = set()
+        # Sessions attached whose close has not finished: a held-back stop silences each of them.
+        self._live: list[Any] = []
         self._clock = clock
         self._schedule_fn: Scheduler | None = schedule
         self._session: Any = None
@@ -149,6 +161,8 @@ class CallSpendGuard:
         self._unarmed_usage = 0
         self._closed = False
         self._charged_unmetered = 0
+        # Sessions that did not close within the close limit (P-309), each charged once.
+        self._unfinished: list[Any] = []
         self._timers: list[Any] = []
         # serial -> (clock time armed, deadline token, deadline handle). The token makes a
         # replaced deadline inert even if its handle cannot be cancelled.
@@ -192,6 +206,7 @@ class CallSpendGuard:
         self._session = session
         if not any(item is session for item in self._open):
             self._open.append(session)
+            self._live.append(session)
         session.on("metrics_collected", self._on_metrics)
         session.on("speech_created", self._on_speech)
         session.on("agent_state_changed", self._on_state)
@@ -272,7 +287,7 @@ class CallSpendGuard:
         Gemini reports usage at turn_complete, after the whole spoken reply, so the usage
         deadline of an unmetered generation can only start counting once that reply is over.
         """
-        if self._stopped or self._closed:
+        if self._deaf():
             return
         old = getattr(event, "old_state", None)
         new = getattr(event, "new_state", None)
@@ -308,21 +323,23 @@ class CallSpendGuard:
         two may be outstanding (the breach allowance covers two full-window turns). A third ends
         the call.
         """
-        if self._stopped or self._closed:
+        if self._deaf():
             return
         if len(self._unmetered) >= MAX_UNMETERED:
             # generation_created fires when the turn opens, before its usage can exist: the
             # call ends here, so exposure stays the two unmetered turns already in flight.
             self.stop("usage-missing")
-            return
+            if not self._staff_has_call():
+                return  # in a staff call the turn is still counted
         self._serial += 1
         self._seq += 1
         serial = self._serial
         self._unmetered.append((serial, self._seq))
         self._owner[serial] = owner
-        if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
+        if self._over_ceiling():
             self.stop("spend-ceiling")
-            return
+            if not self._staff_has_call():
+                return
         now = self._clock()
         logger.info(
             "call generation: room=%s serial=%d t=%.1f", self._room, serial, now - self._started
@@ -355,7 +372,7 @@ class CallSpendGuard:
 
     def _check_watchdog(self, serial: int, token: int) -> None:
         # The generation is still unmetered after its deadline: its cost is unobserved.
-        if self._stopped or self._closed:
+        if self._deaf():
             return
         armed = self._armed.get(serial)
         if armed is None or armed[1] != token:  # retired, or replaced by a later deadline
@@ -369,7 +386,7 @@ class CallSpendGuard:
         Only a realtime-model metric counts: STT, TTS, VAD and turn-detection metrics arrive on
         the same session event and are not usage of the Gemini generation.
         """
-        if self._stopped or self._closed:
+        if self._deaf():
             return
         if getattr(metrics, "type", None) != REALTIME_METRICS_TYPE:
             return
@@ -421,7 +438,7 @@ class CallSpendGuard:
         )
         if split["prompt"] > s.context_cap_tokens:
             self.stop("context-breach")
-        elif self._cum + self._cut_reserve() >= s.ceiling_usd:
+        elif self._over_ceiling():
             self.stop("spend-ceiling")
         elif self._generations >= s.max_model_turns:
             self.stop("max-turns")
@@ -430,6 +447,34 @@ class CallSpendGuard:
         """max(2, outstanding + 1) worst-case turns: the unmetered work plus the next turn."""
         turns = max(2, len(self._unmetered) + 1)
         return turns * self.reserve_usd / 2
+
+    def _over_ceiling(self) -> bool:
+        """The ceiling rule: the cost so far and the reserve for the work ahead reach it."""
+        return self._cum + self._cut_reserve() >= self._settings.ceiling_usd
+
+    def _stop_after_charge(self) -> None:
+        """After a worst-case charge (S1-4c F1, review round 4): end the call at once when another
+        AI session is open and the ceiling rule holds. With none open there is nothing to stop;
+        no new session may start (:meth:`refuses_new_session`). While staff have the call the stop
+        is held back at once, open or not: every live session is silenced (round 6)."""
+        if not self._over_ceiling():
+            return
+        if self._staff_has_call():
+            self.stop("spend-ceiling")
+            return
+        if not self._open:
+            return
+        if self._charge_stops is None or self._charge_stops():
+            self.stop("spend-ceiling")
+
+    def refuses_new_session(self) -> bool:
+        """Read before a new model session of the call starts: True when a stop is remembered from
+        the staff's part or the ceiling rule holds, and the call is then ended."""
+        if not self._stopped:
+            reason = self._held_back or ("spend-ceiling" if self._over_ceiling() else None)
+            if reason is not None:
+                self.stop(reason)
+        return self._stopped
 
     def _match_generation(self) -> tuple[int, float] | None:
         """A new response id (or an id-less event) is the usage of the oldest open generation.
@@ -455,22 +500,76 @@ class CallSpendGuard:
         return None
 
     def stop(self, reason: str) -> None:
-        """End the call once. The session stops generating audio first (best effort)."""
-        if self._stopped or self._closed:  # after close() no stop line may follow the final line
+        """End the call once. The session stops generating audio first (best effort).
+
+        The one place that holds a stop back (S1-4c F1, round 5): while staff have the call only
+        the duration limit ends it. Any other stop silences the AI sessions at once and is
+        remembered; :meth:`refuses_new_session` ends the call when it would go back to an AI."""
+        if self._closed:  # after close() no stop line may follow the final line
+            return
+        if reason == "max-duration":
+            self._duration_over = True  # also read by a stop already queued (stop_applies)
+        if self._stopped:
+            return
+        if reason not in self._logged:
+            self._logged.add(reason)
+            logger.warning(
+                "call spend stop: room=%s reason=%s cum_usd=%.6f", self._room, reason, self._cum
+            )
+        if not self._duration_over and self._staff_has_call():
+            self._hold_back(reason)
             return
         self._stopped = True
-        logger.warning(
-            "call spend stop: room=%s reason=%s cum_usd=%.6f", self._room, reason, self._cum
-        )
+        self._reason = reason
         if self._session is not None:
-            try:
-                self._session.interrupt()
-            except Exception as exc:  # best effort: the call ends either way
-                logger.warning("call spend interrupt not sent (%s)", type(exc).__name__)
+            self._quiet(self._session, output=False)
         try:
             self._end_call(reason)
         except Exception as exc:
             logger.error("call spend end not signalled (%s)", type(exc).__name__)
+
+    def stop_applies(self) -> bool:
+        """The ``when`` of the queued ``spend.stop``, read under the supervisor's lock. False when
+        staff have the call by now: the stop is then held back, not lost."""
+        if self._duration_over or not self._staff_has_call():
+            return True
+        self._stopped = False
+        self._hold_back(self._reason or "spend-ceiling")
+        return False
+
+    def _staff_has_call(self) -> bool:
+        return self._staff_call is not None and self._staff_call()
+
+    def _deaf(self) -> bool:
+        """Whether model events are dropped: after the final line, or after a stop that ends the
+        call. While staff have the call they are still counted."""
+        return self._closed or (self._stopped and not self._staff_has_call())
+
+    def _hold_back(self, reason: str) -> None:
+        """Remember a stop and stop the model now: every session not yet closed is interrupted and
+        its input and output go off."""
+        self._held_back = self._held_back or reason
+        for session in self._live:
+            self._quiet(session, output=True)
+
+    def _quiet(self, session: Any, *, output: bool) -> None:
+        """Best effort: interrupt the session and switch its input (and output) off."""
+        # Forced: an uninterruptible line does not keep the model talking (S1-4c F1, review P3).
+        try:
+            session.interrupt(force=True)
+        except Exception as exc:  # best effort: the call goes on to its end either way
+            logger.warning(
+                "call spend interrupt not sent: room=%s (%s)", self._room, type(exc).__name__
+            )
+        # The caller's input is off: no new turn opens while the lock is busy with the close.
+        try:
+            session.input.set_audio_enabled(False)
+            if output:
+                session.output.set_audio_enabled(False)
+        except Exception as exc:
+            logger.warning(
+                "call spend input not switched off: room=%s (%s)", self._room, type(exc).__name__
+            )
 
     def session_closed(self, session: Any) -> None:
         """A model session closed: its open generations can no longer report usage.
@@ -486,6 +585,11 @@ class CallSpendGuard:
         """
         if self._closed:
             return
+        self._retire(session)  # first: a stop held back by its charge silences it too
+        self._live = [item for item in self._live if item is not session]
+
+    def _retire(self, session: Any) -> None:
+        """Charge and retire the generations of a session that can report no more."""
         self._open = [item for item in self._open if item is not session]
         if session is self._session:
             self._session = self._open[-1] if self._open else None
@@ -516,6 +620,26 @@ class CallSpendGuard:
             outstanding * worst,
             self._cum,
         )
+        self._stop_after_charge()
+
+    def charge_unfinished(self, session: Any) -> None:
+        """A model session that did not close within the close limit (S1-4c F1, P-309). Its usage
+        is not known, so it is charged at the guard's worst case: one reserve (two worst-case turns
+        at the context cap), once per session. Its open generations are charged and retired here
+        too (session_closed), so a close that finishes late charges nothing a second time; its
+        usage snapshot is added once when that close finishes, as for any session."""
+        if self._closed or session is None or any(item is session for item in self._unfinished):
+            return
+        self._unfinished.append(session)
+        self._cum += self.reserve_usd
+        logger.warning(
+            "call spend unfinished session: room=%s charged_usd=%.6f cum_usd=%.6f",
+            self._room,
+            self.reserve_usd,
+            self._cum,
+        )
+        self._retire(session)  # it stays live: its close has not finished
+        self._stop_after_charge()
 
     def close(self) -> None:
         """Freeze the guard at the end of the call; idempotent, never raises.

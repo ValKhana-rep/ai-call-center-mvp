@@ -66,6 +66,10 @@ EVENT_FLOOR_VERIFIED: Final = "floor.verified"
 EVENT_RECOVERY_READY: Final = "recovery.ready"
 EVENT_RECOVERY_FAILED: Final = "recovery.failed"
 EVENT_JOB_REQUEST: Final = "job.request"
+# S1-4c F1: the worker-side ends. A spend stop (rows T06, C16) and a voice provider error with an
+# open AI session (row C15); both are submitted by CallEndTrigger, not by the state machine.
+EVENT_SPEND_STOP: Final = "spend.stop"
+EVENT_SESSION_LOST: Final = "session.lost"
 EVENT_FINALIZATION_DONE: Final = "finalization.done"
 EVENT_CAP_PREFIX: Final = "cap."
 EVENT_CAP_HOLD: Final = "cap.hold"

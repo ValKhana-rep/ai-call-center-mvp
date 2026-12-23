@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from livekit.agents import llm
 
@@ -28,6 +28,11 @@ from receptionist import guest_context
 from receptionist.call_wiring import FIRST_SEED_PREAMBLE
 from receptionist.frappe_client import FrappeClient
 from receptionist.model_session import ModelSession, ModelSessionFactory
+from receptionist.supervisor import StartRefused
+from receptionist.usage import PendingStart
+
+if TYPE_CHECKING:
+    from receptionist.usage import CallUsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +271,8 @@ class RecoveryStarter:
         reason_of: Callable[[], str | None],
         origin_of: Callable[[], str | None],
         on_started: Callable[[ModelSession], None],
+        may_start: Callable[[], bool] | None = None,
+        ledger: CallUsageLedger | None = None,
     ) -> None:
         self._factory = factory
         self._trusted = trusted
@@ -273,6 +280,8 @@ class RecoveryStarter:
         self._reason_of = reason_of
         self._origin_of = origin_of
         self._on_started = on_started
+        self._may_start = may_start
+        self._ledger = ledger
         self._pending = ""
 
     def pending_instructions(self) -> str:
@@ -285,9 +294,12 @@ class RecoveryStarter:
         block, kept = self._context.call_block(reason)
         wren_block = self._context.wren_block
         seed_text = _seed_text(wren_block, block)
+        # The read above was awaited: the gate again, with no await before the SDK start.
+        if self._may_start is not None and not self._may_start():
+            raise StartRefused
         self._pending = VERIFICATION_SENTENCES[status]
         try:
-            session = await self._factory.start(build_seed(wren_block, block))
+            session = await self._start_counted(build_seed(wren_block, block))
         finally:
             self._pending = ""
         self._on_started(session)
@@ -308,4 +320,24 @@ class RecoveryStarter:
             status,
             len(seed_text.encode("utf-8")),
         )
+        return session
+
+    async def _start_counted(self, seed: llm.ChatContext) -> ModelSession:
+        """Start the session with the ledger knowing of it: a call that settles while the start
+        runs is not measured, and the guard charges the session at the worst case."""
+        ledger = self._ledger
+        if ledger is None:
+            return await self._factory.start(seed)
+        pending: list[PendingStart] = []
+
+        def starting(agent_session: object) -> None:
+            pending.append(PendingStart(agent_session))
+            ledger.expect(pending[0])
+
+        # A start that raises keeps its pending token: the factory's cleanup marks it missing.
+        session = await self._factory.start(seed, before_start=starting)
+        # The session has its own token from here: adopted, or expected again as its late close
+        # starts (the supervisor, with no await in between).
+        for token in pending:
+            ledger.withdraw(token)
         return session

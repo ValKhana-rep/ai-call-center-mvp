@@ -121,7 +121,7 @@ The checker derives these lists from the vectors' table rows. Zero `AI Event Del
 
 ### 4.5 A call that never connected
 
-Not a counted scenario, but its records are fixed (JSON `never_connected`; Sol finding 8). It covers every end before `call.connected`: rows T02 (`no_show`), T03 (`ai_unavailable`), T04 (guest hangs up while connecting, `guest_hangup`) and T05 (guest lost while connecting, `guest_lost`), exercised by vectors V16a, V16b, V12a and V24.
+Not a counted scenario, but its records are fixed (JSON `never_connected`; Sol finding 8). It covers every end before `call.connected`: rows T02 (`no_show`), T03 (`ai_unavailable`), T04 (guest hangs up while connecting, `guest_hangup`), T05 (guest lost while connecting, `guest_lost`) and T06 (a spend stop while connecting, `max_duration`, S1-4c F1), exercised by vectors V16a, V16b, V12a, V24 and V42.
 
 | Record | Expected |
 |---|---|

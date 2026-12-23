@@ -13,12 +13,17 @@ from typing import Any
 import pytest
 
 from receptionist import agent, call_wiring
+from receptionist import call_contract as cc
 from receptionist.call_binding import CallBinding
 from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
+from receptionist.call_wiring import close_wiring
 from receptionist.config import ConfigError
+from receptionist.handoff import ConversationHold
+from receptionist.recovery import RecoveryStarter
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
-from receptionist.usage import UsageAggregate
+from receptionist.usage import CallUsageLedger, UsageAggregate
+from tests.test_spend_guard import spend_settings
 
 CALL_KEY = "acc-call-" + "0" * 26
 
@@ -84,7 +89,7 @@ class _Ctx:
 def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Replaces every outside dependency of the entrypoint with a recording fake."""
     events: list[str] = []
-    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[])
+    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[], supervisors=[])
 
     class FakeFrappe:
         def __init__(
@@ -123,6 +128,8 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class FakeSupervisor:
         def __init__(self, ports: Any, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            built.supervisors.append(self)
             self.done = asyncio.Event()
             # The machine as the call ended: a normal hang-up (the call log logs it Completed).
             self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
@@ -133,6 +140,15 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         def attach_ai_session(self, session: Any) -> None:
             events.append("attach")
+
+        def start_allowed(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("start_allowed"))
+
+        def staff_has_call(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("staff_has_call"))
+
+        def may_stop_for_charge(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("may_stop_for_charge"))
 
     monkeypatch.setattr(agent, "install_log_redaction", lambda: None)
     monkeypatch.setattr(agent, "keep_rpc_untraced", lambda room: None)
@@ -400,3 +416,89 @@ def test_the_effect_table_requires_the_call_log_and_has_no_silent_default() -> N
     # loudly; it never gets a silent no-op call log.
     parameter = inspect.signature(call_wiring.build_effects).parameters["call_log"]
     assert parameter.default is inspect.Parameter.empty
+
+
+async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review round 3, item 2: the real entrypoint hands this call's wiring to the factory, the
+    # supervisor and the hold. Each mutation of agent.py's wiring fails one of these checks.
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: spend_settings())
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    built: list[Any] = []
+    seen: list[dict[str, Any]] = []
+    real_close_wiring = close_wiring
+
+    def recording_close_wiring(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        wiring = real_close_wiring(**kwargs)
+        built.append(wiring)
+        return wiring
+
+    monkeypatch.setattr(agent, "close_wiring", recording_close_wiring)
+    holds: list[dict[str, Any]] = []
+    real_hold = ConversationHold
+
+    class RecordingHold(real_hold):  # type: ignore[valid-type,misc]
+        def __init__(self, session: Any, **kwargs: Any) -> None:
+            holds.append(kwargs)
+            super().__init__(session, **kwargs)
+
+    monkeypatch.setattr(agent, "ConversationHold", RecordingHold)
+    starters: list[dict[str, Any]] = []
+
+    class RecordingStarter(RecoveryStarter):
+        def __init__(self, **kwargs: Any) -> None:
+            starters.append(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "RecoveryStarter", RecordingStarter)
+    triggers: list[Any] = []
+
+    class RecordingTrigger(agent.CallEndTrigger):  # type: ignore[name-defined,misc]
+        def __init__(self, **kwargs: Any) -> None:
+            triggers.append(self)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "CallEndTrigger", RecordingTrigger)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (wiring,) = built
+    (factory,) = probe.factories
+    (supervisor,) = probe.supervisors
+    assert factory.kwargs["on_close"] is wiring.on_close
+    assert supervisor.kwargs["on_close_timeout"] is wiring.on_close_timeout
+    assert supervisor.kwargs["on_close_open"] is wiring.on_close_open
+    (kwargs,) = seen
+    guard = kwargs["guard"]
+    assert guard is not None  # the call's own guard, the one the wiring charges
+    assert isinstance(kwargs["ledger"], CallUsageLedger)
+    (hold,) = holds
+    assert callable(hold["stopped"]) and hold["stopped"]() is False  # no stop has begun
+    before = guard._cum
+    wiring.on_close_timeout(SimpleNamespace(session=object()))  # a session past the limit
+    assert guard._cum > before  # charged on this call's guard
+    # Review round 4: the gate of a recovery start, its ledger and guard, and the raised close.
+    assert supervisor.kwargs["on_close_failed"] is wiring.on_close_failed
+    assert supervisor.kwargs["spend_blocked"] == guard.refuses_new_session
+    (trigger,) = triggers
+    assert supervisor.kwargs["stopping"]() is False
+    trigger._spend_requested = True
+    assert supervisor.kwargs["stopping"]() is True
+    (starter,) = starters
+    assert starter["ledger"] is kwargs["ledger"]
+    answers = {"start_allowed": False, "may_stop_for_charge": False}
+    answers["staff_has_call"] = False
+    supervisor.kwargs["probe_answers"] = answers
+    assert starter["may_start"]() is False
+    assert factory.kwargs["on_start_failed"] is wiring.on_start_failed
+    assert factory.kwargs["on_start_gone"] is wiring.on_start_gone
+    assert guard._charge_stops is not None and guard._charge_stops() is False
+    assert guard._staff_call is not None and guard._staff_call() is False
+    # The guard's own stop asks its stop_applies under the lock (round 5).
+    requested: list[Any] = []
+    trigger.request = lambda name, when=None: requested.append((name, when))
+    guard._staff_call = None
+    guard._end_call("spend-ceiling")
+    assert requested == [(cc.EVENT_SPEND_STOP, guard.stop_applies)]
+    assert not answers  # each question went to this call's supervisor

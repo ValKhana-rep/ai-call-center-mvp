@@ -69,6 +69,9 @@ class FakeSession:
     def __init__(self, log: list[str]) -> None:
         self._log = log
 
+    def silence(self) -> None:
+        return None  # an AI session's silence switch (only the close limit calls it)
+
     async def aclose(self) -> None:
         self._log.append("session.close")
 
@@ -546,9 +549,9 @@ async def test_recovery_session_after_end_closed() -> None:
     await settle()
     assert "recovery.late_session_closed" in ports.audits
     assert sup.ai_session is None  # never adopted, never spoken
-    # At 901 s the recovery retry is due as well, so a second start runs and is closed with the
-    # call; the late first start is closed when it arrives. Every started session closes once.
-    assert ports.log.count("session.close") == len(ports.starts) == 2
+    # At 901 s the recovery retry is due as well; it finds the call ended and starts nothing
+    # (review round 4). The late first start is closed when it arrives, once.
+    assert ports.log.count("session.close") == len(ports.starts) == 1
 
 
 async def test_stale_failure_not_submitted() -> None:

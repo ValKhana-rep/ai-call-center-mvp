@@ -510,6 +510,44 @@
       ]
     },
     {
+      "id": "T06",
+      "from": [
+        "connecting"
+      ],
+      "event": "spend.stop",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "max_duration",
+      "end_reason": "max_duration",
+      "end_by": "system",
+      "never_connected": true,
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "ai.session_close",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
+      ],
+      "audit": [
+        "call.ended"
+      ]
+    },
+    {
       "id": "T10",
       "from": [
         "ai_active"
@@ -2008,6 +2046,53 @@
       ]
     },
     {
+      "id": "C15",
+      "from": [
+        "ai_active",
+        "escalation_requested",
+        "initial_hold",
+        "staff_admitting",
+        "ai_recovery",
+        "returned_to_ai"
+      ],
+      "event": "session.lost",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "provider_error",
+      "end_reason": "provider_error",
+      "end_by": "system",
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "ai.session_close",
+        "lk.remove_participant:staff",
+        "frappe.mark_unanswered_if_pending",
+        "frappe.call_live_clear",
+        "frappe.call_log_end",
+        "frappe.store_transcript",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
+      ],
+      "audit": [
+        "call.ended"
+      ]
+    },
+    {
       "id": "C14",
       "from": "*",
       "event": "timer.max_call",
@@ -2033,6 +2118,46 @@
       ],
       "effects": [
         "ai.say_if_floor:max_duration",
+        "worker.refuse_admissions",
+        "ai.session_close",
+        "lk.remove_participant:staff",
+        "frappe.mark_unanswered_if_pending",
+        "frappe.call_live_clear",
+        "frappe.call_log_end",
+        "frappe.store_transcript",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
+      ],
+      "audit": [
+        "call.ended"
+      ]
+    },
+    {
+      "id": "C16",
+      "from": "*",
+      "event": "spend.stop",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "max_duration",
+      "end_reason": "max_duration",
+      "end_by": "system",
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
         "worker.refuse_admissions",
         "ai.session_close",
         "lk.remove_participant:staff",
@@ -6940,6 +7065,1275 @@
           "event": "finalization.done",
           "expect": {
             "rule": "E05"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V42",
+      "title": "Spend stop while connecting: ends like T03, never connected (no call log, no transcript), no goodbye",
+      "steps": [
+        {
+          "at": 5000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "T06",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "notice": "max_duration",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.end_session_if_started"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            },
+            "timers_absent": [
+              "connect_timeout"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V43",
+      "title": "Spend stop in ai_active: the model is closed first, no goodbye, one end (C16)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            },
+            "timers_absent": [
+              "max_call"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V44",
+      "title": "Spend stop in initial_hold: the held model session is closed, the escalation is marked and cleared",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "ai.session_close",
+              "frappe.mark_unanswered_if_pending",
+              "frappe.call_live_clear",
+              "frappe.call_log_end",
+              "frappe.store_transcript"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 22000
+            },
+            "timers_absent": [
+              "initial_hold_max",
+              "invite_renotify"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 23000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V45",
+      "title": "Spend stop in staff_admitting: the staff participant is removed, the call ends (C16)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "lk.remove_participant:staff",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 22500
+            },
+            "timers_absent": [
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 22500,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 23500,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V46",
+      "title": "Spend stop in transferred: the staff member is removed and the call ends, no AI session exists",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 30000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "lk.remove_participant:staff",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 32000
+            }
+          }
+        },
+        {
+          "at": 32000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 33000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V47",
+      "title": "Spend stop in staff_hold: the hold timers are cancelled, the staff participant is removed, one end",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold"
+          }
+        },
+        {
+          "at": 60300,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "lk.remove_participant:staff",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 62300
+            },
+            "timers_absent": [
+              "staff_hold_soft",
+              "staff_hold_hard",
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 62300,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 63300,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V48",
+      "title": "Spend stop in ai_recovery after the staff left: no recovery session starts; a late silence check is ignored",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 30000,
+          "event": "staff.disconnected",
+          "sid": "s1",
+          "reason": "client_initiated",
+          "expect": {
+            "rule": "T54",
+            "state": "ai_recovery",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 30500,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "frappe.call_log_end",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 32500
+            },
+            "timers_absent": [
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 31000,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "E05",
+            "effects": [],
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 32500,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 33500,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V49",
+      "title": "Provider error in ai_active ends the call with provider_error (C15), no goodbye",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V50",
+      "title": "Provider error in escalation_requested ends the call (C15): the pending escalation is marked",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 11000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 13000
+            }
+          }
+        },
+        {
+          "at": 13000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 14000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V51",
+      "title": "Provider error in initial_hold ends the call (C15), option (c)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 22000
+            }
+          }
+        },
+        {
+          "at": 22000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 23000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V52",
+      "title": "Provider error in staff_admitting ends the call (C15): the staff participant is removed",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 22500
+            }
+          }
+        },
+        {
+          "at": 22500,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 23500,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V54",
+      "title": "Provider error after a return to the AI (returned_to_ai) ends the call (C15)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 30000,
+          "event": "cap.return_to_ai",
+          "epoch": "current",
+          "expect": {
+            "rule": "T52",
+            "state": "returned_to_ai"
+          }
+        },
+        {
+          "at": 31000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 33000
+            }
+          }
+        },
+        {
+          "at": 33000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 34000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V53",
+      "title": "Provider error in ai_recovery before the transfer (the held session) ends the call (C15)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "hold": "initial"
+          }
+        },
+        {
+          "at": 40000,
+          "event": "timer.invite_renotify",
+          "expect": {
+            "rule": "T30",
+            "state": "initial_hold"
+          }
+        },
+        {
+          "at": 130000,
+          "event": "timer.initial_hold_max",
+          "expect": {
+            "rule": "T31",
+            "state": "ai_recovery",
+            "notice": "unanswered"
+          }
+        },
+        {
+          "at": 131000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 133000
+            }
+          }
+        },
+        {
+          "at": 133000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 134000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V55",
+      "title": "Two provider errors: one end, one end reason; the second is late (E05)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "session.lost",
+          "expect": {
+            "rule": "C15",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 5100,
+          "event": "session.lost",
+          "expect": {
+            "rule": "E05",
+            "effects": [],
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V56",
+      "title": "A spend stop and a guest hang-up at the same moment (stop first): one end, one reason",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "C16",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "max_duration",
+            "effects": [
+              "frappe.end_session"
+            ],
+            "audit": [
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 5000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "E05",
+            "effects": [],
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V57",
+      "title": "A guest hang-up and a spend stop at the same moment (hang-up first): one end, one reason",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 5000,
+          "event": "spend.stop",
+          "expect": {
+            "rule": "E05",
+            "effects": [],
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07"
           }
         }
       ]

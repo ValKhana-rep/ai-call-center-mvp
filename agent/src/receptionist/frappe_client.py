@@ -222,9 +222,13 @@ class FrappeClient:
         *,
         idempotency_key: str | None = None,
         max_attempts: int | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> CallOutcome:
         """Call a published method once (logically). ``idempotency_key`` is for the runtime only
-        (e.g. resuming a logical call); tools never pass one."""
+        (e.g. resuming a logical call); tools never pass one. ``before_send`` runs at the moment
+        the first request is handed to the transport: a caller that cannot retry an unkeyed call
+        (the session end) learns whether the request may have left, and a cancel before that point
+        leaves the call unsent."""
         max_attempts_limit = max_attempts
         spec = PUBLISHED_METHODS.get(method)
         if spec is None:
@@ -269,6 +273,8 @@ class FrappeClient:
             # Read the credential per attempt: a retry after a rotation sends the new one.
             token = self._session.token if spec.session_header else None
             headers = self._headers(idempotency_key, correlation_id, token)
+            if before_send is not None and attempt == 1:
+                before_send()
             try:
                 if spec.http_method == "GET":
                     response = await self._http.get(spec.path, params=fields, headers=headers)

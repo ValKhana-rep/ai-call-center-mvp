@@ -9,6 +9,7 @@ call's usage sink before the next start can reset it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
@@ -24,18 +25,89 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from livekit.agents.metrics.usage import AgentSessionUsage
 
+# The time the cleanup of a start that raised may take before the call goes on (S1-4c F1, round 6).
+START_CLEANUP_LIMIT_S = 3.0
+# Cleanups that outlived their limit and are still running.
+_cleanups: set[asyncio.Task[bool]] = set()
+
+
+def silence_failed_start(session: AgentSession[Any]) -> bool:
+    """Input and output of a start that raised off. True when both are."""
+    silent = True
+    for name in ("input", "output"):
+        try:
+            getattr(session, name).set_audio_enabled(False)
+        except Exception as exc:
+            logger.warning("failed start not silenced (%s)", type(exc).__name__)
+            silent = False
+    return silent
+
+
+async def close_failed_start(session: AgentSession[Any]) -> bool:
+    """Close what a start that raised left behind. True when all of it is gone.
+
+    The one place that reads private names of the pinned livekit-agents 1.8.12 (a test fails when
+    they change). ``AgentSession.start`` starts RoomIO, then the activity in its own task; when
+    either raises it closes neither, and ``aclose()`` returns at once because ``_started`` is
+    false (agent_session.py:1346). So the RoomIO (room listeners, stream handlers, tasks), our
+    published track and the activity (the realtime model session, its tasks) are closed here."""
+    try:
+        room_io: Any = session._room_io
+        activities = [a for a in (session._activity, session._next_activity) if a is not None]
+        forward: Any = session._forward_audio_atask
+        audio_output: Any = room_io._audio_output if room_io is not None else None
+    except AttributeError as exc:
+        logger.warning("failed start not closed (%s)", type(exc).__name__)
+        return False
+    half = START_CLEANUP_LIMIT_S / 2
+
+    async def close_room_io() -> None:
+        try:
+            await asyncio.wait_for(room_io.aclose(), half)
+        finally:
+            # Read after the close cancelled the publish: RoomIO's close never unpublishes.
+            publication = audio_output._publication if audio_output is not None else None
+            if publication is not None:
+                await room_io.room.local_participant.unpublish_track(publication.sid)
+
+    async def close_all() -> bool:
+        parts = [activity.aclose() for activity in activities]
+        if room_io is not None:
+            parts.append(close_room_io())
+        if forward is not None:
+            forward.cancel()
+        failed = [
+            result
+            for result in await asyncio.gather(*parts, return_exceptions=True)
+            if isinstance(result, BaseException)
+        ]
+        for result in failed:
+            logger.warning("failed start not closed (%s)", type(result).__name__)
+        return not failed
+
+    task = asyncio.create_task(close_all())
+    _cleanups.add(task)
+    task.add_done_callback(_cleanups.discard)
+    await asyncio.wait({task}, timeout=START_CLEANUP_LIMIT_S)
+    if not task.done():
+        logger.warning("failed start still closing at the limit")
+        return False
+    return task.result()
+
 
 class UsageSink(Protocol):
-    """Receives each closed session's usage snapshot once (the call's usage ledger)."""
+    """Receives each closed session's usage snapshot once (the call's usage ledger), with the
+    ModelSession that produced it (the ledger's identity for it)."""
 
-    def __call__(self, usage: AgentSessionUsage) -> None: ...
+    def __call__(self, usage: AgentSessionUsage, token: object | None = None) -> None: ...
 
 
 HistorySink = Callable[[llm.ChatContext], None]
 
 
 class ModelSession:
-    """One started AI session. ``aclose`` closes it and records its usage exactly once."""
+    """One started AI session. ``aclose`` closes it and records its usage exactly once; a close
+    that raises records none."""
 
     def __init__(
         self,
@@ -56,6 +128,19 @@ class ModelSession:
     def closed(self) -> bool:
         return self._closed
 
+    def silence(self) -> None:
+        """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
+        only when its close went past the limit; the close itself goes on. Both are switched off
+        even if one fails; the first error is raised after both (review P5)."""
+        first: BaseException | None = None
+        for side in (self._session.input, self._session.output):
+            try:
+                side.set_audio_enabled(False)
+            except Exception as exc:
+                first = first or exc
+        if first is not None:
+            raise first
+
     async def aclose(self) -> None:
         if self._closed:
             return
@@ -66,11 +151,12 @@ class ModelSession:
                 self._history_sink(self._session.history.copy())
             except Exception as exc:
                 logger.warning("history sink failed (%s)", type(exc).__name__)
-        try:
-            await self._session.aclose()
-        finally:
-            # After the close, before any later start can reset the collector.
-            self._usage_sink(self._session.usage)
+        # A close that raises, or a usage that cannot be read, hands over nothing: a partial
+        # snapshot would read as measured (S1-4c F1, review round 4). The supervisor records the
+        # session's usage as missing.
+        await self._session.aclose()
+        # After the close, before any later start can reset the collector.
+        self._usage_sink(self._session.usage, self)
 
 
 class ModelSessionFactory:
@@ -78,7 +164,9 @@ class ModelSessionFactory:
 
     ``new_model`` returns a new realtime model (or LLM) per call. ``make_agent(model, seed)``
     builds the agent that carries the instructions, tools and, when given, the seed chat context.
-    ``attach_usage`` and ``on_close`` are the call's existing listeners, attached to every session.
+    ``attach_usage`` is the call's usage listener, attached to every session. ``on_close`` is the
+    call's close listener; it receives the closing AgentSession as its second argument, so the
+    caller can tell which session closed (S1-4c F1).
     ``session_options`` are the ``AgentSession`` keyword arguments (empty for the realtime path).
     """
 
@@ -91,10 +179,14 @@ class ModelSessionFactory:
         make_agent: Callable[[Any, llm.ChatContext | None], Agent],
         session_options: Mapping[str, Any],
         attach_usage: Callable[[AgentSession[Any]], None],
-        on_close: Callable[[CloseEvent], None],
+        on_close: Callable[[CloseEvent, AgentSession[Any]], None],
         usage_sink: UsageSink,
         history_sink: HistorySink | None = None,
+        on_start_failed: Callable[[AgentSession[Any], bool], None] | None = None,
+        on_start_gone: Callable[[AgentSession[Any]], None] | None = None,
     ) -> None:
+        self._on_start_failed = on_start_failed
+        self._on_start_gone = on_start_gone
         self._room = room
         self._guest_identity = guest_identity
         self._new_model = new_model
@@ -106,14 +198,37 @@ class ModelSessionFactory:
         self._history_sink = history_sink
         self.starts = 0
 
-    async def start(self, seed: llm.ChatContext | None = None) -> ModelSession:
+    async def start(
+        self,
+        seed: llm.ChatContext | None = None,
+        *,
+        before_start: Callable[[AgentSession[None]], None] | None = None,
+    ) -> ModelSession:
         model = self._new_model()
         session: AgentSession[None] = AgentSession(**self._session_options)
         self._attach_usage(session)
-        session.on("close", self._on_close)
+        session.on("close", lambda event, s=session: self._on_close(event, s))
         agent = self._make_agent(model, seed)
+        if before_start is not None:
+            before_start(session)  # no await from here to the SDK start
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.
-        await start_session(session, agent, self._room, guest_identity=self._guest_identity)
+        try:
+            await start_session(session, agent, self._room, guest_identity=self._guest_identity)
+        except BaseException:  # a raise, or the shutdown's cancel
+            await self._discard(session)
+            raise
         self.starts += 1
         return ModelSession(session, self._usage_sink, self._history_sink)
+
+    async def _discard(self, session: AgentSession[None]) -> None:
+        """A start that raised (round 6): silenced and recorded at once, then closed. The session
+        is reported gone only when the cleanup finished within its limit."""
+        silent = silence_failed_start(session)
+        if self._on_start_failed is not None:
+            try:
+                self._on_start_failed(session, silent)
+            except Exception as exc:  # the cleanup still runs, and the start's error is kept
+                logger.warning("failed start not recorded (%s)", type(exc).__name__)
+        if await close_failed_start(session) and self._on_start_gone is not None:
+            self._on_start_gone(session)

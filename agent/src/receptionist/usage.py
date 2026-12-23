@@ -201,6 +201,27 @@ class CallUsage:
         if self._guard is not None:
             self._guard.close()
 
+    def emit_unavailable(self, missing: int, model_sessions: int) -> None:
+        """The whole-call line when a session's usage is missing: no measured fields, so the line
+        is never read as a full measurement. Logged once, like :meth:`emit`."""
+        if self._emitted:
+            return
+        self._emitted = True
+        # The room is the same field as the normal line, so the harness reads it as its own record.
+        logger.info(
+            "call usage: room=%s unavailable=1 missing_sessions=%d model_sessions=%d",
+            self._room or "unbound",
+            missing,
+            model_sessions,
+        )
+
+    def charge_unfinished(self, token: object) -> None:
+        """A session still expected when the call settles: its usage is unknown, so the guard
+        charges it at the worst case, once (review round 3, B5). Its agent session is the token's
+        ``session``; the guard dedupes, and it charges nothing once closed."""
+        if self._guard is not None:
+            self._guard.charge_unfinished(getattr(token, "session", None))
+
     def emit(self, usage: _UsageArg) -> None:
         """Log the usage line once per call; later calls do nothing. A single usage, or a list
         summed over every session of the call."""
@@ -209,6 +230,14 @@ class CallUsage:
         self._emitted = True
         fields = self.fields(usage)
         logger.info("call usage: %s", " ".join(f"{k}={v}" for k, v in fields.items()))
+
+
+@dataclass(eq=False)
+class PendingStart:
+    """A session whose SDK start is running: the ledger's token until it has a ModelSession.
+    ``session`` is its AgentSession, the one the guard charges."""
+
+    session: object
 
 
 @dataclass(frozen=True)
@@ -225,6 +254,12 @@ class CallUsageLedger:
     def __init__(self, collector: CallUsage) -> None:
         self._collector = collector
         self._usages: list[AgentSessionUsage] = []
+        # Sessions whose close went past the limit and whose snapshot has not arrived (S1-4c F1,
+        # review B2), and the sessions already counted (a late snapshot is counted once).
+        self._expected: list[object] = []
+        self._counted: list[object] = []
+        # Sessions whose close raised: missing for good.
+        self._failed: list[object] = []
         self._settled = False
         self._emitted = False
 
@@ -232,28 +267,84 @@ class CallUsageLedger:
     def model_sessions(self) -> int:
         return len(self._usages)
 
-    def add(self, usage: AgentSessionUsage) -> None:
-        """Keep one session's finalized usage. Usages are never replaced or removed."""
+    def expect(self, token: object) -> None:
+        """A session whose close went past the limit: its snapshot is missing until it arrives.
+        Until then the aggregate is not measured, so the reservation settles at its full value. A
+        session already counted (its snapshot arrived first) is not expected again (review P6)."""
+        if any(item is token for item in self._counted):
+            return
+        if not any(item is token for item in self._expected):
+            self._expected.append(token)
+
+    def withdraw(self, token: object) -> None:
+        """A pending start that ended: its ModelSession takes over, or no session ran."""
+        self._expected = [item for item in self._expected if item is not token]
+
+    def fail(self, token: object) -> None:
+        """A session whose close raised: its usage is missing, also if a snapshot arrives later,
+        and the guard charges it at once (once per session)."""
+        self._failed.append(token)
+        if not any(item is token for item in self._expected):
+            self._expected.append(token)
+        self._collector.charge_unfinished(token)
+
+    def fail_start(self, session: object) -> None:
+        """A start that raised after the SDK began: its session's usage is missing for good and
+        charged once. The pending token of a recovery start is the one kept."""
+        pending = next(
+            (
+                item
+                for item in self._expected
+                if isinstance(item, PendingStart) and item.session is session
+            ),
+            None,
+        )
+        self.fail(pending or PendingStart(session))
+
+    def add(self, usage: AgentSessionUsage, token: object | None = None) -> None:
+        """Keep one session's finalized usage. Usages are never replaced or removed. A snapshot of a
+        session that was expected clears the expectation; a session already counted adds nothing."""
+        if token is not None:
+            if any(item is token for item in self._failed + self._counted):
+                return
+            self._counted.append(token)
+            self._expected = [item for item in self._expected if item is not token]
         self._usages.append(usage)
 
     def aggregate(self) -> UsageAggregate:
+        if self._expected:
+            # A session's usage is missing: not measured (no fields), so the full reservation
+            # settles.
+            return UsageAggregate(fields={}, model_sessions=len(self._usages))
         return UsageAggregate(
             fields=self._collector.fields(list(self._usages)),
             model_sessions=len(self._usages),
         )
 
+    def _charge_expected(self) -> None:
+        """Charge every session still expected (its close is open): once per session, on the guard,
+        before the guard closes. A session whose snapshot arrives first is no longer expected."""
+        for token in list(self._expected):
+            self._collector.charge_unfinished(token)
+
     def emit(self) -> None:
         """Log one usage.aggregate line and one ``call usage`` line for the whole call; later calls
-        do nothing."""
+        do nothing. Order: the expected sessions are charged, then the guard closes, then the lines
+        (review round 3, B5)."""
         if self._emitted:
             return
         self._emitted = True
         # S2-7: the guard closes after the last session is closed (timers off, unmetered turns
         # charged) and before any final line, so no stop line can follow them.
+        self._charge_expected()
         self._collector.close_guard()
         aggregate = self.aggregate()
         line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
         logger.info("usage.aggregate: %s model_sessions=%d", line, aggregate.model_sessions)
+        if self._expected:
+            # A session is still missing (review P7): the line says so and gives no measured fields.
+            self._collector.emit_unavailable(len(self._expected), len(self._usages))
+            return
         # The harness's whole-call line (call usage:, with the guard fields) over every session.
         self._collector.emit(list(self._usages))
 
@@ -263,5 +354,6 @@ class CallUsageLedger:
             logger.info("ledger.settle_duplicate")
             return False
         self._settled = True
+        self._charge_expected()  # before the settlement reads the aggregate (review round 3, B5)
         await binder.settle(reservation_id, self.aggregate())
         return True

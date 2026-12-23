@@ -27,6 +27,7 @@ IDs), contact references, verification codes, challenge IDs, credentials or conf
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import Counter
 from dataclasses import dataclass
@@ -348,6 +349,10 @@ class SessionRuntime:
         self.started_at: datetime | None = None
         self.final_outcome: SessionOutcome | None = None
         self._frozen: FrozenOutcome | None = None  # set once, by freeze_outcome
+        # The end is settled once it was sent (answered, or lost after it left) or was never needed.
+        # Until then a cancelled close leaves the end to the next close (S1-4c F1, item A).
+        self._end_settled = False
+        self._end_lock = asyncio.Lock()
 
     @property
     def state(self) -> RuntimeState:
@@ -427,18 +432,44 @@ class SessionRuntime:
         ``unresolved``) and a completed handoff (``escalated``). When the session is already
         ended (start failed, or the server ended or expired it), nothing is sent: the server
         would refuse both calls (401 ``session_expired``)."""
-        if self.final_outcome is not None:
-            return self.final_outcome
-        session = self._trusted.session
-        try:
+        async with self._end_lock:
+            if self._end_settled:
+                if self.final_outcome is None:
+                    raise RuntimeError("the end was settled without an outcome")
+                return self.final_outcome
+            session = self._trusted.session
             outcome = self.freeze_outcome(disconnected=disconnected).outcome
             self.final_outcome = outcome
-            if self._state == "active" and not session.ended:
-                await self._trusted.call(END_METHOD, {"outcome": outcome})
-        finally:
-            session.end()  # whatever the server answered, the credential is never used again
-            self._state = "ended"
+            if not (self._state == "active" and not session.ended):
+                self._settle(session)  # never started, or already ended: nothing to send
+                return outcome
+            sent = False
+
+            def mark_sent() -> None:
+                nonlocal sent
+                sent = True
+
+            try:
+                await self._trusted.call(END_METHOD, {"outcome": outcome}, before_send=mark_sent)
+            except asyncio.CancelledError:
+                if sent:
+                    # The request left and its answer is unknown: it is not sent again, the
+                    # server's session expiry closes a session whose end was lost.
+                    logger.warning("end_session outcome unknown after a cancel")
+                    self._settle(session)
+                # Not sent: the credential stays usable, so the next close sends it once.
+                raise
+            except Exception:
+                self._settle(session)
+                raise
+            self._settle(session)
         return outcome
+
+    def _settle(self, session: Any) -> None:
+        """The end is settled: the credential is never used again (whatever the server answered)."""
+        self._end_settled = True
+        session.end()
+        self._state = "ended"
 
     def __repr__(self) -> str:
         return f"SessionRuntime(state={self.state!r}, outcome={self.final_outcome!r})"
