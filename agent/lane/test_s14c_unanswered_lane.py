@@ -263,8 +263,11 @@ async def _run(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any], s
         await inner.aclose()
 
 
-async def test_recovery_after_an_unanswered_escalation_over_the_real_frappe_site() -> None:
+async def test_recovery_after_an_unanswered_escalation_over_the_real_frappe_site(
+    lane_record: Callable[[Any], None],
+) -> None:
     ledger = RecoveryLedger()
+    lane_record(ledger.results)
     try:
         env = _lane_env()
         creds = _load_credentials(env.creds_file)
@@ -373,8 +376,11 @@ async def _run_cleared(
         await inner.aclose()
 
 
-async def test_recovery_after_a_staff_left_reset_over_the_real_frappe_site() -> None:
+async def test_recovery_after_a_staff_left_reset_over_the_real_frappe_site(
+    lane_record: Callable[[Any], None],
+) -> None:
     ledger = RecoveryLedger()
+    lane_record(ledger.results)
     try:
         env = _lane_env()
         creds = _load_credentials(env.creds_file)
