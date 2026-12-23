@@ -22,3 +22,5 @@
   for it (P-332).
 - An AI session whose spend guard cannot be bound never runs: it is silenced, closed and counted as missing usage. A
   recovery start counts as failed and is retried as usual; a first start ends the call.
+- A recovery start that fails just after its deadline spends one attempt, not two: the failure is read again after the
+  due timers, so the call no longer ends before its own retry ran (P-335).

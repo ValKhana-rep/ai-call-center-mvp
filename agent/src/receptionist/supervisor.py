@@ -881,7 +881,7 @@ class CallSupervisor:
                 except Exception as unpublish_exc:
                     logger.warning("ai audio not unpublished (%s)", type(unpublish_exc).__name__)
             if self.start_current():
-                await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+                await self._submit_start_failed()
             return
         # S1-4c F2: PENDING until the machine accepts its recovery.ready inside the lock. Nothing
         # sees it as the call's AI before that; whatever comes first makes it late.
@@ -941,9 +941,14 @@ class CallSupervisor:
         if self._blocked and self.start_current():
             await self._start_skipped()
         elif lost and self.start_current():  # it died while it waited: as a start that failed
-            await self.submit(
-                self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
-            )
+            await self._submit_start_failed()
+
+    async def _submit_start_failed(self) -> None:
+        """``recovery.failed`` for this task's start, read again after the due timers (P-335): a
+        timeout that replaced the start has spent its attempt, and the failure is dropped."""
+        await self.submit(
+            self._event(cc.EVENT_RECOVERY_FAILED), when=self.start_current, recheck=True
+        )
 
     async def _start_skipped(self) -> None:
         """No session for this start. A standing block on a wanted start fails the recovery (the
@@ -954,7 +959,7 @@ class CallSupervisor:
             return
         if self._blocked and self.start_current():
             self._ports.audit("recovery.refused_unsilenced")
-            await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+            await self._submit_start_failed()
             return
         self._ports.audit("recovery.start_skipped")
 
