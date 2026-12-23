@@ -9,6 +9,17 @@ export function hasStaffSteps(scenario) {
   return scenario.steps.some((s) => ["staff_open", "staff_join", "staff_hold", "staff_resume", "staff_return_to_ai", "staff_hangup"].includes(s.do));
 }
 
+// A verify_code step reads the code from the simulated test inbox (BL-01), so the run sends that login to the Desk origin.
+export function needsTestInbox(scenario) {
+  return scenario.steps.some((s) => s.do === "verify_code");
+}
+
+// Why the run sends a login to ACC_DESK_URL, or null when it sends none.
+function deskLoginReason(scenario) {
+  if (hasStaffSteps(scenario)) return "the scenario has staff steps";
+  return needsTestInbox(scenario) ? "the scenario reads the test inbox" : null;
+}
+
 // An https origin in the extra-origin set (ACC_ALLOWED_ORIGINS), bare: no path, query or credentials.
 export function allowedHttpsOrigin(raw, allowed) {
   if (typeof raw !== "string" || raw === "") return false;
@@ -22,8 +33,9 @@ export function allowedHttpsOrigin(raw, allowed) {
 // `extraOrigins` the parsed ACC_ALLOWED_ORIGINS set, `round` the ACC_AH_ROUND value as a number.
 export function liveWrenRefusal({ env, scenario, extraOrigins }) {
   if (!allowedHttpsOrigin(env.ACC_WREN_URL, extraOrigins)) return "ACC_WREN_URL must be an https origin listed in ACC_ALLOWED_ORIGINS";
-  if (hasStaffSteps(scenario) && !allowedHttpsOrigin(env.ACC_DESK_URL, extraOrigins)) {
-    return "ACC_DESK_URL must be an https origin listed in ACC_ALLOWED_ORIGINS (the scenario has staff steps)";
+  const deskLogin = deskLoginReason(scenario);
+  if (deskLogin && !allowedHttpsOrigin(env.ACC_DESK_URL, extraOrigins)) {
+    return `ACC_DESK_URL must be an https origin listed in ACC_ALLOWED_ORIGINS (${deskLogin})`;
   }
   const m = RUN_ID_RE.exec(env.ACC_AH_RUN ?? "");
   if (!m) return "ACC_AH_RUN must match acc-ah-protocol-r<N>-<YYYYMMDD>";

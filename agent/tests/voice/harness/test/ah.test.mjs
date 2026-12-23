@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import YAML from "yaml";
 import { loadScenario, assertLiveWavs } from "../lib/scenario.mjs";
+import { liveWrenRefusal, modeRefusal, OFFLINE_ONLY_REFUSAL } from "../lib/ah-guards.mjs";
+import { LISTED_METRICS, REQUIRED_COUNTS } from "../lib/baseline.mjs";
+import { parseAllowedOrigins } from "../lib/portable.mjs";
 import { checkAhBinding, hasMidClausePauseClip } from "../lib/ah-scenario.mjs";
 import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, parseTokenReply } from "../lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey, RUN_RE } from "../lib/admission.mjs";
@@ -371,5 +376,114 @@ describe("live WAV gate (assertLiveWavs)", () => {
   test("refuses a dated WAV whose weekday_date is outside the 14-day booking window", () => {
     const { dir, doc } = datedFixture({ paramsText: '{"weekday_date":"2026-12-30"}' });
     assert.throws(() => assertLiveWavs(doc, dir, NOW), /outside the 14-day booking window/);
+  });
+});
+
+// P-400: every scenario that reads the simulated test inbox sends that login to ACC_DESK_URL, with or without staff steps.
+describe("the test inbox login goes to an allowed https origin only (P-400)", () => {
+  const INBOX_IDS = ["ah02", "ah03", "ah04", "ah07"];
+  const DESK_ORIGIN = "https://desk.example.test";
+  const ALLOWED = `https://wren.example.test,${DESK_ORIGIN},http://127.0.0.1:8099`;
+  const BAD_ADDRESSES = [
+    ["missing", undefined],
+    ["empty", ""],
+    ["http", "http://desk.example.test"],
+    ["http on a listed loopback origin", "http://127.0.0.1:8099"],
+    ["foreign", "https://desk-foreign.example.test"],
+    ["allowed host on another port", `${DESK_ORIGIN}:8443`],
+    ["not a URL", "desk.example.test"],
+  ];
+  const doc = (id) => YAML.parse(readFileSync(join(SCENARIOS_DIR, `${id}.yaml`), "utf8"));
+  const wrenEnv = (desk) => ({
+    ACC_WREN_URL: "https://wren.example.test/",
+    ACC_ALLOWED_ORIGINS: ALLOWED,
+    ACC_AH_RUN: "acc-ah-protocol-r1-20261222",
+    ACC_AH_ROUND: "1",
+    ACC_ADMISSION_KEY_FILE: join(tmpdir(), "admission.key"),
+    ACC_AH_WREN_CHAT: "allow",
+    ...(desk === undefined ? {} : { ACC_DESK_URL: desk }),
+  });
+  const refusal = (id, desk) => liveWrenRefusal({ env: wrenEnv(desk), scenario: doc(id), extraOrigins: parseAllowedOrigins(ALLOWED) });
+
+  // Starts the real run-call.mjs with every other live input valid and a login file that does NOT exist. Reading the login is
+  // then visible as ENOENT, so a run that ends on another message never read it. No browser is started and nothing is sent.
+  function startRun(id, desk) {
+    const dir = tmp();
+    const file = (name, text) => { writeFileSync(join(dir, name), text); return join(dir, name); };
+    const scenario = doc(id);
+    scenario.steps = scenario.steps.filter((s) => s.do !== "speak" && s.do !== "speak_over"); // the live WAVs are not in the repository
+    const runRoot = join(dir, "runs");
+    const loginFile = join(dir, "no-such-login.env");
+    const env = {
+      PATH: process.env.PATH ?? "",
+      SYSTEMROOT: process.env.SYSTEMROOT ?? "",
+      ...wrenEnv(desk),
+      ACC_ADMISSION_KEY_FILE: file("admission.key", "k".repeat(48)),
+      ACC_VOICE_CALL_COUNTER: file("ledger.json", "{}"),
+      ACC_VOICE_BASELINE: file("baseline.json", JSON.stringify({
+        counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])),
+        names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])),
+      })),
+      ACC_WORKER_LOG: file("worker.log", ""),
+      ACC_SITE_CLOCK_URL: "https://site.example.test",
+      ACC_VOICE_RUN_ID: "p400-test",
+    };
+    const args = [RUN_CALL, "--scenario", file("scenario.yaml", YAML.stringify(scenario)), "--keys-file", loginFile, "--run-root", runRoot];
+    const res = spawnSync(process.execPath, args, { env, encoding: "utf8", timeout: 20000 });
+    return { status: res.status, stderr: res.stderr, output: res.stdout + res.stderr, runRoot };
+  }
+
+  test("exactly AH-02, AH-03, AH-04 and AH-07 read the test inbox", () => {
+    const ids = readdirSync(SCENARIOS_DIR).filter((f) => f.endsWith(".yaml")).map((f) => f.slice(0, -5)).sort();
+    assert.deepEqual(ids.filter((id) => doc(id).steps.some((s) => s.do === "verify_code")), INBOX_IDS);
+  });
+
+  for (const id of INBOX_IDS) {
+    for (const [name, desk] of BAD_ADDRESSES) {
+      test(`${id}: ${name} Desk address is refused, by name and never by value`, () => {
+        const message = refusal(id, desk);
+        assert.match(message ?? "no refusal", /^ACC_DESK_URL must be an https origin listed in ACC_ALLOWED_ORIGINS/);
+        assert.doesNotMatch(message, /example\.test|127\.0\.0\.1/);
+      });
+    }
+
+    test(`${id}: the allowed Desk address passes`, () => {
+      assert.equal(refusal(id, DESK_ORIGIN), null);
+    });
+
+    for (const [name, desk] of [["missing", undefined], ["http", "http://desk.example.test"], ["foreign", "https://desk-foreign.example.test"]]) {
+      test(`${id}: a run with a ${name} Desk address ends before the login is read`, () => {
+        const res = startRun(id, desk);
+        assert.equal(res.status, 2, res.stderr);
+        assert.match(res.stderr, /ACC_DESK_URL must be an https origin/);
+        assert.doesNotMatch(res.output, /ENOENT/, "the login file was never opened");
+        assert.doesNotMatch(res.output, /example\.test/, "the address is not echoed");
+        assert.equal(existsSync(res.runRoot), false, "refused before the run folder, so before any browser");
+      });
+    }
+
+    test(`${id}: a run with the allowed Desk address goes on to read the login`, () => {
+      const res = startRun(id, DESK_ORIGIN);
+      assert.equal(res.status, 2, res.stderr);
+      assert.match(res.stderr, /ENOENT.*no-such-login\.env/);
+    });
+  }
+
+  test("a scenario without the inbox and without staff steps needs no Desk address", () => {
+    for (const [, desk] of BAD_ADDRESSES) assert.equal(refusal("ah01", desk), null);
+    assert.match(startRun("ah01", undefined).stderr, /ENOENT.*no-such-login\.env/);
+  });
+
+  test("a staff scenario without the inbox keeps its own reason", () => {
+    for (const id of ["ah05", "ah06", "ah08"]) {
+      assert.match(refusal(id, undefined), /the scenario has staff steps/);
+      assert.equal(refusal(id, DESK_ORIGIN), null);
+    }
+  });
+
+  test("an offline run that is not fake never starts for an inbox scenario", () => {
+    for (const id of INBOX_IDS) {
+      assert.equal(modeRefusal({ scenario: doc(id), args: { offline: true, fakeRoom: false } }), OFFLINE_ONLY_REFUSAL);
+    }
   });
 });

@@ -48,7 +48,7 @@ import { createAhStepRunner, WREN_MASKS } from "./lib/ah-steps.mjs";
 import { installTokenRoute } from "./lib/call-token-route.mjs";
 import { mintAdmission, readAdmissionKey } from "./lib/admission.mjs";
 import { createPanelMonitor, probe as elState, WREN, WREN_CHAT, tid } from "./lib/panels.mjs";
-import { hasStaffSteps, liveWrenRefusal, modeRefusal } from "./lib/ah-guards.mjs";
+import { hasStaffSteps, liveWrenRefusal, modeRefusal, needsTestInbox } from "./lib/ah-guards.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
@@ -249,8 +249,9 @@ async function main(args) {
   let containerReader = null;
   let containerReadFailed = false;
 
-  // A verify_code step reads the code from the simulated test inbox (BL-01), so it needs that login and the Desk origin.
-  const needsInbox = scenario.steps.some((s) => s.do === "verify_code");
+  // A verify_code step reads the code from the simulated test inbox (BL-01), so it needs that login and the Desk origin. liveWrenRefusal
+  // (above) has already refused a Desk address that is missing, not https or not listed.
+  const needsInbox = needsTestInbox(scenario);
   // Secrets live in this object only, never in process.env, so the browser does not inherit them.
   const secrets = {};
   if (!args.offline) {
