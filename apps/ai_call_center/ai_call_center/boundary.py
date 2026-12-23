@@ -398,6 +398,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.ticket.create_ticket",
 		"ai_call_center.api.ticket.escalate",
 		"ai_call_center.api.ticket.assign_ticket",
+		"ai_call_center.api.ticket.set_callback_details",  # S1-4c G1 (trusted runtime, bound session, keyed)
 		"ai_call_center.api.calls.log_call",  # CALL-01
 		"ai_call_center.api.transcripts.store_transcript",  # S1-8 (W9, runtime only, keyed)
 		"ai_call_center.api.calls.start_call_log",  # S1-7 (call-logs.md §3, keyed)

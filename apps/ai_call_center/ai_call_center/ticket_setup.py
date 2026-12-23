@@ -18,6 +18,7 @@ from __future__ import annotations
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from ai_call_center.callback_details import LEVEL as CALLBACK_LEVEL
 from ai_call_center.ticket_request_ref import REF_FIELD
 from ai_call_center.ticket_rules import CRITICAL_TICKET_TYPE, FRONT_DESK, TEAMS
 
@@ -35,6 +36,9 @@ AI_TICKET_FIELDS = (
 	"acc_call_live_since",
 	"acc_call_live_key",  # <call_key>:<n> of the live escalation (notifications.md §6)
 	"acc_handoff_key",  # <call_key>:<n> of the escalation that owns the handoff (desk-methods.md §4)
+	"acc_callback_name",  # S1-4c G1: caller's name from an unverified caller (owner 2026-12-22), level 8
+	"acc_callback_number",  # S1-4c G1: callback number, normalised, level 8
+	"acc_callback_details_at",  # S1-4c G1: when the two values were saved (cleanup clock), level 8
 )
 # Native HD Ticket Types this app ensures (Safety is the critical-decision type, ticket_rules).
 AI_TICKET_TYPES = ("Booking", "Complaint", "Privacy", CRITICAL_TICKET_TYPE)
@@ -138,6 +142,57 @@ def custom_fields() -> dict[str, list[dict]]:
 				"label": "Handoff Escalation Key",
 				"insert_after": "acc_call_live_key",
 				"description": "<call_key>:<n> of the escalation that owns the handoff",
+			},
+			# S1-4c G1 (owner decision 2026-12-22, PR G): caller's name and callback number, unverified.
+			# Permission level 8 (approved by the coordinator; a deviation from the spec's level 9): the level that
+			# System Manager, Agent and Agent Manager read and write natively (Helpdesk DocPerms). A System Manager is
+			# staff for these fields only with an HD Agent record: Helpdesk v16.3.0 is_agent() is false for it without one,
+			# so it cannot open a ticket that is not its own. No customer role and no
+			# Nod role has it, and no DocPerm or nod_access grant is changed. Staff with level 8 write still cannot change
+			# the values: ticket_guard refuses every change outside api.ticket.set_callback_details (every user).
+			# Out of list view, global search and print.
+			{
+				**common,
+				"fieldname": "acc_callback_name",
+				"label": "Caller's name (NOT VERIFIED)",
+				"fieldtype": "Data",
+				"length": 80,
+				"insert_after": "acc_handoff_key",
+				"permlevel": CALLBACK_LEVEL,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "Caller not verified in the session; erased 30 days after saving or 7 days "
+				"after the ticket is resolved, whichever is first",
+			},
+			{
+				**common,
+				"fieldname": "acc_callback_number",
+				"label": "Callback number (NOT VERIFIED)",
+				"fieldtype": "Data",
+				"length": 16,
+				"insert_after": "acc_callback_name",
+				"permlevel": CALLBACK_LEVEL,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "Normalised callback number of an unverified caller (see Caller's name)",
+			},
+			{
+				"fieldtype": "Datetime",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_callback_details_at",
+				"label": "Callback Details Saved At",
+				"insert_after": "acc_callback_number",
+				"permlevel": CALLBACK_LEVEL,
+				"in_list_view": 0,
+				"in_global_search": 0,
+				"print_hide": 1,
+				"search_index": 0,
+				"description": "When the caller's name and number were saved (retention clock)",
 			},
 			{
 				# Writable at permlevel 0 so Helpdesk's customer insert keeps it: Helpdesk's reset_read_only_fields

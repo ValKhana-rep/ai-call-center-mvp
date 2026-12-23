@@ -37,11 +37,12 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import frappe
-from frappe.utils import escape_html, get_datetime, nowdate
+from frappe.utils import escape_html, get_datetime, now_datetime, nowdate
 
 from ai_call_center import (
 	booking,
 	boundary,
+	callback_details,
 	journal,
 	management,
 	nod_access,
@@ -711,4 +712,122 @@ def assign_ticket(
 		target=(TICKET, ticket_id),
 		events=EVENTS_ASSIGN,
 		recheck=recheck,
+	)
+
+
+# ===== S1-4c G1: caller's name and callback number (PR G, owner decision 2026-12-22) ==============
+# Runtime-only (AI Trusted Runtime; a conversational principal is refused by the boundary). Values are
+# written by a direct field write under the ticket row lock (as set_call_live does): no doc.save, so no
+# Version row and no assignment, mail or ping. The raw values never reach the journal: the payload carries
+# their HMAC digests, and results and diffs carry booleans. Constants and the digest: callback_details.py.
+
+
+def _ever_verified(session_id: str) -> bool:
+	"""A session verified at any time: ``AI Session.verified_at`` stays set after the verification ends."""
+	return bool(frappe.db.get_value("AI Session", session_id, "verified_at"))
+
+
+def _callback_details_saved(ticket_id: str) -> bool:
+	"""A committed save of the details exists for this ticket, in any session: one save per ticket, ever (so a
+	reopened ticket, whose values the cleanup emptied, never gets them back)."""
+	return bool(
+		frappe.db.exists(
+			"AI Operation",
+			{
+				"kind": callback_details.KIND,
+				"target_doctype": TICKET,
+				"target_name": ticket_id,
+				"status": "committed",
+			},
+		)
+	)
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={
+		"ticket_id": text(1, 140),
+		"name": callback_details.name_field(),
+		"number": callback_details.number_field(),
+	},
+	keyed=True,
+	session=sessions.REQUIRED,  # the bound X-AI-Session of the runtime that started it (runtime_only)
+	runtime_only=True,
+	body_only=("name", "number"),  # the values never travel in the URL (query string -> ingress access log)
+)
+def set_callback_details(ticket_id: str, name: str, number: str) -> Outcome:
+	"""Save the caller's name and number on a requested callback of this session (S1-4c G1).
+
+	Refused (policy; no value in any reason): a ticket outside the session; a session that was ever
+	verified; a ticket that is not a requested callback or is resolved; a second save with any values.
+	Keyed: the same key and the same values replay the stored result. Shape checks (1-80 letters, marks,
+	spaces, ' . -; 7-15 digits with an optional ``+``) run before the claim and refuse with
+	``name_invalid`` or ``number_invalid``."""
+	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+	from ai_call_center.api.calls import _ticket_in_session  # local: calls imports this module's helpers
+
+	req = boundary.current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	session_id = str(req.session_id)
+	if not _ticket_in_session(session_id, ticket_id):
+		raise PolicyRefused("ticket_out_of_scope")
+	payload = {
+		"ticket_id": ticket_id,
+		"name": callback_details.digest(callback_details.NAME_FIELD, name),
+		"number": callback_details.digest(callback_details.NUMBER_FIELD, number),
+	}
+
+	def execute(op: Any) -> journal.DomainResult:
+		if _ever_verified(session_id):
+			raise PolicyRefused("session_verified")
+		# The gate fields are read IN the locking read: an ordinary read after the lock can answer from this
+		# transaction's older snapshot (innodb_snapshot_isolation OFF), for example after staff resolved the
+		# ticket while this request waited. Same row and same place in the lock order as
+		# handoff.lock_ticket_row.
+		rows = handoff._lock_row(
+			f"""SELECT status, ai_callback, ai_handoff_type, ai_handoff_status, acc_callback_details_at
+			FROM `tab{TICKET}` WHERE name = %s FOR UPDATE""",
+			ticket_id,
+		)
+		if not rows:
+			raise NotFound("not_found")
+		row = rows[0]
+		if frappe.db.get_value("HD Ticket Status", row.status, "category") == CLOSED_CATEGORY:
+			raise PolicyRefused("ticket_not_open")
+		requested = (
+			int(row.ai_callback or 0) == 1
+			and row.ai_handoff_type == "callback"
+			and row.ai_handoff_status == "requested"
+		)
+		if not requested:
+			raise PolicyRefused("not_requested_callback")
+		if row.acc_callback_details_at or _callback_details_saved(ticket_id):
+			raise PolicyRefused("callback_details_already_saved")
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				ticket_id,
+				{
+					callback_details.NAME_FIELD: name,
+					callback_details.NUMBER_FIELD: number,
+					callback_details.SAVED_AT_FIELD: now_datetime(),
+					"ai_last_operation": op.name,
+				},
+				update_modified=False,
+			)
+		return journal.DomainResult(
+			data={"ticket_id": ticket_id, "saved": True},
+			target_doctype=TICKET,
+			target_name=ticket_id,
+			allowed_diff={"callback_details": [False, True]},  # booleans only: never the values
+		)
+
+	return journal.run_keyed(
+		kind=callback_details.KIND,
+		payload=payload,
+		execute=execute,
+		target=(TICKET, ticket_id),
+		events=(),
 	)

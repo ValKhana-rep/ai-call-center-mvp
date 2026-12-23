@@ -61,6 +61,100 @@ Role `AI Trusted Runtime` only, `runtime_only=True`, bound `X-AI-Session` this r
 
 **Ticket scope.** Every runtime method that takes `ticket_id` accepts only a ticket that a committed `AI Operation` of the bound session targets (the `calls._ticket_in_session` rule); any other ticket is 403 `policy_refused` (`ticket_out_of_scope`), identically for a missing one.
 
+## 4a. Caller's name and callback number (S1-4c G1, server part)
+
+Owner decision 2026-12-22 (PR G): the AI may take a name and number from an **unverified** caller, for a requested
+callback only. This is the server contract that the worker (G2) must use. G1 adds no worker code.
+
+**`ticket.set_callback_details`** (`ai_call_center.api.ticket.set_callback_details`, `POST`, keyed, `session=REQUIRED`,
+`runtime_only`):
+
+- Caller: `AI Trusted Runtime` only, with the `X-AI-Session` it started. A conversational principal (`AI Receptionist`,
+  `AI Automation`, or the configured receptionist user) is refused even when it also holds the runtime role.
+- Request body: `ticket_id` (1-140), `name`, `number`. Send the values in the body only, with an `Idempotency-Key`
+  header (1-128 printable ASCII). Nothing in the URL: `name` and `number` are `body_only`, so a value in the query
+  string is refused (400 `invalid_request`) before anything runs.
+- `name`: 1-80 characters after trimming and collapsing spaces; letters and combining marks, the space, a straight
+  apostrophe `'` (a curly one is folded to it), `.` and `-`; at least one letter; no digits, no `@`, no `://`, no
+  `www.`, no dot followed by `com`, `net`, `org`, `io`, `co`, `uk`, `info` or `biz`. `J.Smith` and `St.John` are
+  accepted. Refused as `invalid_request` (400, reason `name_invalid`). Shapes such as `ayla.app` are accepted on purpose:
+  only the known endings above are refused, not every web address.
+- `number`: an optional leading `+` and 7-15 digits; spaces, `-`, `(` and `)` are dropped first; stored in that
+  normalised form. Refused as `invalid_request` (400, reason `number_invalid`).
+- Success: `200`, `status: committed`, `data: {ticket_id, saved: true}`. The same key with the same values replays the
+  stored result. The same key with other values is `409 idempotency_conflict` (reason `request_mismatch`, audit only).
+- Refused as `403 policy_refused` (the reason stays on the server, never in the body): `ticket_out_of_scope` (not a
+  ticket of this session), `session_verified` (the session was verified at any time), `not_requested_callback`
+  (`ai_callback` is not 1, `ai_handoff_type` is not `callback`, or `ai_handoff_status` is not `requested`),
+  `ticket_not_open` (resolved or closed), `callback_details_already_saved`.
+  The ticket's status, callback flags and `acc_callback_details_at` are read in the locking read itself (`SELECT ...
+  FOR UPDATE`), so a change committed while the request waited for the lock is seen with `innodb_snapshot_isolation`
+  OFF; with it ON the same case answers a retryable `409 operation_in_progress`, and the retry is then refused.
+- **One save per ticket, ever.** Any earlier committed save on the ticket, in any session and with any values, refuses
+  every later save with `callback_details_already_saved`, including a save of the same values under a new key. The
+  worker retries a lost response with the SAME key. A reopened ticket does not get the values back.
+- Nothing is saved on a refusal, and nothing is saved when the write fails (the operation rolls back, `500`).
+- Storage: three `HD Ticket` fields, `acc_callback_name`, `acc_callback_number`, `acc_callback_details_at`, at
+  **permission level 8** (the coordinator-approved deviation from the spec's level 9: level 8 is read and written natively
+  only by System Manager, Agent and Agent Manager, so no customer role (`HD Customer`, `HD Customer Manager`) and no
+  Nod role (`AI Team Supervisor`, `AI Operations Manager`) reads them; no DocPerm, role or nod_access grant changed).
+  Read-only, no copy, not in list view, global search or print. A direct field update (no `save`, so no Version row,
+  no assignment, no e-mail, no realtime ping). No Contact, Customer or Lead is read or created.
+- Merge: Helpdesk's `merge_ticket` (`hd_ticket/api.py`, agent only) copies the source's comments, communications and
+  files to the target and none of the callback fields; the source keeps its values and is closed as before.
+- Staff cannot change the values. Agent, Agent Manager and System Manager have level 8 write, but `ticket_guard`
+  refuses every change to these fields outside this method, for every user, by `save` and by `frappe.client.set_value`.
+  The fields therefore never look confirmed by a staff edit.
+- Who is staff here: Helpdesk v16.3.0 `is_agent()` is true for Administrator, for an active HD Agent record, or for the
+  Agent and Agent Manager roles. A System Manager is staff for these fields only WITH an HD Agent record; without one it
+  is refused the ticket altogether (no read, no values). Nod roles and customer roles read nothing (level 8 is not
+  theirs).
+- Deletion: `ticket_guard.ticket_on_trash` empties the three fields on the document object before Frappe writes its
+  `Deleted Document` copy, so a deleted ticket keeps neither value. The route that deletes such a ticket is Helpdesk's
+  `delete_ticket` (Administrator only, `force=True`). Other staff cannot delete it: Frappe's own delete without force
+  raises `LinkExistsError` after `on_trash`, because `AI Operation.target_name` links to the ticket (existing behaviour),
+  and the stored values stay in the database. That is unchanged by G1.
+- Split: `api.split_ticket` (Helpdesk) copies the ticket and inserts the copy; the insert carries the AI fields and is
+  refused by `ticket_validate`, so no second ticket carries the values.
+- The journal and the audit: the operation fingerprint and payload carry only HMAC-SHA256 digests of the normalised
+  values (`AI Settings.pepper_secret`, domain-separated per field); the operation result and the audit `allowed_diff`
+  carry `true`/`false` only; no event row is written. A refused or invalid request writes no Error Log row with a value.
+- Limitations (not closed by G1, owner to decide): (1) an administrator's own e-mail template, print format, webhook or
+  report that names these fields would send or show them; G1 adds no such template, and no ACC path sends them. (2) An
+  open ticket form does not refresh when the details arrive. Any full save from a form opened before the details arrived
+  is refused with 403 (`ticket_guard`: the stale copy of the read-only fields differs from the stored values) until the
+  form is reloaded; the save is not lost silently. This applies to every save of that ticket, not only to a callback
+  change. Not tested by a bench test in G1.
+- Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket)
+  empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved
+  ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or
+  `modified` when that is empty). Per ticket: the expiry is re-checked by a locking read with `FOR UPDATE NOWAIT`, so a
+  ticket reopened after the listing is kept; a ticket that cannot be locked at once is skipped, logged by exception
+  class only, and caught by the next run; the job commits once per ticket cleared. For each ticket cleared, the erasure
+  and one count-only `AI Action Log` row (`action` `ticket.callback_details_purge`, details `tickets_cleared` = 1, no
+  ticket name, no value) are written in ONE transaction and committed together: a row exists exactly when its ticket was
+  erased, and a rolled-back ticket has neither. Outcomes per due ticket: erased; kept (no longer due when re-checked);
+  locked (MariaDB answers `NOWAIT` with error 1205, raised by Frappe as `QueryTimeoutError`; a deadlock or "record has
+  changed", 1213 or 1020, `QueryDeadlockError`, counts the same): that ticket's transaction is rolled back, a WARNING
+  line is written, the run goes on with the next ticket, and the next run catches it; any other failure (rolled back
+  alone, counted). When any other failure happened, one ERROR line is written with the counts and the exception class
+  name only, and if NONE was erased the job raises `PurgeFailed` (no cause, no ticket name, no value in the message), so
+  the scheduler marks the run Failed. When tickets were due, NONE was erased and only locks or deadlocks happened, one
+  ERROR line with counts only is written and the job does not raise. Log lines carry no ticket name and no value. With
+  developer mode on, the stored error of a failed run also holds local variables, so ticket numbers (never a name or
+  number of a caller) appear in it.
+
+| Check | Where | Test |
+|---|---|---|
+| Runtime role only; receptionist refused | `api/ticket.py` `set_callback_details` decorator (`roles`, `runtime_only`) | `test_s1_4c_g1_callback_details.py` role tests |
+| Refusals by reason | `api/ticket.py` `set_callback_details` / `execute`; reason in the one audit row | `test_refusals_leave_no_details_and_name_their_reason` and siblings |
+| Shape (`name_invalid`, `number_invalid`) before the claim | `callback_details.name_field`, `number_field` | `test_name_shape_is_checked_on_the_function`, `test_number_shape_is_checked_on_the_function` |
+| Level 8 reads per role (form, API, report, export, search, Insights) | `ticket_setup.custom_fields` | `test_s1_4c_g1_level_eight_reads.py` |
+| Only the three staff roles hold level 8 | Custom DocPerm rows of `HD Ticket` | `test_only_the_staff_roles_hold_level_eight_on_ticket` |
+| Staff cannot change the values | `ticket_guard.ticket_validate` | `test_staff_cannot_change_the_values_by_save_or_set_value` |
+| Deletion and split | `ticket_guard.ticket_on_trash`, `ticket_validate` | `test_helpdesk_delete_keeps_no_value_in_deleted_document`, `test_a_refused_native_delete_keeps_the_stored_values`, `test_split_copy_carries_no_value`, `test_the_three_fields_alone_refuse_an_insert` |
+| Canary (no raw value in any stored row or Error Log) | all of the above | `test_canary_is_in_the_three_fields_and_nowhere_else`, `test_refused_and_invalid_requests_leave_no_value_in_error_log` |
+
 ## 5. Roles summary
 
 | Principal | May call |

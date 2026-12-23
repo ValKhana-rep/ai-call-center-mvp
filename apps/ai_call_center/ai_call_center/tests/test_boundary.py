@@ -714,6 +714,11 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "ticket.assign_ticket",
 					"events": ("ticket.assigned",),
 				},
+				"ai_call_center.api.ticket.set_callback_details": {
+					"keyed": True,
+					"kind": "ticket.set_callback_details",
+					"events": (),
+				},
 				"ai_call_center.api.transcripts.store_transcript": {
 					"keyed": True,
 					"kind": "transcripts.store",
