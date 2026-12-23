@@ -32,7 +32,7 @@ from tests.booking_support import seed_booking
 from tests.conftest import BASE_URL
 from tests.contract_fake import FakeSite
 from tests.session_support import CALLER_EMAIL, seed_contacts
-from tests.test_caller_channel import CALLER, SLOT_1400, FakeParticipant
+from tests.test_caller_channel import CALLER, SLOT_1400, SLOT_1500, FakeParticipant
 
 CALL_KEY = "acc-call-" + "0" * 26
 MADE_LINE = "A booking, change or cancellation was made earlier in this call"
@@ -99,11 +99,21 @@ class _Room:
         return None
 
 
+class _RoomService:
+    """The room server's calls the staff part makes: each succeeds, nothing is sent."""
+
+    def __getattr__(self, name: str) -> Any:
+        async def done(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        return done
+
+
 class _Ctx:
     def __init__(self, name: str) -> None:
         self.room = _Room(name)
         self.job = SimpleNamespace(metadata="{}")
-        self.api = object()
+        self.api = SimpleNamespace(room=_RoomService())
         self.log_context_fields: dict[str, str] = {}
         self.callbacks: list[Any] = []
         self.shutdown_reasons: list[str] = []
@@ -375,3 +385,77 @@ async def test_a_held_session_whose_close_begins_is_silent_at_once(wired: Wired)
     assert first_session.realtime.pushes == frozen  # no silent frame goes to the closing session
     first_session.close_gate.set()
     await close
+
+
+async def _staff_segment(holder: Wired, n: int) -> Any:
+    """Events only: the AI escalates, a staff member is admitted and joins, the admission
+    completes, the staff member leaves. Returns the session the supervisor then adopts."""
+    sup = holder.sup
+    previous = sup.ai_session
+    await sup.escalate(live=True, recipients=2)
+    await sup.submit(sup.event(cc.EVENT_AI_LINE_DONE))
+    assert await sup.admit_staff("staff-1")
+    await sup.staff_joined("staff-1", f"s{n}")
+    await _until(lambda: sup.machine.ctx.floor == cc.FLOOR_STAFF)
+    await sup.submit(sup.event(cc.EVENT_ADMISSION_COMPLETED))
+    assert sup.machine.state == cc.STATE_TRANSFERRED and sup.ai_session is None
+    await sup.staff_left("staff-1", f"s{n}", "CLIENT_INITIATED")
+    await _until(
+        lambda: (
+            sup.machine.state == cc.STATE_AI_ACTIVE and sup.ai_session not in (None, previous)
+        )
+    )
+    return sup.ai_session
+
+
+def _seed(session: Any) -> str:
+    return str(session.agent.chat_ctx.items[0].text_content)
+
+
+@pytest.mark.parametrize("second", ["idle", "unsettled"])
+async def test_two_recoveries_by_events_carry_the_bookings_to_the_third_session(
+    wired: Wired, site: FakeSite, second: str
+) -> None:
+    """A booking committed in the first session is "made" for the second and for the third; an
+    action of the second whose answer never came outranks it for the third. The gate, the adoption,
+    the seed and the caller's route are the production ones."""
+    first = wired.sup.ai_session
+    await first.agent._verification.tools.verify_customer(CALLER_EMAIL)
+    assert (await wired.room.invoke(RPC_CODE, {"code": site.take_inbox_code()}))["result"] == (
+        "verified"
+    )
+    await _propose_and_confirm(wired, first.agent)
+    await first.agent._booking.tools.book(SLOT_1400)
+
+    recovered = await _staff_segment(wired, 1)
+    assert recovered is not first and MADE_LINE in _seed(recovered)
+    if second == "unsettled":
+        await recovered.agent._booking.tools.propose_booking("book", slot_id=SLOT_1500)
+        choice = (await wired.room.invoke(RPC_STATE))["confirmation"]
+        answered = await wired.room.invoke(RPC_CHOICE, {"ref": choice["ref"], "approved": True})
+        assert answered["result"] == "confirmed"
+        sent, never = asyncio.Event(), asyncio.Event()
+        client = recovered.agent._booking.tools._client
+        real_call = client.call
+
+        async def hung(method: str, params: Any = None, **kwargs: Any) -> Any:
+            if method == "booking.book":
+                sent.set()
+                await never.wait()
+            return await real_call(method, params, **kwargs)
+
+        client.call = hung
+        task = asyncio.ensure_future(recovered.agent._booking.tools.book(SLOT_1500))
+        await sent.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        client.call = real_call
+
+    third = await _staff_segment(wired, 2)
+    assert third is not recovered
+    assert (MADE_LINE if second == "idle" else UNSETTLED_LINE) in _seed(third)
+    assert NOT_CONFIRMED not in _seed(third)
+    # The caller's channel is the third session's: its proposal is the one shown.
+    await third.agent._booking.tools.propose_booking("book", slot_id=SLOT_1500)
+    assert (await wired.room.invoke(RPC_STATE))["confirmation"] is not None
+    assert len(wired.factory.started) == 3
