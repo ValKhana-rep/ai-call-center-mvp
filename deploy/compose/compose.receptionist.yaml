@@ -30,7 +30,13 @@ services:
     image: ${RECEPTIONIST_IMAGE:?set by deploy/build-receptionist.sh}
     pull_policy: never
     restart: unless-stopped
-    stop_grace_period: 30s
+    # A stop lets a running call finish (the drain, deploy/README.md section 12). The drain (780 s) is
+    # connect (130 s) + the longest guest call (600 s) + 50 s for the normal end writes; the grace (900 s)
+    # is the drain + 120 s for the SDK's 15 s entrypoint wait and the shutdown when the drain runs out.
+    # tests/test_worker_stop_limits.py checks both numbers against the code.
+    stop_grace_period: 900s
+    # The image CMD plus the drain limit. The ENTRYPOINT is unchanged and still ends in exec "$@".
+    command: ["python", "-m", "receptionist.agent", "start", "--drain-timeout", "780"]
     env_file:
       - ${RECEPTIONIST_ENV_FILE:?path to the uncommitted non-secret env file}
     environment:
