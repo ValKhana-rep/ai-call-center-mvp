@@ -125,8 +125,8 @@ const T3 = { host: "old.example.test", target: "http://127.0.0.1:3000" };
 const ACC_MOUNTS = [
   ["/", "http://127.0.0.1:8101"],
   ["/azure", "http://127.0.0.1:8102"],
-  ["/handoff", "http://127.0.0.1:8103"],
-  ["/token", "http://127.0.0.1:8105"],
+  ["/handoff", "http://127.0.0.1:8103/handoff"],
+  ["/token", "http://127.0.0.1:8105/azure-haven/api/call-token"],
 ];
 
 const ACC_ENTRIES = [
@@ -137,17 +137,17 @@ const ACC_ENTRIES = [
   ["AZURE_HAVEN_PATH", "/azure"],
   ["AZURE_HAVEN_TARGET", "http://127.0.0.1:8102"],
   ["WORKER_HANDOFF_PATH", "/handoff"],
-  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/handoff"],
   ["WORKER_TOKEN_PATH", "/token"],
-  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105"],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105/azure-haven/api/call-token"],
 ];
 
 // Same mount plan without the origin: the Serve tests then skip the network checks, so they run fast.
 const SERVE_ENTRIES = ACC_ENTRIES.filter(([k]) => k !== "ACC_HTTPS_ORIGIN");
 
 const WORKER_ENTRIES = [
-  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8095"],
-  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8097"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8095/handoff"],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8097/azure-haven/api/call-token"],
 ];
 
 const LOOPBACK_LISTING = "LISTEN 0 128 127.0.0.1:8095 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8097 0.0.0.0:*\n";
@@ -288,7 +288,7 @@ test("check.sh rejects a malformed env line without echoing it", () => {
 });
 
 test("hub-https.env.example keys match the check.sh allowlist exactly and hold placeholders only", () => {
-  // WORKER_HANDOFF_PATH is the one fixed value: the shared /acc-worker mount, not a host detail.
+  // The two worker mount paths are fixed values: they follow from the worker's own routes, not from the host.
   const example = readFileSync(join(HERE, "..", "hub-https.env.example"), "utf8");
   const exampleEntries = example
     .split("\n")
@@ -301,7 +301,8 @@ test("hub-https.env.example keys match the check.sh allowlist exactly and hold p
   const keys = exampleEntries.map((m) => m[1]).sort();
   assert.deepEqual(keys, allowed);
   for (const [, key, value] of exampleEntries) {
-    const fixed = key === "WORKER_HANDOFF_PATH" && value === "/acc-worker";
+    const fixed = (key === "WORKER_HANDOFF_PATH" && value === "/acc-worker/handoff") ||
+      (key === "WORKER_TOKEN_PATH" && value === "/azure-haven/api/call-token");
     const ok = /CHANGE_ME/.test(value) || value === "" || /^(not-run|14)$/.test(value) || fixed;
     assert.ok(ok, `${key} must be a placeholder or a documented default`);
   }
@@ -364,10 +365,10 @@ test("finding 1: --print-key refuses an invalid mount path, the root for a non-d
     assert.equal(r.status, 2, `${key}=${value} must be refused`);
     assert.equal(r.stdout, "", `${key} must print nothing when refused`);
   }
-  const good = writeEnv(dir, [["AZURE_HAVEN_PATH", "/azure"], ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/"]], "good.env");
+  const good = writeEnv(dir, [["AZURE_HAVEN_PATH", "/azure"], ["AZURE_HAVEN_TARGET", "http://127.0.0.1:8103/"]], "good.env");
   const ok1 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_PATH"]);
   assert.equal(ok1.stdout, "/azure\n");
-  const ok2 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "WORKER_HANDOFF_TARGET"]);
+  const ok2 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_TARGET"]);
   assert.equal(ok2.stdout, "http://127.0.0.1:8103/\n");
 });
 
@@ -919,7 +920,7 @@ test("acc_plan requires distinct, normalised mount paths and a loopback origin m
   const otherHub = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "HUB_TAILNET_NAME" ? [k, "other.example.test"] : [k, v])), "hub.env"));
   assert.equal(otherHub.checks.acc_plan.details.origin_matches_hub, false);
 
-  const publicTarget = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_TARGET" ? [k, "http://public.example.test:8105"] : [k, v])), "pub.env"));
+  const publicTarget = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_TARGET" ? [k, "http://public.example.test:8105/azure-haven/api/call-token"] : [k, v])), "pub.env"));
   assert.equal(publicTarget.checks.acc_plan.details.targets_loopback, false);
 });
 
@@ -1700,7 +1701,7 @@ test("finding 7: rollback R3 with a byte-different fresh dump stops at the dump 
   const baseline = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
   const ok = runRunbookChain(baseline, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
   assert.equal(existsSync(join(snap, "check-before.json")), true, ok.stderr);
-  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("--capture-dump"), "rollback chain");
+  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("hub-https.rollback.env"), "rollback chain");
   // Same report inputs, but the live dump differs in the /socket.io Host value only (identical header counts).
   const changed = NGINX_GOOD_DUMP.replace("proxy_pass http://127.0.0.1:1;", "proxy_pass http://127.0.0.1:1;\n    proxy_set_header Host $http_host;");
   const r = runRunbookChain(rollback, { snap, envFile, stub, body: changed, exit: 0 });
@@ -1719,7 +1720,7 @@ test("finding 7: rollback R3 with an identical fresh dump reaches the dump compa
   const stub = makeComposeStub(snap);
   const baseline = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
   runRunbookChain(baseline, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
-  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("--capture-dump"), "rollback chain");
+  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("hub-https.rollback.env"), "rollback chain");
   const r = runRunbookChain(rollback, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
   // The chain may still stop later in this test environment (the before-phase report needs live services); the
   // dump verdict is what this test pins, and it is printed before anything else can stop the chain.
@@ -1754,4 +1755,150 @@ test("finding 7: the operator text uses different for the report compare and dif
   assert.match(md, /Recapture with the same invocation and environment/);
   assert.match(md, /escalate the persistent mismatch to the owner/);
   assert.match(md, /byte-exact gate does not change/);
+});
+
+// ---- P-323: the recapture after a dump that differs --------------------------------------------------
+
+test("P-323: the recapture block keeps the first rollback dump, and a second run changes nothing", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const block = runbookBlock((b) => b.includes("nginx-effective.rollback.first.conf"), "recapture chain");
+  const read = (name) => readFileSync(join(snap, name), "utf8");
+  const firstDump = NGINX_GOOD_DUMP.replace("server {", "server { # first");
+  writeFileSync(join(snap, "nginx-effective.before.conf"), NGINX_GOOD_DUMP);
+  writeFileSync(join(snap, "nginx-effective.rollback.conf"), firstDump);
+  const once = runRunbookChain(block, { snap, envFile, stub, body: NGINX_GOOD_DUMP });
+  assert.equal(once.status, 0, once.stderr);
+  assert.match(once.stdout, /^same$/m);
+  assert.equal(read("nginx-effective.rollback.first.conf"), firstDump);
+  assert.equal(read("nginx-effective.rollback.conf"), NGINX_GOOD_DUMP);
+  const twice = runRunbookChain(block, { snap, envFile, stub, body: NGINX_GOOD_DUMP.replace("server {", "server { # third") });
+  assert.notEqual(twice.status, 0);
+  assert.doesNotMatch(twice.stdout, /^(same|differ|capture ok)$/m, "the chain stops at its first line");
+  assert.equal(read("nginx-effective.rollback.first.conf"), firstDump, "the first dump is never overwritten");
+  assert.equal(read("nginx-effective.rollback.conf"), NGINX_GOOD_DUMP);
+});
+
+test("P-323: after a failed recapture block R3 still runs from the top, and the first dump stays", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const block = runbookBlock((b) => b.includes("nginx-effective.rollback.first.conf"), "recapture chain");
+  const firstDump = NGINX_GOOD_DUMP.replace("server {", "server { # first");
+  writeFileSync(join(snap, "nginx-effective.before.conf"), NGINX_GOOD_DUMP);
+  writeFileSync(join(snap, "nginx-effective.rollback.conf"), firstDump);
+  const failed = runRunbookChain(block, { snap, envFile, stub, exit: 1 }); // the frontend is still starting
+  assert.notEqual(failed.status, 0);
+  const r3 = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("hub-https.rollback.env"), "rollback chain");
+  const again = runRunbookChain(r3, { snap, envFile, stub, body: NGINX_GOOD_DUMP });
+  assert.match(again.stdout, /^same$/m);
+  assert.equal(readFileSync(join(snap, "nginx-effective.rollback.first.conf"), "utf8"), firstDump);
+  assert.match(readFileSync(RUNBOOK, "utf8"), /run block R3 again from the top; the first dump is already safe/);
+});
+
+// ---- worker mounts: each target carries exactly the one worker route its mount may reach ---------------
+
+const TOKEN_ROUTE = "/azure-haven/api/call-token";
+
+function printKey(key, value) {
+  const env = writeEnv(envDir(), [[key, value]]);
+  return runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", key]);
+}
+
+test("the worker mounts and targets as the runbook gives them are accepted", () => {
+  for (const [key, value] of [
+    ["WORKER_HANDOFF_PATH", "/acc-worker/handoff"],
+    ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/handoff"],
+    ["WORKER_TOKEN_PATH", TOKEN_ROUTE],
+    ["WORKER_TOKEN_TARGET", `http://127.0.0.1:8103${TOKEN_ROUTE}`],
+    ["WORKER_TOKEN_TARGET", `http://localhost:8103${TOKEN_ROUTE}`],
+  ]) {
+    const r = printKey(key, value);
+    assert.equal(r.status, 0, `${key}=${value}: ${r.stderr}`);
+    assert.equal(r.stdout, `${value}\n`);
+  }
+});
+
+const REFUSED_WORKER_VALUES = [
+  // /acc-worker alone would forward every route of the listener, the website's call-token route included.
+  ["WORKER_HANDOFF_PATH", "/acc-worker"],
+  ["WORKER_HANDOFF_PATH", "/acc-worker/handoff/"],
+  ["WORKER_HANDOFF_PATH", "/acc-worker/otherhandoff"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/handoff/"],
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103//handoff"],
+  ["WORKER_HANDOFF_TARGET", `http://127.0.0.1:8103${TOKEN_ROUTE}`],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105"],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105/"],
+  ["WORKER_TOKEN_TARGET", `http://127.0.0.1:8105${TOKEN_ROUTE}/`],
+  ["WORKER_TOKEN_TARGET", `http://127.0.0.1:8105/${TOKEN_ROUTE}`],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105/azure-haven/api"],
+  ["WORKER_TOKEN_TARGET", `http://127.0.0.1:8105/x${TOKEN_ROUTE}`],
+  ["WORKER_TOKEN_TARGET", `http://127.0.0.1:8105${TOKEN_ROUTE}?x=1`],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105/handoff"],
+  ["WORKER_TOKEN_TARGET", `http://public.example.test:8105${TOKEN_ROUTE}`],
+  ["WORKER_TOKEN_TARGET", `http://127.0.0.1:99999${TOKEN_ROUTE}`],
+  ["PREVIEW_DESK_TARGET", "http://127.0.0.1:8101/handoff"],
+  ["AZURE_HAVEN_TARGET", `http://127.0.0.1:8102${TOKEN_ROUTE}`],
+];
+
+test("a worker mount or target with any other path is refused, without echoing it", () => {
+  for (const [key, value] of REFUSED_WORKER_VALUES) {
+    const r = printKey(key, value);
+    assert.equal(r.status, 2, `${key}=${value} must be refused`);
+    assert.equal(r.stdout, "");
+    assert.ok(!r.stderr.includes(value), "the refused value is not echoed");
+  }
+});
+
+test("acc_plan fails on the same wrong worker values", () => {
+  const dir = envDir();
+  const planWith = (key, value, name) => checkBefore(writeEnv(dir, SERVE_ENTRIES.map(([k, v]) => (k === key ? [k, value] : [k, v])), name)).checks.acc_plan.details;
+  assert.equal(planWith("WORKER_HANDOFF_PATH", "/acc-worker", "wide.env").mount_paths_valid, false);
+  assert.equal(planWith("WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103", "bare-handoff.env").targets_loopback, false);
+  assert.equal(planWith("WORKER_TOKEN_TARGET", "http://127.0.0.1:8105", "bare-token.env").targets_loopback, false);
+  assert.equal(planWith("WORKER_TOKEN_TARGET", `http://127.0.0.1:8105${TOKEN_ROUTE}/`, "slash-token.env").targets_loopback, false);
+  const good = planWith("NO_SUCH_KEY", "", "good.env");
+  assert.equal(good.mount_paths_valid, true);
+  assert.equal(good.targets_loopback, true);
+});
+
+test("the port of a worker target with a path is still read, and a bad one is refused", () => {
+  const env = writeEnv(envDir(), WORKER_ENTRIES);
+  const listeners = checkBefore(env, makeShim({ ss: LOOPBACK_LISTING })).checks.listeners.details;
+  assert.equal(listeners.worker_1_loopback_only, true);
+  assert.equal(listeners.worker_2_loopback_only, true);
+  const bad = writeEnv(envDir(), [["WORKER_TOKEN_TARGET", `http://127.0.0.1:99999${TOKEN_ROUTE}`]]);
+  const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", bad]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /WORKER_TOKEN_TARGET has an invalid port/);
+});
+
+test("the add helper takes a target path only when it is the worker route of that mount", () => {
+  for (const [path, target] of [
+    ["/acc-worker/handoff", "http://127.0.0.1:8103/handoff"],
+    [TOKEN_ROUTE, `http://127.0.0.1:8103${TOKEN_ROUTE}`],
+    ["/acc-probe-1a2b", `http://127.0.0.1:8109${TOKEN_ROUTE}`], // the runbook's own path probe (3a(a))
+  ]) {
+    const h = helperRun(`acc_add_mount ${path} ${target}`);
+    assert.equal(h.r.status, 0, h.r.stderr);
+    assert.ok(h.log().includes(`--set-path ${path} ${target}\n`), h.log());
+  }
+  for (const [path, target] of [
+    ["/acc-worker", "http://127.0.0.1:8103/handoff"],
+    ["/acc-worker/handoff", "http://127.0.0.1:8103"],
+    ["/acc-worker/handoff", `http://127.0.0.1:8103${TOKEN_ROUTE}`],
+    ["/acc-worker/handoff", "http://127.0.0.1:8103/handoff/"],
+    ["/ok", "http://127.0.0.1:8103/other"],
+    ["/ok", "http://127.0.0.1:8103//"],
+    [TOKEN_ROUTE, `http://127.0.0.1:8103${TOKEN_ROUTE}/`],
+    [TOKEN_ROUTE, "http://127.0.0.1:8103"],
+    [TOKEN_ROUTE, `http://public.example.test:8103${TOKEN_ROUTE}`],
+  ]) {
+    const h = helperRun(`acc_add_mount ${path} ${target}`);
+    assert.notEqual(h.r.status, 0, `${path} ${target} must be refused`);
+    assert.equal(h.log(), "", `${path} ${target} must never reach tailscale`);
+  }
 });
