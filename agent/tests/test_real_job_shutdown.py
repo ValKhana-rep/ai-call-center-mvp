@@ -28,6 +28,7 @@ GUEST = "guest-1"
 STEPS = [
     "silence",
     "supervisor",
+    "room",  # R2b: the room is deleted when no step has done so
     "transcript",
     "call_log",
     "settle",
@@ -198,3 +199,53 @@ async def test_an_entrypoint_that_raises_after_the_shutdown_registration_runs_it
     call.assert_shut_down_once(
         entry_error="synthetic failure after the registration", call_log_started=False
     )
+
+
+def _supervisor(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The call's supervisor, once the entrypoint has made it."""
+    made: list[Any] = []
+
+    class Supervisor(agent.CallSupervisor):  # type: ignore[name-defined, misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(agent, "CallSupervisor", Supervisor)
+    return made
+
+
+def _one_of_each(call: Call) -> None:
+    call.assert_shut_down_once()
+    assert call.count(STORE) == 1
+
+
+async def test_a_planned_shutdown_of_a_live_call_is_no_lost_room(
+    call: Call, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK disconnects before our shutdown callbacks run."""
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    await call.up()
+    call.job.ctx.shutdown(reason="parent process shutdown")
+    await call.job.finished()
+    assert made[0].machine.ctx.end_reason is None and made[0].end_reason is None
+    _one_of_each(call)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["lock_free", "a_step_holds_the_lock"])
+async def test_a_lost_room_ends_the_call_with_one_reason(
+    call: Call, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    await call.up()
+    sup = made[0]
+    if held:
+        await sup._lock.acquire()
+    call.job.room.lose()
+    if held:
+        assert sup.end_reason == "provider_error"  # noted at once
+        asyncio.get_running_loop().call_later(0.3, sup._lock.release)
+    await call.job.finished()
+    assert sup.machine.ctx.end_reason == "provider_error" == sup.end_reason
+    _one_of_each(call)
