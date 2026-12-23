@@ -116,7 +116,7 @@ ALLOWED_KEYS=(
   HTTP_SERVICES SAME_ORIGIN_PATHS SECURE_CONTEXT_DESK_URL SECURE_CONTEXT_WEBSITE_URL SERVE_BEFORE_JSON
   OFF_TAILNET_RESULT UNAUTH_TAILNET_RESULT SPOOF_FORWARD_RESULT CERT_MIN_DAYS NGINX_LIVE_CONF_FILE
   SITE_NAME PREVIEW_DESK_TARGET AZURE_HAVEN_PATH AZURE_HAVEN_TARGET
-  WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET WORKER_HOLD_PATH WORKER_HOLD_TARGET
+  WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET
   WORKER_TOKEN_PATH WORKER_TOKEN_TARGET
 )
 
@@ -183,9 +183,9 @@ target_port() {
 print_key_valid() {
   case "$1" in
     ACC_HTTPS_PORT) is_port "$2" && (( 10#$2 != 443 )) ;;
-    AZURE_HAVEN_PATH|WORKER_HANDOFF_PATH|WORKER_HOLD_PATH|WORKER_TOKEN_PATH)
+    AZURE_HAVEN_PATH|WORKER_HANDOFF_PATH|WORKER_TOKEN_PATH)
       [[ "$2" != "/" ]] && valid_mount_path "$2" ;;
-    PREVIEW_DESK_TARGET|AZURE_HAVEN_TARGET|WORKER_HANDOFF_TARGET|WORKER_HOLD_TARGET|WORKER_TOKEN_TARGET)
+    PREVIEW_DESK_TARGET|AZURE_HAVEN_TARGET|WORKER_HANDOFF_TARGET|WORKER_TOKEN_TARGET)
       valid_loopback_target "$2" ;;
     *) return 0 ;;
   esac
@@ -229,7 +229,7 @@ validate_port_list() { # validate_port_list <name> <comma list>
   return 0
 }
 validate_port_list PLAIN_HTTP_PORTS "$PLAIN_PORTS"
-for v in WORKER_HANDOFF_TARGET WORKER_HOLD_TARGET WORKER_TOKEN_TARGET; do
+for v in WORKER_HANDOFF_TARGET WORKER_TOKEN_TARGET; do
   t="$(cfg "$v")"
   if [[ -n "$t" ]]; then is_port "$(target_port "$t")" || die "${v} has an invalid port"; fi
 done
@@ -341,9 +341,9 @@ check_listeners() {
       fi
     done
   fi
-  # Worker ports come from the three validated worker target URLs. Each must have a loopback listener and
+  # Worker ports come from the two validated worker target URLs. Each must have a loopback listener and
   # no non-loopback listener. An unreadable socket table fails every worker.
-  for var in WORKER_HANDOFF_TARGET WORKER_HOLD_TARGET WORKER_TOKEN_TARGET; do
+  for var in WORKER_HANDOFF_TARGET WORKER_TOKEN_TARGET; do
     j=$((j + 1))
     wport="$(target_port "$(cfg "$var")")"
     all_loop=true
@@ -375,12 +375,12 @@ check_acc_plan() {
   fi
   local origin_ok=false paths_ok=true distinct_ok=true targets_ok=true t p
   if [[ -n "$HUB_NAME" && "$ACC_ORIGIN" == "https://${HUB_NAME}:${ACC_PORT}" ]]; then origin_ok=true; fi
-  local -a paths=("/" "$(cfg AZURE_HAVEN_PATH)" "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_HOLD_PATH)" "$(cfg WORKER_TOKEN_PATH)")
+  local -a paths=("/" "$(cfg AZURE_HAVEN_PATH)" "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_TOKEN_PATH)")
   for p in "${paths[@]}"; do
     valid_mount_path "$p" || paths_ok=false
   done
   if [[ -n "$(printf '%s\n' "${paths[@]}" | sort | uniq -d | tr -d '\n')" ]]; then distinct_ok=false; fi
-  local -a targets=("$(cfg PREVIEW_DESK_TARGET)" "$(cfg AZURE_HAVEN_TARGET)" "$(cfg WORKER_HANDOFF_TARGET)" "$(cfg WORKER_HOLD_TARGET)" "$(cfg WORKER_TOKEN_TARGET)")
+  local -a targets=("$(cfg PREVIEW_DESK_TARGET)" "$(cfg AZURE_HAVEN_TARGET)" "$(cfg WORKER_HANDOFF_TARGET)" "$(cfg WORKER_TOKEN_TARGET)")
   for t in "${targets[@]}"; do
     valid_loopback_target "$t" || targets_ok=false
   done
@@ -455,7 +455,6 @@ expected_acc_mounts() {
   printf '/ %s\n' "$(cfg PREVIEW_DESK_TARGET)"
   printf '%s %s\n' "$(cfg AZURE_HAVEN_PATH)" "$(cfg AZURE_HAVEN_TARGET)"
   printf '%s %s\n' "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_HANDOFF_TARGET)"
-  printf '%s %s\n' "$(cfg WORKER_HOLD_PATH)" "$(cfg WORKER_HOLD_TARGET)"
   printf '%s %s\n' "$(cfg WORKER_TOKEN_PATH)" "$(cfg WORKER_TOKEN_TARGET)"
 }
 
