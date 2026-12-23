@@ -377,6 +377,11 @@ def test_step_5_adds_the_narrow_mount_and_its_paths_are_checked() -> None:
     assert "WORKER_HANDOFF_PATH=/acc-worker/handoff" in ops
     assert "<WORKER_HANDOFF_PATH>/room-token|405,<WORKER_HANDOFF_PATH>/call-action|405" in ops
     assert "<WORKER_TOKEN_PATH>|405" in ops
+    # check.sh accepts only 2xx and 405 as an expected status, so a 404 entry could never pass.
+    check = (ROOT / "deploy/hub-https/check.sh").read_text(encoding="utf-8")
+    assert "re_status='^(2[0-9]{2}|405)$'" in check
+    assert "only with `GUEST_TOKEN_ENABLED=true`. Otherwise leave it out" in ops
+    assert "otherwise `404`" not in ops
     assert "does not work through Serve yet" not in ops
 
 

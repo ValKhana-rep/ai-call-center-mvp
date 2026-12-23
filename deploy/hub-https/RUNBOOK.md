@@ -186,7 +186,7 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
    acc_add_mount "$SCRATCH" "$ECHO_TARGET" &&
      acc_add_mount "$SCRATCH-path" "$ECHO_TARGET/azure-haven/api/call-token"
    ```
-4. From an allowed tailnet device, send one request with a synthetic header: `curl -sS -H "X-Acc-Probe: synthetic-$(openssl rand -hex 4)" "$ACC_HTTPS_ORIGIN$SCRATCH/probe"`. Then send `curl -sS "$ACC_HTTPS_ORIGIN$SCRATCH-path"` and the same with `/` and with `/x` added.
+4. Print the two values on the Hub with `echo "$ACC_HTTPS_ORIGIN" "$SCRATCH"` and set both variables in the shell of an allowed tailnet device. From that device, send one request with a synthetic header: `curl -sS -H "X-Acc-Probe: synthetic-$(openssl rand -hex 4)" "$ACC_HTTPS_ORIGIN$SCRATCH/probe"`. Then send `curl -sS "$ACC_HTTPS_ORIGIN$SCRATCH-path"` and the same with `/` and with `/x` added.
 5. Read the echo. It shows which `Tailscale-User-*` names Serve forwarded, and the path it received. The first request must arrive as `/probe`. The other three must arrive as `/azure-haven/api/call-token`, `/azure-haven/api/call-token/` and `/azure-haven/api/call-token/x`, so only the exact path reaches the worker's route. Anything else: remove the scratch mounts and stop, because the worker mounts of section 4 would not work.
 6. Remove the scratch mounts with the helper, then stop the listener: `acc_remove_mounts`. It removes only journal paths that Serve still has, so the scratch mounts go and nothing else is touched.
 
