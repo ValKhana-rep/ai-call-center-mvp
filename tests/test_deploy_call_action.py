@@ -367,10 +367,17 @@ def test_step_5_warning_comes_first() -> None:
     )
 
 
-def test_handoff_is_switched_off_on_rollout_stop_and_on_turning_off() -> None:
-    assert "set `HANDOFF_ENDPOINT_ENABLED` back to `false`" in _ops_block()
-    assert "`HANDOFF_ENDPOINT_ENABLED` to `false`" in _turning_off_block()
-    assert "section 12 keeps the endpoint on only for checks" in _turning_off_block()
+def test_the_listener_is_put_back_and_never_switched_off_under_the_website_calls() -> None:
+    # config.py refuses to start with GUEST_TOKEN_ENABLED=true and no handoff listener.
+    config = (ROOT / "agent/src/receptionist/config.py").read_text(encoding="utf-8")
+    assert "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true" in config
+    ops, off = _ops_block(), _turning_off_block()
+    assert "back to the value it had before this step" in ops
+    assert "`false`, unless `GUEST_TOKEN_ENABLED=true`" in ops
+    assert (
+        "`HANDOFF_ENDPOINT_ENABLED` to `false` there too, unless `GUEST_TOKEN_ENABLED=true`" in off
+    )
+    assert "then leave it `true`" in off
 
 
 def test_restored_corrections_stay() -> None:
