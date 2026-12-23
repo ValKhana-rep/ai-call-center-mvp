@@ -18,6 +18,7 @@ from receptionist import agent, room_adapter
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateSettings
 from receptionist.config import VoiceInfo
+from receptionist.guest_ledger import MeasuredUsage
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.supervisor import CallSupervisor
 from tests.test_entrypoint_wiring import CALL_KEY, _Binder, _binding, _Ctx, probe
@@ -146,7 +147,9 @@ async def test_the_call_limit_and_the_hold_limit_run_from_their_own_moments(host
 
 
 async def test_a_join_that_arrives_at_the_connect_deadline_is_too_late(host: Uptime) -> None:
-    # call-state.md section 3: the timers due at the time of an input's pass run before the input.
+    # call-state.md section 3 judges a timer by its exact deadline: connect_timeout is 130 000 ms
+    # (row T02). The contract does not state the tie itself: a join that arrives at that same
+    # instant is the code's rule, and a timer due at that time runs first (_advance_timers).
     sup = _supervisor(_adapter())
     sup.arm_timers()
     host.elapsed = 130.0
@@ -183,9 +186,27 @@ async def test_a_join_that_arrived_just_before_the_deadline_wins_even_when_proce
 
 # --- through the entrypoint: the real supervisor, adapter and timers ----------------------------
 
-# The audits that name a failed effect or write. A failed effect is logged and audited, and the
-# call goes on, so only these names show that something failed unseen.
-FAULT_AUDITS = ("effect.failed", "finalization.write_lost", "lk.delete_failed")
+# The audit names agent/src emits on a failure path: a failed or unhandled effect, a write that
+# failed, was retried or was lost, a finalization that did not start, a failed observer, a failed
+# metadata write, a failed or timed-out LiveKit call (delete, removal, unpublish), a failed or
+# silenced AI session close or silence, and a timer dropped as refused. A failure is logged and
+# audited, and the call goes on, so only these names show it. They are the names of failures only;
+# the normal endings these tests run emit none of them (the assertions check it).
+FAULT_AUDITS = (
+    "effect.failed",
+    "effect.unhandled",
+    "finalization.write_lost",
+    "finalization.retry",
+    "finalization.not_started",
+    "lifecycle.failed",
+    "metadata.write_failed",
+    "lk.delete_failed",
+    "lk.remove_failed",
+    "lk.unpublish_timeout",
+    "ai.close_failed",
+    "ai.silence_failed",
+    "timer.dropped",
+)
 
 
 class _Session:
@@ -311,10 +332,21 @@ class _Entry:
         self.ctx.api = SimpleNamespace(room=room_api)
 
 
+async def _let_the_job_end(call: _Entry) -> None:
+    """The job's own shutdown runs (the callback the entrypoint registered), then the supervisor is
+    closed, then a short wait, so that a late task of the call (50 ms after the end) has run."""
+    await call.ctx.callbacks[0]()
+    await call.sup.aclose()
+    await asyncio.sleep(0.1)
+
+
 def _assert_one_settlement_and_one_room_deletion(call: _Entry) -> None:
     assert [rid for rid, _ in call.binder.settled] == ["res-1"]  # the reservation is settled once
     assert call.deleted == [CALL_KEY]  # this call's room is deleted once
-    assert [name for name in call.audits if name in FAULT_AUDITS] == []  # no effect failed unseen
+    assert [name for name in call.audits if name in FAULT_AUDITS] == []  # no failure audit
+    # Nothing was measured, so the full reservation settles (P-326): fail closed.
+    _, aggregate = call.binder.settled[0]
+    assert MeasuredUsage.from_fields(aggregate.fields, aggregate.model_sessions) is None
 
 
 @pytest.mark.parametrize("started", [True, False])
@@ -330,13 +362,18 @@ async def test_nobody_joins_and_the_call_ends_by_itself(
     assert call.ends == ["T02"] and call.sup.machine.ctx.end_reason == "no_show"
     assert call.session_ends == int(started)  # end_session only for a started session
     assert call.ctx.shutdown_reasons == ["call ended"]
+    await _let_the_job_end(call)
     _assert_one_settlement_and_one_room_deletion(call)
-    await call.sup.aclose()
 
 
+@pytest.mark.parametrize("release_after_end", [False, True])
 @pytest.mark.parametrize("start_raises", [False, True])
 async def test_the_connect_timeout_ends_a_call_whose_first_session_is_still_starting(
-    monkeypatch: pytest.MonkeyPatch, probe: SimpleNamespace, host: Uptime, start_raises: bool
+    monkeypatch: pytest.MonkeyPatch,
+    probe: SimpleNamespace,
+    host: Uptime,
+    start_raises: bool,
+    release_after_end: bool,
 ) -> None:
     host.monotonic = lambda: UPTIME_S + time.monotonic()  # type: ignore[method-assign]
     call = _Entry(
@@ -350,20 +387,24 @@ async def test_the_connect_timeout_ends_a_call_whose_first_session_is_still_star
     task = asyncio.ensure_future(agent.receptionist_session(call.ctx))  # type: ignore[arg-type]
     await asyncio.wait_for(call.start_began.wait(), timeout=5)  # the first start is pending
     await asyncio.wait_for(call.ended.wait(), timeout=5)  # nobody joins: the timeout ends the call
-    call.start_release.set()  # the start now returns, or raises, after the call has ended
+    if release_after_end:
+        # The call has ended completely first: finalized, its room deleted, its job shut down.
+        await asyncio.wait_for(call.sup.done.wait(), timeout=5)
+        assert call.deleted == [CALL_KEY]
+    call.start_release.set()  # the start now returns, or raises: at the end, or after it
     await asyncio.wait_for(task, timeout=8)
     assert call.ends == ["T02"] and call.sup.machine.ctx.end_reason == "no_show"
     assert call.session_ends == 1  # end_session runs once, for the started runtime
     assert call.ctx.shutdown_reasons == ["call ended"]  # the job ends with its normal shutdown
-    _assert_one_settlement_and_one_room_deletion(call)
     assert call.sup.ai_session is None  # the late session is never adopted as the call's AI
+    await _let_the_job_end(call)
+    _assert_one_settlement_and_one_room_deletion(call)
     if start_raises:
         assert call.sessions == []  # nothing was started, so nothing is left to close
     else:
         (session,) = call.sessions
         await asyncio.wait_for(session.closed_event.wait(), timeout=5)
         assert session.closed and "ai.late_session_closed" in call.audits
-    await call.sup.aclose()
 
 
 async def test_a_caller_in_the_room_is_not_ended_as_a_no_show(
