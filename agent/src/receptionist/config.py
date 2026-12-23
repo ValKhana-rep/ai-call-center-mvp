@@ -320,7 +320,13 @@ def voice_info(voice: VoiceSettings, llm: LlmSettings) -> VoiceInfo:
 
 def _staff_origin(value: str) -> str:
     """An exact browser origin (``scheme://host[:port]``): no wildcard, path, query or fragment."""
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:  # e.g. an unclosed IPv6 bracket: a config error, never a crash
+        raise ConfigError(
+            "HANDOFF_STAFF_ORIGINS entries must each be one exact origin such as "
+            "http://127.0.0.1:5173"
+        ) from None
     if (
         parts.scheme not in ("http", "https")
         or not parts.hostname
