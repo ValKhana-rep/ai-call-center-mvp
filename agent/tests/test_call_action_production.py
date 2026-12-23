@@ -284,9 +284,12 @@ async def test_p1_a_timer_that_fell_due_is_applied_before_a_queued_action() -> N
 
 async def test_p1_a_capability_that_transitions_re_arms_the_next_timer() -> None:
     call = await _transferred_call(staff_hold_soft_ms=2_000, staff_hold_hard_max_ms=5_000)
+    # the setup armed the call's maximum-duration timer; the hold must replace it with the hold's
     assert await call.cap(call.token(epoch=call.epoch())) == (200, None)
-    assert call.sup.machine.next_deadline() is not None
-    assert call.sup._timer is not None  # the hold's timers are armed by the capability step
+    nxt = call.sup.machine.next_deadline()
+    assert nxt is not None and call.sup._timer is not None
+    expected = asyncio.get_running_loop().time() + (nxt[0] - call.ports.now) / 1000
+    assert abs(call.sup._timer.when() - expected) < 0.05  # the armed timer is the next deadline
 
 
 def test_p1_the_entrypoint_registers_the_route_with_the_call_room_and_its_capability() -> None:
