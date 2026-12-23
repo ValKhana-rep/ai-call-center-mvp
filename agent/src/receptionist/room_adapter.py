@@ -212,17 +212,16 @@ class LiveKitFloorPorts:
                 logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
     def staff_silent(self, identity: str) -> bool:
-        """An absent participant counts as silent: no audio can reach the caller. While the
-        worker's own connection is not up the room's list is only a cache: then a listed person
-        is silent only if the server has answered that they may not publish."""
+        """An absent or muted participant counts as silent: no audio can reach the caller. While
+        the worker's own connection is not up (the list is then a cache), a server answer that
+        they may not publish shows it too."""
         participant = self._room.remote_participants.get(identity)
-        if participant is None:
+        if participant is None or handoff.is_silent(participant):
             return True
         state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
-        if state != rtc.ConnectionState.CONN_CONNECTED:
-            sent = self._sent.get(identity)
-            return sent is not None and not sent.can_publish
-        return handoff.is_silent(participant)
+        sent = self._sent.get(identity)
+        down = state != rtc.ConnectionState.CONN_CONNECTED
+        return down and sent is not None and not sent.can_publish
 
     def ai_silent(self) -> bool:
         """True when the agent has no local audio publication left."""
