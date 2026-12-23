@@ -85,6 +85,7 @@ def _handlers(
     call_log: Any = None,
     runtime: Any = None,
     lifecycle: Any = None,
+    transcript: Any = None,
 ) -> dict[str, Callable[[str], Any]]:
     """The worker's real handlers for this call. The supervisor reports the T10 epoch as written and
     reads ``admitting`` (False once the recovery has begun), as the real supervisor does. The call
@@ -123,7 +124,7 @@ def _handlers(
         end_flush_ms=0,
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
-        transcript=None,
+        transcript=transcript,
         call_log=call_log if call_log is not None else NoCallLog(),
         trusted=trusted,
         escalations=escalations,

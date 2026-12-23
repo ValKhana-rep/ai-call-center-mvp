@@ -1,21 +1,18 @@
-"""ACC verification lane: a guard stop with a pending escalation (S1-4c F1), over the real Frappe
-site. It runs in the same non-required acc-lane job as the other lanes (``pytest lane``), with the
-same site, credentials and environment, and it never skips.
+"""S1-4c F1 stop lane: a guard stop with a pending escalation, through the real CallSupervisor.
 
-The scenario: a live warm transfer is activated (T10 and its ``calls.set_call_live``), nobody
-joins, and the spend guard stops the call. The state machine's own row for the stop (C16, read from
-the contract table, not written here) gives the ordered effects of the end. The four writes that
-the lane runs in that order are the unanswered mark, the live clear, the call log end and the end
-session. Each one is the worker's real handler (``build_effects``) against the real server.
-
-No audio and no room. Every check records only its id and a boolean. No key, token, ticket name or
-call key is printed. It cannot run on a laptop: it needs the lane environment.
+The scenario is shared: the live lane runs it against the Frappe site, and the normal suite runs it
+once against the contract fake (tests/test_s14c_f1_stop_lane_fake.py), so it cannot rot. The
+supervisor's ports route the frappe writes to the worker's real handlers and record their order.
+The clock is real (monotonic) and the sleeps are real, so the finalization's timers come due.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 import httpx2
@@ -25,6 +22,7 @@ from receptionist import tools
 from receptionist.call_state import Refused
 from receptionist.call_wiring import EscalationMap
 from receptionist.supervisor import CallSupervisor
+from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
 
 from .test_ah04_lane import (
     RECEPTIONIST,
@@ -42,11 +40,13 @@ from .test_s14c_unanswered_lane import (
     _settle,
 )
 
-# The end's writes the lane runs, in the order the state machine's row gives them (C16).
+# The end's writes the lane runs, in the order the state machine's row gives them (C16, the
+# frappe effects only; the supervisor runs the rest of the row itself).
 STOP_ORDER = (
     "frappe.mark_unanswered_if_pending",
     "frappe.call_live_clear",
     "frappe.call_log_end",
+    "frappe.store_transcript",
     "frappe.end_session",
 )
 STOP_CHECKS = (
@@ -58,8 +58,10 @@ STOP_CHECKS = (
     "stop.mark_committed",
     "stop.live_cleared",
     "stop.call_log_end_ran",
+    "stop.transcript_stored",
     "stop.session_ended",
 )
+STOP_WINDOW_S = 60  # a hard limit on the whole scenario; the loop yields, so it can fire
 
 
 class _FlushOnly:
@@ -90,12 +92,13 @@ class _Floor:
 
 class _StopPorts:
     """The supervisor's ports: the frappe effects go to the real handlers (the worker's adapter
-    routes them the same way), the rest is a no-op. ``run`` keeps the effect names in the order
-    the supervisor ran them."""
+    routes them the same way), the rest is a no-op. ``run`` keeps every effect name in the order
+    the supervisor ran it."""
 
-    def __init__(self, handlers: dict[str, Any], clock: list[int]) -> None:
+    def __init__(self, handlers: dict[str, Callable[[str], Any]]) -> None:
         self._handlers = handlers
-        self._clock = clock
+        # The machine starts at 0 ms: the clock starts near it, or the connect timer is due at once.
+        self._started = time.monotonic()
         self.run: list[str] = []
         self._floor = _Floor()
 
@@ -104,7 +107,7 @@ class _StopPorts:
         return self._floor
 
     def now_ms(self) -> int:
-        return self._clock[0]
+        return 1_000 + int((time.monotonic() - self._started) * 1000)
 
     def audit(self, name: str) -> None:
         return None
@@ -129,102 +132,135 @@ class _StopPorts:
 
     async def effect(self, name: str) -> None:
         self.run.append(name)
-        if name in self._handlers:
+        # Only the frappe writes are routed: the scenario has no usage ledger (ledger.settle).
+        if name.startswith("frappe.") and name in self._handlers:
             await self._handlers[name](name)
 
     async def sleep_ms(self, ms: int) -> None:
-        return None
+        await asyncio.sleep(ms / 1000)  # a real sleep: the loop yields and the timers come due
+
+
+async def stop_scenario(
+    ledger: RecoveryLedger,
+    open_call: Callable[[str], AbstractAsyncContextManager[Any]],
+    *,
+    expected_order: tuple[str, ...] = STOP_ORDER,
+) -> None:
+    """Run the scenario on the call that ``open_call`` opens for a reference. The checks go to
+    ``ledger``; ``expected_order`` is the order the run must show (a test passes a wrong one to
+    prove the check can fail)."""
+    ref = f"lane-stop-{uuid.uuid4().hex[:12]}"
+    async with open_call(ref) as call:
+        if not await call.runtime.start():
+            ledger.check("stop.escalated", False)
+            return
+        call.writer.start()  # calls.start_call_log at connect; the end is in the handler
+        committed: list[tuple[str, int | None, int | None]] = []
+        await tools.escalate(
+            call.client,
+            tools.KeyLedger(),
+            "warm_transfer",
+            SUMMARY,
+            warm_tickets=set(),
+            on_warm_committed=lambda ticket, n, recipients: committed.append(
+                (ticket, n, recipients)
+            ),
+        )
+        if len(committed) != 1 or committed[0][1] is None:
+            ledger.check("stop.escalated", False)
+            return
+        ledger.check("stop.escalated", True)
+        ticket, n = committed[0][0], committed[0][1]
+        escalations = EscalationMap()
+        escalations.record(ticket, n)
+        tasks: set[Any] = set()
+        supervisors: list[CallSupervisor] = []
+        transcript = CallTranscript(machine=lambda: supervisors[0].machine)
+        transcript_writer = TranscriptWriter(
+            transcript,
+            call_key=f"acc-call-{ref}",  # the server takes transcript keys with this prefix
+            codes=IssuedCodes(),
+            chat_context=lambda: "",
+            # One attempt per send: the transcript finalizer owns the retries.
+            send=lambda params, key: call.trusted.call(
+                STORE_METHOD, dict(params), idempotency_key=key, max_attempts=1
+            ),
+            session_started=lambda: call.runtime.state != "new",
+            audit=lambda _name: None,
+        )
+        handlers = _handlers(
+            ref,
+            call.trusted,
+            escalations,
+            tasks,
+            {"open": True},
+            call_log=call.writer,
+            runtime=call.runtime,
+            lifecycle=_FlushOnly(),
+            transcript=transcript_writer,
+        )
+        await handlers[SET_HEAD](SET_HEAD)  # the escalation is live: T10's activation
+        await _settle(tasks)
+        entry = escalations.current()
+        ledger.check("stop.live_activated", entry is not None and entry.live_on is True)
+
+        # The real supervisor drives the state machine: the call connects, asks for a person
+        # (nobody joins), and the spend guard stops it. Its own finalization runs the writes.
+        ports = _StopPorts(handlers)
+        transitions: list[Any] = []
+
+        def on_transition(event: Any, result: Any) -> None:
+            transcript.observe(event, result)
+            transitions.append(result)
+
+        supervisor = CallSupervisor(
+            ports, call_key=ref, guest_identity="lane-guest", on_transition=on_transition
+        )
+        supervisors.append(supervisor)
+        await supervisor.submit(supervisor.event(cc.EVENT_CALL_CONNECTED, sid="g1"))
+        await supervisor.submit(supervisor.event(cc.EVENT_AI_ESCALATE, live=True, recipients=2))
+        stop = await supervisor.submit(supervisor.event(cc.EVENT_SPEND_STOP))
+        await asyncio.wait_for(supervisor.done.wait(), timeout=STOP_WINDOW_S)
+        await _settle(tasks)
+
+        machine = supervisor.machine
+        ended_row = next((t for t in transitions if getattr(t, "row_id", None) == "C16"), None)
+        ledger.check(
+            "stop.row",
+            not isinstance(stop, Refused)
+            and ended_row is not None
+            and machine.ctx.end_reason == "max_duration"
+            and machine.ended,
+        )
+        if ended_row is None or isinstance(stop, Refused):
+            return
+        row_order = tuple(name for name in ended_row.effects if name in STOP_ORDER)
+        ledger.check("stop.order_in_row", row_order == STOP_ORDER)
+
+        # The order the supervisor ran the frappe writes in, read from the ports (names only).
+        run = tuple(name for name in ports.run if name in STOP_ORDER)
+        ledger.check("stop.order_run", run == expected_order)
+        entry = escalations.current()
+        ledger.check("stop.mark_committed", entry is not None and entry.marked is True)
+        ledger.check("stop.live_cleared", entry is not None and entry.live_off is True)
+        ledger.check(
+            "stop.call_log_end_ran",
+            "frappe.call_log_end" in run and call.writer.state == "ended",
+        )
+        ledger.check(
+            "stop.transcript_stored",
+            "frappe.store_transcript" in run and transcript_writer.state == "stored",
+        )
+        ledger.check("stop.session_ended", call.runtime.state == "ended")
 
 
 async def _run_stop(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any]) -> None:
-    ref = f"lane-stop-{uuid.uuid4().hex[:12]}"
     inner = httpx2.AsyncHTTPTransport()
     try:
-        # One call on the real site; the scenario reads nothing back.
-        async with _open_call(frappe_url, creds[RECEPTIONIST], creds[TRUSTED], inner, ref) as call:
-            if not await call.runtime.start():
-                ledger.check("stop.escalated", False)
-                return
-            call.writer.start()  # calls.start_call_log at connect; the end is in the handler
-            committed: list[tuple[str, int | None, int | None]] = []
-            await tools.escalate(
-                call.client,
-                tools.KeyLedger(),
-                "warm_transfer",
-                SUMMARY,
-                warm_tickets=set(),
-                on_warm_committed=lambda ticket, n, recipients: committed.append(
-                    (ticket, n, recipients)
-                ),
-            )
-            if len(committed) != 1 or committed[0][1] is None:
-                ledger.check("stop.escalated", False)
-                return
-            ledger.check("stop.escalated", True)
-            ticket, n = committed[0][0], committed[0][1]
-            escalations = EscalationMap()
-            escalations.record(ticket, n)
-            tasks: set[Any] = set()
-            handlers = _handlers(
-                ref,
-                call.trusted,
-                escalations,
-                tasks,
-                {"open": True},
-                call_log=call.writer,
-                runtime=call.runtime,
-                lifecycle=_FlushOnly(),
-            )
-            await handlers[SET_HEAD](SET_HEAD)  # the escalation is live: T10's activation
-            await _settle(tasks)
-            entry = escalations.current()
-            ledger.check("stop.live_activated", entry is not None and entry.live_on is True)
-
-            # The real supervisor drives the state machine: the call connects, asks for a person
-            # (nobody joins), and the spend guard stops it. Its own finalization runs the writes.
-            clock = [1_000]
-            ports = _StopPorts(handlers, clock)
-            transitions: list[Any] = []
-            supervisor = CallSupervisor(
-                ports,
-                call_key=ref,
-                guest_identity="lane-guest",
-                on_transition=lambda _event, result: transitions.append(result),
-            )
-            await supervisor.submit(supervisor.event(cc.EVENT_CALL_CONNECTED, sid="g1"))
-            clock[0] = 10_000
-            await supervisor.submit(supervisor.event(cc.EVENT_AI_ESCALATE, live=True, recipients=2))
-            clock[0] = 20_000
-            stop = await supervisor.submit(supervisor.event(cc.EVENT_SPEND_STOP))
-            await asyncio.wait_for(supervisor.done.wait(), timeout=60)
-            await _settle(tasks)
-
-            machine = supervisor.machine
-            ended_row = transitions[-1] if transitions else None
-            ledger.check(
-                "stop.row",
-                not isinstance(stop, Refused)
-                and ended_row is not None
-                and ended_row.row_id == "C16"
-                and machine.ctx.end_reason == "max_duration"
-                and machine.ended,
-            )
-            if ended_row is None or isinstance(stop, Refused):
-                return
-            row_order = tuple(name for name in ended_row.effects if name in STOP_ORDER)
-            ledger.check("stop.order_in_row", row_order == STOP_ORDER)
-
-            # The order the supervisor ran the frappe writes in, read from the ports (names only).
-            run = tuple(name for name in ports.run if name in STOP_ORDER)
-            ledger.check("stop.order_run", run == STOP_ORDER)
-            entry = escalations.current()
-            ledger.check("stop.mark_committed", entry is not None and entry.marked is True)
-            ledger.check("stop.live_cleared", entry is not None and entry.live_off is True)
-            ledger.check(
-                "stop.call_log_end_ran",
-                "frappe.call_log_end" in run and call.writer.state == "ended",
-            )
-            ledger.check("stop.session_ended", call.runtime.state == "ended")
+        await stop_scenario(
+            ledger,
+            lambda ref: _open_call(frappe_url, creds[RECEPTIONIST], creds[TRUSTED], inner, ref),
+        )
     finally:
         await inner.aclose()
 
