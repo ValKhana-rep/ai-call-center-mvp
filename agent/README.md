@@ -733,12 +733,6 @@ Stated limitations of this wiring (L-n):
   sentence was read before that. The new AI must call `check_verification`. If the code is accepted while the
   recovery's own "not verified" answer from the server is still on its way, that answer clears the new verification
   and the guest may have to verify a second time.
-- **L-79** (S1-4c F2, round 1, found in the harness) The supervisor's connect deadline is an absolute value (130 s) on the
-  state machine's own clock, which starts at zero, while the room adapter's clock is monotonic uptime
-  (`LiveKitSupervisorPorts.now_ms`). On a worker that has been up for more than 130 s, the first event of a call
-  fires the connect timer and ends the call as `no_show`. Not fixed in F2 (outside its scope); the entrypoint tests
-  use a clock that starts at zero. Needs an owner decision on the fix (a call-start stamp in the adapter, or relative
-  timers).
 - **L-77** (S1-4c F2) No server rule refuses a second overlapping booking of the same customer (read from the contract
   fake and the API; families book two). A recovered AI that proposes again without looking up an unsettled action can
   book twice. A server-side refusal would be a new business rule, not in F2. The tests prove the words of the seed,
