@@ -36,14 +36,103 @@ from receptionist.secrets import Secret
 from receptionist.transcript import IssuedCodes, _view_matches
 
 KIND: Final = "code"
-MAX_COMPOSITIONS: Final = 256
-_NAME_SEP: Final = r"[\s,.\-]*"
-_NUMBER_SEP: Final = r"[\s,.\-()+]*"
+# Separators are bounded: no run of separators can make the matcher backtrack (the mask runs on the
+# call's event loop). A spelled name has exactly one separator between two letters; a number has at
+# most
+# four characters of separator between two digit tokens.
+_SPELL_SEP: Final = r"[ .\-]"
+_GAP: Final = r"[\s,.\-()+/]{0,4}"
+_PARTS_SPLIT: Final = re.compile(r"[\s'\u2019\u2018\u02bc.\-]+")
+# Parts of a name that are also very common words are NOT masked as parts (a written limitation: a
+# transcript would lose these words everywhere). The full name is still masked.
+COMMON_PART_WORDS: Final = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "are",
+        "but",
+        "not",
+        "you",
+        "all",
+        "can",
+        "her",
+        "was",
+        "one",
+        "our",
+        "out",
+        "day",
+        "get",
+        "has",
+        "him",
+        "his",
+        "how",
+        "its",
+        "new",
+        "now",
+        "old",
+        "see",
+        "two",
+        "way",
+        "who",
+        "did",
+        "use",
+        "man",
+        "any",
+        "with",
+        "have",
+        "this",
+        "that",
+        "from",
+        "they",
+        "will",
+        "your",
+        "what",
+        "when",
+        "make",
+        "like",
+        "time",
+        "just",
+        "know",
+        "take",
+        "into",
+        "year",
+        "good",
+        "some",
+        "could",
+        "them",
+        "than",
+        "then",
+        "only",
+        "come",
+        "over",
+        "also",
+        "back",
+        "after",
+        "work",
+        "first",
+        "well",
+        "even",
+        "want",
+        "because",
+        "these",
+        "give",
+        "most",
+        "yes",
+        "no",
+        "hello",
+        "thank",
+        "thanks",
+        "please",
+        "sorry",
+        "call",
+    }
+)
 _APOSTROPHE: Final = "['\u2019\u2018\u02bc]"
 # A name is not part of an id or a price: no currency sign before it, no hyphen, slash or at-sign
 # joining it to a letter or digit. A month name (below) is also not a date when a digit is next to
 # it.
-_NAME_BEFORE: Final = r"(?<![\w$\u00a3\u20ac#/\-@.])"
+_NAME_BEFORE: Final = r"(?<![\w$\u00a3\u20ac#/\-@])"
 _NAME_AFTER: Final = r"(?![\w\u0300-\u036f])(?![-/#@]\w)"
 _MONTH_BEFORE: Final = r"(?<!\d\s)(?<!\d\s\s)(?<!\d)"
 _MONTH_AFTER: Final = r"(?!\s*\d)"
@@ -89,8 +178,7 @@ _WORDS: Final[dict[str, tuple[str, ...]]] = {
     "8": ("eight",),
     "9": ("nine",),
 }
-_REPEAT_WORDS: Final = ("double", "triple")
-_REPEAT_LENGTH: Final = {"double": 2, "triple": 3}
+_REPEATS: Final = ("double", "triple", "treble")
 
 
 class MaskError(Exception):
@@ -98,11 +186,6 @@ class MaskError(Exception):
 
     def __init__(self) -> None:
         super().__init__("callback mask: not applied")
-
-
-def _digit_token(digit: str) -> str:
-    alternatives = (digit, *_WORDS[digit])
-    return "(?:" + "|".join(re.escape(alt) for alt in alternatives) + ")"
 
 
 def _base(char: str) -> str:
@@ -130,63 +213,96 @@ def _letter(char: str) -> str:
     return "[" + "".join(re.escape(v) for v in sorted(variants)) + "]"
 
 
-def _name_body(name: str) -> str:
-    text = unicodedata.normalize("NFC", name)
-    return _NAME_SEP.join(_letter(char) for char in text)
+def _plain_body(name: str) -> str:
+    """The name as written: its letters (accents and both apostrophes matched), one whitespace."""
+    parts: list[str] = []
+    for char in unicodedata.normalize("NFC", name):
+        if char.isspace():
+            parts.append(r"\s")
+        else:
+            parts.append(_letter(char))
+    return "".join(parts)
 
 
-def name_pattern(name: str) -> re.Pattern[str]:
-    """The whole-word, case-insensitive pattern of one held name. A month keeps its date reading:
-    it is not matched next to a digit ("May 3", "3 May 2027"). Any other name is matched next to a
-    digit too, so a name spoken just before a number is still masked."""
+def _spelled_body(name: str) -> str | None:
+    """The name spelled out letter by letter, with exactly one separator between two letters.
+    ``Isa``
+    spelled is ``I s a``: never ``is a``, which has no separator between the first two letters."""
+    letters = [char for char in unicodedata.normalize("NFC", name) if char.isalpha()]
+    if len(letters) < 2:
+        return None
+    return _SPELL_SEP.join(_letter(char) for char in letters)
+
+
+def _whole_word(body: str, name: str) -> re.Pattern[str]:
     before, after = _NAME_BEFORE, _NAME_AFTER
     if name.strip().lower() in _MONTHS:
         before, after = before + _MONTH_BEFORE, after + _MONTH_AFTER
-    return re.compile(before + "(?:" + _name_body(name) + ")" + after, re.IGNORECASE)
+    return re.compile(before + "(?:" + body + ")" + after, re.IGNORECASE)
 
 
-def _compositions(digits: str) -> list[list[tuple[str, int]]]:
-    """Every way to say ``digits`` as single digits and ``double`` / ``triple`` repeats (each repeat
-    covers equal digits). More than :data:`MAX_COMPOSITIONS` raises :class:`MaskError`."""
-    results: list[list[tuple[str, int]]] = []
+def name_pattern(name: str) -> re.Pattern[str]:
+    """The whole-word, case-insensitive pattern of one held name: as written, or spelled out letter
+    by
+    letter. A month keeps its date reading: it is not matched next to a digit ("May 3")."""
+    plain = _plain_body(name)
+    spelled = _spelled_body(name)
+    body = plain if spelled is None else f"{plain}|{spelled}"
+    return _whole_word(body, name)
 
-    def walk(position: int, so_far: list[tuple[str, int]]) -> None:
-        if len(results) > MAX_COMPOSITIONS:
-            raise MaskError()
-        if position == len(digits):
-            results.append(list(so_far))
-            return
-        for word, length in (("", 1), ("double", 2), ("triple", 3)):
-            end = position + length
-            if end > len(digits):
-                continue
-            if len(set(digits[position:end])) != 1:
-                continue
-            walk(end, [*so_far, (word, length)])
 
-    walk(0, [])
-    return results
+def name_parts(name: str) -> list[str]:
+    """The parts of a name that are masked on their own: three letters or more, not a common
+    word."""
+    parts = [part for part in _PARTS_SPLIT.split(name.strip()) if part]
+    return [
+        part
+        for part in parts
+        if sum(1 for char in part if char.isalpha()) >= 3 and part.lower() not in COMMON_PART_WORDS
+    ]
+
+
+def _digit_word(digit: str) -> str:
+    return "(?:" + "|".join(re.escape(alt) for alt in (digit, *_WORDS[digit])) + ")"
+
+
+def _digit_token(digit: str) -> str:
+    repeat = "(?:" + "|".join(_REPEATS) + r")[\s,.\-]{1,3}"
+    return f"(?:{repeat})?{_digit_word(digit)}"
+
+
+def _run_pattern(digit: str, count: int) -> str:
+    """One run of ``count`` equal digits: between one and ``count`` spoken tokens. The bound is the
+    held run's own length (a token is at least one digit), so the repetition never runs away. It
+    over-matches the count of a run (a safe direction) and can never match more than ``count``."""
+    token = _digit_token(digit)
+    return f"{token}(?:{_GAP}{token}){{0,{count - 1}}}" if count > 1 else token
+
+
+def _runs_pattern(digits: str) -> str:
+    runs: list[tuple[str, int]] = []
+    for digit in digits:
+        if runs and runs[-1][0] == digit:
+            runs[-1] = (digit, runs[-1][1] + 1)
+        else:
+            runs.append((digit, 1))
+    return _GAP.join(_run_pattern(digit, count) for digit, count in runs)
 
 
 def number_pattern(number: str) -> re.Pattern[str]:
-    """The pattern of one held number in every grouping and spoken form (the plus is optional)."""
+    """The pattern of one held number: digits, spoken digits, repeats, with separators, the national
+    (0) form and the 00 form when it starts with 44. One bounded pattern per run of equal digits."""
     digits = number.removeprefix("+")
     if not digits.isdigit():
         raise MaskError()
-    alternatives: list[str] = []
-    for composition in _compositions(digits):
-        tokens: list[str] = []
-        position = 0
-        for word, length in composition:
-            digit = digits[position]
-            if word:
-                tokens.append(f"{word}[\\s,.\\-]+{_digit_token(digit)}")
-            else:
-                tokens.append(_digit_token(digit))
-            position += length
-        alternatives.append(_NUMBER_SEP.join(tokens))
-    body = "|".join(f"(?:{alt})" for alt in dict.fromkeys(alternatives))
-    return re.compile(_NUMBER_BEFORE + r"\+?(?:" + body + ")" + _NUMBER_AFTER)
+    variants = [_runs_pattern(digits)]
+    if digits.startswith("44"):
+        rest = digits[2:]
+        variants.append(_runs_pattern("0" + rest))
+        variants.append(_runs_pattern("00" + digits))
+        variants.append(_runs_pattern("44") + _GAP + r"\(?0\)?" + _GAP + _runs_pattern(rest))
+    body = "|".join(f"(?:{variant})" for variant in dict.fromkeys(variants))
+    return re.compile(_NUMBER_BEFORE + r"\+?(?:" + body + ")" + _NUMBER_AFTER, re.IGNORECASE)
 
 
 class HeldValues(IssuedCodes):
@@ -199,6 +315,7 @@ class HeldValues(IssuedCodes):
         try:
             for name in names:
                 patterns.append(name_pattern(name.reveal()))
+                patterns.extend(name_pattern(part) for part in name_parts(name.reveal()))
             for number in numbers:
                 patterns.append(number_pattern(number.reveal()))
         except MaskError:

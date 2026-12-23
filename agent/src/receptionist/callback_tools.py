@@ -93,11 +93,10 @@ def _as_name(value: object) -> tuple[bool, str | None]:
 
 
 def _as_number(value: object) -> tuple[bool, str | None]:
-    """(ok, number): text or a whole number, or nothing. A wrong type is not ok."""
+    """(ok, number): text or nothing. A whole number is refused: it has lost a leading zero (polish
+    9), and a wrong type is never echoed."""
     if value is None or isinstance(value, str):
         return True, value
-    if isinstance(value, int) and not isinstance(value, bool):
-        return True, str(value)
     return False, None
 
 
@@ -141,12 +140,16 @@ class CallbackTools:
         message_budget_s: float = MESSAGE_BUDGET_S,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
         backoff_s: float = RETRY_BACKOFF_S,
+        say: Callable[[str], object] | None = None,
     ) -> None:
         self.trusted = trusted
         self.frappe = frappe
         self.ledger = ledger
         self.ticket_id = ticket_id
         self.window = window
+        self._say = say  # speaks a line the model must say at once (line 7 at a time limit)
+        if window is not None:
+            window.add_close_listener(self._window_closed)
         self.collection = cd.CallbackCollection()
         # The last save answer, for the runtime's evidence only. It holds no caller value.
         self.outcome: CallOutcome | None = None
@@ -156,7 +159,6 @@ class CallbackTools:
         self._sleep = sleep
         self._backoff_s = backoff_s
         self._save_key: str | None = None  # made once, on the first send
-        self._save_body: dict[str, Any] | None = None  # the same body on every attempt
 
     def __repr__(self) -> str:
         return f"CallbackTools(state={self.collection.state.name})"
@@ -171,9 +173,15 @@ class CallbackTools:
     def decline_callback_details(self) -> str:
         """The caller does not want the name and number noted (no arguments, no server call).
 
-        It acts only while the window is open and nothing has been sent. Otherwise it does nothing
-        and says so. Then the held values are dropped (kept for the mask) and no offer is made
-        again."""
+        After a committed save, it declines the message offered by line 9 (line 6, no message).
+        Before
+        the save, it acts only while the window is open and nothing has been sent. Otherwise it does
+        nothing and says so."""
+        if self.collection.result is cd.Result.SAVED:
+            reply = self.collection.decline_message()
+            if reply.refused is not None:
+                return _out("nothing_to_do")
+            return _out("declined", instruction=cd.instruction_for(reply))
         window = self.window
         if window is not None and not window.is_open:
             return _out("nothing_to_do")
@@ -184,14 +192,40 @@ class CallbackTools:
             window.close(End.DECLINED)
         return _out("declined", instruction=cd.instruction_for(reply))
 
-    def caller_turn_ended(self) -> None:
-        self.collection.caller_turn_ended()
+    def caller_turn_started(self) -> None:
+        """The runtime: a caller turn started. Only a turn that starts after a read-back can confirm
+        it; the window's limits wait for a turn in progress."""
+        self.collection.caller_turn_started()
+        if self.window is not None:
+            self.window.caller_turn_started()
 
-    def stop(self) -> None:
+    def caller_turn_ended(self) -> None:
+        if self.window is not None:
+            self.window.caller_turn_ended()
+
+    def stop(self, end: End = End.ESCALATION) -> None:
         """An emergency, a transfer, a hold or the end of the call: nothing is spoken and no new
-        step starts. A save already on its way is not recalled; its answer is recorded, not
-        spoken."""
+        step starts, and the window closes with ``end``. A save already on its way is not recalled;
+        its answer is recorded, not spoken."""
         self.collection.stop()
+        if self.window is not None:
+            self.window.close(end)
+
+    def recovered(self) -> None:
+        """The AI session was replaced (end 7): the window closes, the held values are dropped. One
+        new offer is allowed if nothing was sent (the window and the collection both allow it)."""
+        if self.window is not None:
+            self.window.close(End.REPLACED)
+        self.collection.recovered()
+
+    def _window_closed(self, end: End) -> None:
+        """A time limit (end 9) closes the window: line 7 is said once, through ``say``. Any other
+        end says nothing here; a save in progress decides its own line."""
+        if end is not End.TIME_LIMIT:
+            return
+        reply = self.collection.give_up_by_time()
+        if reply.line is not None and self._say is not None:
+            self._say(cd.instruction_for(reply))
 
     # --- line 1 or 1b -----------------------------------------------------------------------------
 
@@ -214,12 +248,14 @@ class CallbackTools:
     # --- the model tools --------------------------------------------------------------------------
 
     async def propose_callback_details(
-        self, name: str | None = None, number: str | int | None = None
+        self, name: str | None = None, number: str | None = None
     ) -> str:
         name_ok, checked_name = _as_name(name)
         number_ok, checked_number = _as_number(number)
         if not (name_ok and number_ok):
             return _out("invalid_arguments")
+        # polish 7: a value said is kept for the mask before any gate can refuse it
+        self.collection.remember(name=checked_name, number=checked_number)
         if self._window_closed_before_result():
             return _refused("window_closed")
         if not self._may_collect():
@@ -259,18 +295,15 @@ class CallbackTools:
     # --- the save ---------------------------------------------------------------------------------
 
     def _make_body(self) -> dict[str, Any]:
-        """The one key and the one body of this ticket, made on the first send only."""
-        if self._save_body is None:
-            name, number = self.collection.held()
-            if name is None or number is None:
-                raise cd.CollectionError()
+        """The body from the held values (polish 8: rebuilt on every send; the held values cannot
+        change once the send has begun). The key is made once, on the first send, and sent with
+        every attempt of this save."""
+        name, number = self.collection.held()
+        if name is None or number is None:
+            raise cd.CollectionError()
+        if self._save_key is None:
             self._save_key = new_idempotency_key()
-            self._save_body = {
-                "ticket_id": self.ticket_id,
-                "name": name.reveal(),
-                "number": number.reveal(),
-            }
-        return self._save_body
+        return {"ticket_id": self.ticket_id, "name": name.reveal(), "number": number.reveal()}
 
     async def _save(self) -> str:
         self.collection.begin_send()
@@ -297,6 +330,9 @@ class CallbackTools:
                     )
                 except TimeoutError:
                     outcome = CallOutcome(method=SET_METHOD, status="unknown")
+                except Exception:  # polish 5: a failure nobody reported is unknown, never a refusal
+                    logger.warning("callback save: unexpected failure, outcome unknown")
+                    outcome = CallOutcome(method=SET_METHOD, status="unknown")
                 self.outcome = outcome
                 maybe_landed = sends > 1 or outcome.attempts > 1
                 reply = self.collection.sent(
@@ -305,6 +341,8 @@ class CallbackTools:
                 if not reply.retry:
                     break
                 await self._sleep(self._backoff_s)
+                if self.collection.state is not cd.State.SENDING:
+                    break  # B2: a stop during the pause: nothing is sent after it
         except asyncio.CancelledError:
             if self.collection.state is cd.State.SENDING:
                 self.collection.sent(_NO_CODE)  # cancelled mid-send: the outcome is unknown
