@@ -71,8 +71,21 @@ def test_the_limits_are_the_specified_ones() -> None:
 
 
 @pytest.mark.usefixtures("short_limits")
-async def test_a_stalled_revoke_is_cancelled_after_one_attempt(server: SocketServer) -> None:
+async def test_a_stalled_revoke_is_cancelled_after_one_attempt(
+    server: SocketServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server.plan["UpdateParticipant"] = ["stall"]
+    within = room_adapter._within
+
+    async def once_it_has_arrived(limit_s: float, call: Any) -> Any:
+        # The limit covers the connect and the send too: one block of the loop longer than the
+        # 0.3 s of these tests, before the send, and the server never sees the request. The real
+        # limit starts here once it has arrived, so that there is something to cancel.
+        task = asyncio.ensure_future(call)
+        await _until(lambda: server.requests)
+        return await within(limit_s, task)
+
+    monkeypatch.setattr(room_adapter, "_within", once_it_has_arrived)
     ports = _ports(server)
     await _timed_out(ports.floor.set_permission(STAFF, permission_for("staff", publishing=False)))
     await _until(lambda: server.cancelled == ["UpdateParticipant"])  # cancelled, not left behind
