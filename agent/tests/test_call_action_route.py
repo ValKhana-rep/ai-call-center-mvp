@@ -28,7 +28,7 @@ from receptionist import call_contract as cc
 from receptionist import handoff_endpoint
 from receptionist import hold_capability as hc
 from receptionist.call_state import CallStateSettings
-from receptionist.config import HandoffSettings, load_handoff_settings
+from receptionist.config import ConfigError, HandoffSettings, load_handoff_settings
 from receptionist.handoff_endpoint import (
     CALL_ACTION_BODY_MAX,
     CALL_ACTION_ROUTE,
@@ -1040,3 +1040,48 @@ def test_p_e_a_really_different_key_is_still_accepted_with_a_padded_secret(
         "LIVEKIT_API_SECRET": padded if env_padded else text,
     }
     assert hc.load_call_action_key(env) is not None
+
+
+# --- round 3, item 2: a malformed origin is a ConfigError for either variable -------------------
+
+
+def test_2_a_malformed_call_action_origin_is_no_origin_not_a_crash() -> None:
+    """urlsplit raises ValueError on "https://[desk"; the call-action origin then reads as absent
+    (the route answers 503), and the handoff settings still load."""
+    loaded = load_handoff_settings(_handoff_env(ACC_CALL_ACTION_ORIGIN="https://[desk"))
+    assert loaded is not None and loaded.call_action_origin is None
+
+
+def test_2_a_malformed_handoff_staff_origin_is_the_staff_list_config_error() -> None:
+    env = _handoff_env(HANDOFF_STAFF_ORIGIN="https://[desk")
+    env.pop("HANDOFF_STAFF_ORIGINS")
+    with pytest.raises(ConfigError, match="HANDOFF_STAFF_ORIGINS entries must each be one exact"):
+        load_handoff_settings(env)
+
+
+# --- round 3, item 4: a declared oversize body is refused before any read ----------------------
+
+
+async def test_4_a_declared_oversize_body_is_refused_before_the_read() -> None:
+    call = await _transferred_call()
+    endpoint = await _served(call)
+    loop = asyncio.get_running_loop()
+    stream = StreamReader(mock.Mock(_reading_paused=False), 2**16, loop=loop)
+    stream.feed_eof()
+    request = make_mocked_request(
+        "POST",
+        CALL_ACTION_ROUTE,
+        headers={
+            "Origin": DESK_ORIGIN,
+            "Content-Type": JSON,
+            "Content-Length": str(CALL_ACTION_BODY_MAX + 1),
+        },
+        payload=stream,
+        client_max_size=CALL_ACTION_BODY_MAX,
+    )
+    spy = mock.AsyncMock(return_value=b"")
+    with mock.patch.object(type(request), "read", spy):
+        reply = await endpoint.handle(request)
+    assert (reply.status, reply.body) == (413, b'{"error":"body_too_large"}')
+    spy.assert_not_awaited()  # the route never reads up to 64 KB of a refused request
+
