@@ -332,8 +332,10 @@ class RecoveryStarter:
             self._pending = ""
         try:
             self._on_started(session)
-        except Exception as exc:  # the started session still goes to the supervisor
-            logger.warning("recovery start step failed (%s)", type(exc).__name__)
+        except Exception:
+            # No AI without its spend guard (S1-4c F2): closed here, and the start has failed.
+            await self._factory.discard(session)
+            raise
         lines = block.split("\n")
         goal_present = int(lines[1] != _NOT_RECORDED)
         booking_present = int(lines[3] != _NO_BOOKING)

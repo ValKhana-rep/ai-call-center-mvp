@@ -1166,9 +1166,16 @@ async def receptionist_session(ctx: JobContext) -> None:
         # T03 while connecting; with the caller already connected, row C15 (S1-4c F1).
         trigger.request_session_failed(first_session_lost(supervisor))
     else:
-        started = True
-        bind_guard(first)
-        supervisor.attach_ai_session(first)
+        try:
+            bind_guard(first)
+        except Exception as exc:
+            # No AI without its spend guard (S1-4c F2): closed, and as a first start that failed.
+            logger.warning("spend guard not bound (%s)", type(exc).__name__)
+            await factory.discard(first)
+            trigger.request_session_failed(first_session_lost(supervisor))
+        else:
+            started = True
+            supervisor.attach_ai_session(first)
 
     # S1-4c F2: one registration for the whole call; each request reaches the adopted session only.
     # A call whose first start failed is ending: nothing is registered for it.

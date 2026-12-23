@@ -303,17 +303,81 @@ async def test_a_newer_start_silences_the_pending_session_first(sdk: Sdk) -> Non
     assert heard == [[]]
 
 
-async def test_a_bind_step_that_raises_does_not_lose_the_started_session(sdk: Sdk) -> None:
+def as_started(fake: FakeAgent) -> None:
+    """The private names F1's clean-up reads, as a started SDK session without RoomIO has them."""
+    for name in ("_room_io", "_activity", "_next_activity", "_forward_audio_atask"):
+        setattr(fake, name, None)
+    fake._started = True  # type: ignore[attr-defined]
+
+
+def unbindable(call: Call, times: int) -> None:
+    """The next ``times`` recovery sessions get no spend guard: binding it raises."""
+    left = [times]
+
+    def bind(model: Any) -> None:
+        if left[0]:
+            left[0] -= 1
+            as_started(model.session)
+            raise RuntimeError("MARKER-bind")
+
+    call.starter._on_started = bind
+
+
+async def test_a_session_whose_guard_cannot_be_bound_is_never_adopted(sdk: Sdk) -> None:
     call = await pending_start(sdk)
-
-    def broken(_session: Any) -> None:
-        raise RuntimeError("MARKER-bind")
-
-    call.starter._on_started = broken
+    unbindable(call, 1)
     sdk.start_gate.set()
     adopted = await retry_adopted(call, sdk)
-    assert adopted is sdk.started[1]
-    await hang_up_and_count(call, 2)
+    old = sdk.started[1]
+    assert adopted is sdk.started[2]
+    assert old.silent and old.closed
+    assert live(sdk) == [adopted]
+    assert call.ports.audits.count("recovery.start_failed") == 1
+    assert call.ports.audits.count("ai.recovered") == 1
+    await call.hang_up()
+    await _until(lambda: bool(call.binder.settled))
+    assert call.aggregate().fields == {}  # the unbound session's usage is missing
+    assert call.charged == pytest.approx(call.reserve)  # once
+
+
+async def test_a_guard_that_cannot_be_bound_on_the_retry_either_ends_the_recovery(
+    sdk: Sdk,
+) -> None:
+    call = await pending_start(sdk)
+    unbindable(call, 2)
+    sdk.start_gate.set()
+    await _until(lambda: call.sup.machine.ended)
+    assert call.sup.machine.ctx.end_reason == "recovery_failed"
+    assert len(sdk.started) == 3
+    assert all(s.silent and s.closed for s in sdk.started[1:])
+    assert "ai.recovered" not in call.ports.audits
+    await _until(lambda: bool(call.binder.settled))
+    assert call.aggregate().fields == {}
+    assert call.charged == pytest.approx(2 * call.reserve)
+
+
+async def test_a_cancel_while_an_unbound_session_is_cleaned_up_leaves_it_silent_and_closing(
+    sdk: Sdk,
+) -> None:
+    call = await pending_start(sdk)
+    unbindable(call, 1)
+    old = sdk.started[1]
+    old.close_gate.clear()
+    sdk.start_gate.set()
+    await _until(lambda: old.silent)
+    assert call.sup.ai_session is None and not old.closed
+    (start,) = [
+        t
+        for t in call.sup._tasks
+        if getattr(t.get_coro(), "__name__", "") == "_start_recovery_session"
+    ]
+    start.cancel()
+    await settle()
+    old.close_gate.set()
+    await _until(lambda: old.closed)
+    assert start.cancelled() and old.silent
+    assert call.charged == pytest.approx(call.reserve)
+    assert len(sdk.started) == 2 and call.sup.ai_session is None
 
 
 @pytest.mark.parametrize("how", ["end", "shutdown"])

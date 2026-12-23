@@ -45,7 +45,9 @@ def silence_failed_start(session: AgentSession[Any]) -> bool:
 
 
 async def close_failed_start(session: AgentSession[Any]) -> bool:
-    """Close what a start that raised left behind. True when all of it is gone.
+    """Close what a start that raised left behind, or a session that started and may not run
+    (:meth:`ModelSessionFactory.discard`, closed by the SDK's own ``aclose``). True when all of it
+    is gone.
 
     The one place that reads private names of the pinned livekit-agents 1.8.12 (a test fails when
     they change). ``AgentSession.start`` starts RoomIO, then the activity in its own task; when
@@ -61,6 +63,10 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
         logger.warning("failed start not closed (%s)", type(exc).__name__)
         return False
     half = START_CLEANUP_LIMIT_S / 2
+    close_main: Any = room_io.aclose if room_io is not None else None
+    if getattr(session, "_started", False) is True:
+        # The start finished: aclose() works, and closes the activity and RoomIO itself.
+        close_main, activities, forward = session.aclose, [], None
 
     unpublished: set[str] = set()
 
@@ -74,7 +80,7 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
     async def close_room_io() -> None:
         # P-332: a slow close is not cancelled. Our track comes down without it after half the
         # limit, and again after it for a publication that appeared in between.
-        closing = asyncio.ensure_future(room_io.aclose())
+        closing = asyncio.ensure_future(close_main())
         try:
             await asyncio.wait({closing}, timeout=half)
             await unpublish()
@@ -84,7 +90,7 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
 
     async def close_all() -> bool:
         parts = [activity.aclose() for activity in activities]
-        if room_io is not None:
+        if close_main is not None:
             parts.append(close_room_io())
         if forward is not None:
             forward.cancel()
@@ -257,6 +263,11 @@ class ModelSessionFactory:
         self.starts += 1
         self.started.append(model)
         return model
+
+    async def discard(self, model: ModelSession) -> None:
+        """A session that started but may not run (its spend guard could not be bound): the same
+        cleanup as a start that raised. Its usage is missing, and its bookings stay unsettled."""
+        await self._discard(model.session)
 
     async def _discard(self, session: AgentSession[None]) -> None:
         """A start that raised (round 6): silenced and recorded at once, then closed. The session
