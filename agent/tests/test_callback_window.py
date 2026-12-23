@@ -1,4 +1,5 @@
-"""S1-4c G2 stage 1: the window (open, the nine ends, the time limits, condition b) and the overlap rule.
+"""S1-4c G2 stage 1: the window (open, the nine ends, the time limits, condition b) and the overlap
+rule.
 
 Injected clock and scheduler: no real sleeps. Pure: no LiveKit, no Frappe.
 """
@@ -67,7 +68,7 @@ def opened(clock: FakeClock, ticket: str = "HD-0001") -> CallbackWindow:
     return w
 
 
-# --- the opening conditions -------------------------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_the_window_opens_only_for_a_committed_callback_of_an_unverified_session() -> None:
@@ -91,7 +92,7 @@ def test_open_records_the_time_and_starts_the_two_limits() -> None:
     assert clock.live() == 2  # the 90 s limit and the 3 min limit
 
 
-# --- the nine ends, each alone ----------------------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("end", [e for e in End if e is not End.TIME_LIMIT])
@@ -159,7 +160,7 @@ def test_an_urgent_end_closes_at_once_even_during_a_caller_turn() -> None:
     assert w.end is End.URGENT and w.close_at == clock.now
 
 
-# --- condition b: the current caller turn finishes first, 15 s at most ------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_at_the_limit_the_window_waits_for_the_caller_turn_to_end() -> None:
@@ -213,14 +214,16 @@ def test_the_3_minute_limit_also_waits_for_the_caller_turn_but_no_longer_than_15
     w.details_complete()
     clock.advance(175)
     w.caller_turn_started()
-    clock.advance(5)
+    clock.advance(5)  # 180 s: the total limit is reached while the caller speaks
     assert w.is_open
-    clock.advance(10)
+    clock.advance(10)  # 190 s: still inside, the turn goes on
+    assert w.is_open
+    clock.advance(5)  # 195 s: the 15 s wait is over
     assert w.is_open is False and w.end is End.TIME_LIMIT
     assert w.close_at == pytest.approx(1000.0 + 180 + cw.BACKSTOP_S)
 
 
-# --- reopening: only after a recovery that cut the window, and only if nothing was sent -------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_after_a_recovery_that_cut_the_window_one_more_open_is_allowed() -> None:
@@ -254,7 +257,7 @@ def test_a_different_ticket_gets_its_own_window() -> None:
     assert window(clock).open("HD-0002", callback_committed=True, verified=False) is True
 
 
-# --- the overlap rule (interval intersection, unknown edges overlap) -------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_overlap_is_interval_intersection_with_strict_edges() -> None:
@@ -321,14 +324,15 @@ def test_marker_text_is_the_fixed_text_and_carries_no_turn_text() -> None:
     assert "Grace" not in repr(cw.Marker())
 
 
-# --- property: the rules hold on many seeded shapes and orders -------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("seed", range(200))
 def test_random_turns_fold_into_one_marker_per_overlapping_run(seed: int) -> None:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 (seeded, test data only)
     count = rng.randint(0, 12)
-    stamps = sorted(rng.uniform(0, 300) for _ in range(count))
+    ordered = sorted(rng.uniform(0, 300) for _ in range(count))
+    stamps: list[float | None] = list(ordered)
     if count and rng.random() < 0.2:
         stamps[rng.randrange(count)] = None  # an unknown stamp
     first = 0.0 if rng.random() < 0.8 else None

@@ -20,7 +20,8 @@ from receptionist import callback_details as cd
 from receptionist.secrets import Secret
 
 VECTORS = (
-    Path(__file__).resolve().parents[2] / "docs/receptionist/contracts/callback-details.vectors.json"
+    Path(__file__).resolve().parents[2]
+    / "docs/receptionist/contracts/callback-details.vectors.json"
 )
 NAME = "Grace Hopper"
 NUMBER = "+44 7700 900123"
@@ -28,10 +29,15 @@ NUMBER_STORED = "+447700900123"
 
 
 def vectors() -> dict[str, Any]:
-    return json.loads(VECTORS.read_text(encoding="utf-8"))
+    data: dict[str, Any] = json.loads(VECTORS.read_text(encoding="utf-8"))
+    return data
 
 
-# --- A. shape: one table for the worker and the server ----------------------------------------------
+def _state(c: cd.CallbackCollection) -> cd.State:
+    return c.state
+
+
+# -------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("case", vectors()["name"], ids=lambda c: repr(c["input"])[:40])
@@ -51,11 +57,11 @@ def test_number_shape_matches_the_shared_vectors(case: dict[str, Any]) -> None:
 
 
 def test_shape_checks_take_only_text() -> None:
-    assert cd.check_name(None) is None  # type: ignore[arg-type]
-    assert cd.check_number(12345678) is None  # type: ignore[arg-type]
+    assert cd.check_name(None) is None
+    assert cd.check_number(12345678) is None
 
 
-# --- the lines, word for word (pinned) ---------------------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_the_lines_are_pinned_word_for_word() -> None:
@@ -96,12 +102,12 @@ def test_the_no_promise_instruction_is_not_a_promise() -> None:
     assert "will call" not in cd.NO_PROMISE.lower()
 
 
-# --- B. the collection: offers, values, read-backs --------------------------------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_a_fresh_collection_has_nothing_held_and_no_result() -> None:
     c = cd.CallbackCollection()
-    assert c.state is cd.State.IDLE
+    assert _state(c) is cd.State.IDLE
     assert c.result is cd.Result.NONE
     assert c.held() == (None, None)
 
@@ -133,13 +139,13 @@ def test_name_then_number_then_read_back_then_confirm_in_a_new_turn() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
     assert c.propose(name=NAME).line == cd.LINE_2
-    assert c.state is cd.State.NAME_HELD
+    assert _state(c) is cd.State.NAME_HELD
     reply = c.propose(number=NUMBER)
     assert reply.line is None and reply.refused is None  # the read-back is spoken by the runtime
-    assert c.state is cd.State.READ_BACK
+    assert _state(c) is cd.State.READ_BACK
     c.caller_turn_ended()  # the caller says "yes"
     assert c.confirm().refused is None
-    assert c.state is cd.State.CONFIRMED
+    assert _state(c) is cd.State.CONFIRMED
 
 
 def test_confirm_in_the_same_turn_as_the_read_back_is_refused() -> None:
@@ -148,7 +154,7 @@ def test_confirm_in_the_same_turn_as_the_read_back_is_refused() -> None:
     c.propose(name=NAME, number=NUMBER)
     reply = c.confirm()
     assert reply.refused == "same_turn"
-    assert c.state is cd.State.READ_BACK
+    assert _state(c) is cd.State.READ_BACK
 
 
 def test_confirm_without_a_read_back_is_refused() -> None:
@@ -198,11 +204,12 @@ def test_a_correction_replaces_the_value_and_needs_a_new_read_back() -> None:
     c.propose(name=NAME, number=NUMBER)
     c.caller_turn_ended()
     assert c.correction().line == cd.LINE_4
-    assert c.state is cd.State.CORRECTING
+    assert _state(c) is cd.State.CORRECTING
     assert c.confirm().refused == "no_readback"  # no confirm until the new read-back
     c.propose(name="Ada Lovelace")
-    assert c.state is cd.State.READ_BACK
-    assert c.held()[0] is not None and c.held()[0].reveal() == "Ada Lovelace"
+    assert _state(c) is cd.State.READ_BACK
+    held_name = c.held()[0]
+    assert held_name is not None and held_name.reveal() == "Ada Lovelace"
     c.caller_turn_ended()
     assert c.confirm().refused is None
 
@@ -226,7 +233,7 @@ def test_decline_gives_line_6_and_closes_without_a_save() -> None:
     assert c.begin_send_refused() == "closed"
 
 
-# --- C. the send: line 5 only from committed, one key, no correction after the request leaves -------
+# -------------------------------------------------------------------------------------------------
 
 
 def _confirmed() -> cd.CallbackCollection:
@@ -274,7 +281,7 @@ def test_operation_in_progress_is_retried_with_the_same_key_then_bounded() -> No
     for _ in range(cd.MAX_RETRIES):
         reply = c.sent("operation_in_progress")
         assert reply.retry is True and reply.line is None
-        assert c.state is cd.State.SENDING
+        assert _state(c) is cd.State.SENDING
     last = c.sent("operation_in_progress")
     assert last.line == cd.LINE_8 and last.promise is False
     assert c.result is cd.Result.NOT_SAVED
@@ -313,7 +320,7 @@ def test_the_result_of_a_send_never_comes_twice() -> None:
     assert c.sent("committed").line is None  # a late second answer says nothing
 
 
-# --- D. stop (emergency or transfer) wins in every state, nothing is saved --------------------------
+# -------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -332,7 +339,7 @@ def test_stop_wins_in_every_state_and_no_line_is_given(build: Any) -> None:
     c = build()
     reply = c.stop()
     assert reply.line is None
-    assert c.state is cd.State.CLOSED
+    assert _state(c) is cd.State.CLOSED
     assert c.result is cd.Result.STOPPED
     assert c.propose(name=NAME, number=NUMBER).refused == "closed"
     assert c.confirm().refused is not None
@@ -348,7 +355,7 @@ def test_stop_during_a_send_stops_the_retries_and_speaks_nothing() -> None:
     assert late.retry is False and late.line is None
 
 
-# --- E. recovery: the held values are not carried, one more offer only if nothing was sent ----------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_recovery_before_a_send_allows_one_more_offer_and_carries_no_values() -> None:
@@ -356,8 +363,11 @@ def test_recovery_before_a_send_allows_one_more_offer_and_carries_no_values() ->
     c.offer(unanswered=False)
     c.propose(name=NAME)
     c.recovered()
-    assert c.state is cd.State.IDLE
-    assert c.carried() == (None, None)
+    assert _state(c) is cd.State.IDLE
+    assert c.held() == (None, None)  # the new session holds nothing
+    names, numbers = c.masking_values()  # but the earlier turns can still be masked
+    assert [v.reveal() for v in names] == [NAME]
+    assert numbers == []  # no number was held in this test
     assert c.offer(unanswered=True).line == cd.LINE_1B
     assert c.offer(unanswered=True).refused == "offer_used"
 
@@ -375,7 +385,7 @@ def test_recovery_after_a_decline_allows_no_offer() -> None:
     c.decline()
     c.recovered()
     assert c.offer(unanswered=False).refused == "closed"
-    assert c.state is cd.State.CLOSED
+    assert _state(c) is cd.State.CLOSED
 
 
 def _offered() -> cd.CallbackCollection:
@@ -403,7 +413,7 @@ def _correcting() -> cd.CallbackCollection:
     return c
 
 
-# --- F. values stay Secret: no repr, str, format, dataclass, pickle or exception shows them ----------
+# -------------------------------------------------------------------------------------------------
 
 
 def test_the_held_values_are_secret_and_show_nothing() -> None:
@@ -450,14 +460,23 @@ def test_replies_are_plain_data_and_hold_no_value() -> None:
     }
 
 
-# --- G. property: many seeded random sequences keep the rules ---------------------------------------
+# -------------------------------------------------------------------------------------------------
 
-ACTIONS = ("offer", "propose_good", "propose_bad", "turn", "correction", "confirm", "decline", "stop")
+ACTIONS = (
+    "offer",
+    "propose_good",
+    "propose_bad",
+    "turn",
+    "correction",
+    "confirm",
+    "decline",
+    "stop",
+)
 
 
 @pytest.mark.parametrize("seed", range(300))
 def test_random_sequences_keep_the_rules(seed: int) -> None:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 (seeded, test data only)
     c = cd.CallbackCollection()
     sends = 0
     for _ in range(rng.randint(1, 25)):
@@ -490,3 +509,15 @@ def test_random_sequences_keep_the_rules(seed: int) -> None:
         # once no, a give-up or a not-saved result is reached, no offer is ever made again
         if c.result in (cd.Result.DECLINED, cd.Result.GIVEN_UP, cd.Result.NOT_SAVED):
             assert c.offer(unanswered=False).refused == "closed"
+
+
+def test_a_correction_keeps_the_old_value_for_the_mask() -> None:
+    c = cd.CallbackCollection()
+    c.offer(unanswered=False)
+    c.propose(name=NAME, number=NUMBER)
+    c.caller_turn_ended()
+    c.correction()
+    c.propose(name="Ada Lovelace")
+    names, numbers = c.masking_values()
+    assert [v.reveal() for v in names] == [NAME, "Ada Lovelace"]
+    assert [v.reveal() for v in numbers] == [NUMBER_STORED]
