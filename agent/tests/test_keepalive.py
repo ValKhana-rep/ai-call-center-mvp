@@ -158,7 +158,9 @@ async def test_the_keepalive_stops_when_the_held_sessions_close_begins_even_if_i
 
     holder: dict[str, Any] = {
         "session": SimpleNamespace(
-            current_agent=SimpleNamespace(realtime_llm_session=SimpleNamespace(push_audio=push_audio))
+            current_agent=SimpleNamespace(
+                realtime_llm_session=SimpleNamespace(push_audio=push_audio)
+            )
         )
     }
     current = CurrentSession(lambda: holder["session"])

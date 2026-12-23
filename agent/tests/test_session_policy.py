@@ -223,7 +223,7 @@ def test_the_worker_binds_then_connects_then_starts_the_first_session() -> None:
             "await ctx.connect()",
             "keep_rpc_untraced(",
             "await factory.start(",
-            "channel.register(",
+            "route.register(",
         )
     )
     # The room is bound (I6: nothing before it), the runtime starts, the room connects, and only

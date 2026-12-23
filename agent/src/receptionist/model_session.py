@@ -114,19 +114,35 @@ class ModelSession:
         session: AgentSession[None],
         usage_sink: UsageSink,
         history_sink: HistorySink | None = None,
+        *,
+        agent: Any = None,  # a Receptionist (action_unsettled, S1-4c F2)
     ) -> None:
         self._session = session
         self._usage_sink = usage_sink
         self._history_sink = history_sink
+        self._agent: Any = agent
         self._closed = False
+        self._close_done = False
 
     @property
     def session(self) -> AgentSession[None]:
         return self._session
 
     @property
+    def agent(self) -> Any:
+        return self._agent
+
+    @property
     def closed(self) -> bool:
         return self._closed
+
+    def action_unsettled(self) -> bool:
+        """Whether a booking action of this session may be in flight (S1-4c F2): its close has not
+        finished, or its agent holds an action sent and not settled, or that cannot be read. Read
+        by the recovery seed after the close."""
+        if not self._close_done:
+            return True
+        return self._agent is not None and self._agent.action_unsettled()
 
     def silence(self) -> None:
         """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
@@ -154,7 +170,10 @@ class ModelSession:
         # A close that raises, or a usage that cannot be read, hands over nothing: a partial
         # snapshot would read as measured (S1-4c F1, review round 4). The supervisor records the
         # session's usage as missing.
-        await self._session.aclose()
+        try:
+            await self._session.aclose()
+        finally:
+            self._close_done = True
         # After the close, before any later start can reset the collector.
         self._usage_sink(self._session.usage, self)
 
@@ -168,6 +187,7 @@ class ModelSessionFactory:
     call's close listener; it receives the closing AgentSession as its second argument, so the
     caller can tell which session closed (S1-4c F1).
     ``session_options`` are the ``AgentSession`` keyword arguments (empty for the realtime path).
+    Every started session is kept in ``started`` so the recovery seed can read their bookings.
     """
 
     def __init__(
@@ -197,6 +217,7 @@ class ModelSessionFactory:
         self._usage_sink = usage_sink
         self._history_sink = history_sink
         self.starts = 0
+        self.started: list[ModelSession] = []
 
     async def start(
         self,
@@ -219,7 +240,9 @@ class ModelSessionFactory:
             await self._discard(session)
             raise
         self.starts += 1
-        return ModelSession(session, self._usage_sink, self._history_sink)
+        model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
+        self.started.append(model)
+        return model
 
     async def _discard(self, session: AgentSession[None]) -> None:
         """A start that raised (round 6): silenced and recorded at once, then closed. The session
