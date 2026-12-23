@@ -5,7 +5,7 @@ Three parts, all pure (no LiveKit, no Frappe, no clock):
 - :func:`check_name` and :func:`check_number`: the server's shape rules (desk-methods.md section 4a,
   apps/ai_call_center ``callback_details.clean_name`` / ``clean_number``). Both implementations are
   tested against one table (docs/receptionist/contracts/callback-details.vectors.json).
-- the lines 1 to 8 of PR-G2-LINES.md, word for word, and :func:`read_back_line` for line 3.
+- the lines 1 to 11 of PR-G2-LINES.md, word for word (line 3 and line 4 as text only).
 - :class:`CallbackCollection`: the state machine that decides which line comes next. It holds the
   values only as :class:`Secret`, so no ``repr``, ``str``, format, pickle or exception shows them.
 
@@ -80,7 +80,7 @@ LINE_1B: Final = (
     "number so that they can call you. What name should I note?"
 )
 LINE_2: Final = "Thank you. And the phone number, please?"
-# Line 3 is spoken with the values (:func:`read_back_line`); the braces are its two slots.
+# Line 3 is the model's words with the values; the braces are its two slots (text only).
 LINE_3: Final = (
     "I have {name}, and the number {digits}. Is that right? I can't change it once it's noted."
 )
@@ -117,8 +117,11 @@ DEFINITE_REFUSALS: Final = frozenset(
         "route_not_supported",
     }
 )
-# Retryable refusals: 8a only when no earlier attempt of this save may have landed, else 8b.
-RETRYABLE_REFUSALS: Final = frozenset({"rate_limited", "internal_error", "unavailable"})
+# Refusals that give 8a only when no earlier attempt of this save may have landed, else 8b:
+# the retryable ones, and session_ended (the client's precheck: nothing was sent).
+ATTEMPT_DEPENDENT_REFUSALS: Final = frozenset(
+    {"rate_limited", "internal_error", "unavailable", "session_ended"}
+)
 # Line 9: the caller corrects a value after a committed save. Once per call; never line 8.
 LINE_9: Final = (
     "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
@@ -138,18 +141,6 @@ MAX_READBACKS: Final = 2  # the 3rd read-back gives line 7 (so two read-backs ar
 MAX_RETRIES: Final = 3  # operation_in_progress is retried with the same key this many times
 COMMITTED: Final = "committed"
 RETRYABLE: Final = "operation_in_progress"
-
-
-def _groups(digits: str) -> str:
-    plus = "+" if digits.startswith("+") else ""
-    body = digits.lstrip("+")
-    return plus + " ".join(body[index : index + 3] for index in range(0, len(body), 3))
-
-
-def read_back_line(name: Secret, number: Secret) -> str:
-    """Line 3 with the values, the number in small groups of three. The only place a value is
-    rendered; the caller is the runtime's speech, never a stored or logged text."""
-    return LINE_3.format(name=name.reveal(), digits=_groups(number.reveal()))
 
 
 def instruction_for(reply: Reply) -> str:
@@ -206,6 +197,14 @@ class Reply:
     which: str | None = None  # "name" or "number": the value that is not usable (never the value)
 
 
+def _once(values: list[Secret]) -> list[Secret]:
+    """Each distinct value once, in the order first seen (a value can be remembered twice)."""
+    seen: dict[str, Secret] = {}
+    for value in values:
+        seen.setdefault(value.reveal(), value)
+    return list(seen.values())
+
+
 class CallbackCollection:
     """One per call. The values are held only as :class:`Secret`; they are not carried into a new
     AI session (:meth:`recovered` clears them). Counts are per call."""
@@ -217,19 +216,20 @@ class CallbackCollection:
         self._number: Secret | None = None
         self._wrong = 0
         self._readbacks = 0
-        self._turns = 0  # caller turns that ended
-        self._readback_turn = -1  # the value of _turns when the last read-back was spoken
+        self._starts = 0  # caller turns that have started in this call
+        self._readback_start = -1  # the value of _starts when the last read-back was spoken
         self._offers = 0
         self._recovery_cut = False  # the last recovery cut the window: one more offer is allowed
         self._sent = False
         self._retries = 0
-        # every value ever held in this call, for the mask only (never a tool result, a log or a new
-        # session)
+        # every value ever said or held in this call, for the mask only (never a tool result, a log
+        # or a new session)
         self._seen_names: list[Secret] = []
         self._seen_numbers: list[Secret] = []
-        # after a committed save: "none", "offered" (line 9 asked), "sending" (the message), "done"
+        # after a committed save: "none", "offered" (line 9 asked), "declined" (line 6), "sending"
+        # (the message), "done"
         self._post = "none"
-        self._offer_turn = -1
+        self._offer_start = -1
 
     def __repr__(self) -> str:
         return f"CallbackCollection(state={self._state.name}, result={self._result.name})"
@@ -255,9 +255,9 @@ class CallbackCollection:
         return self._name, self._number
 
     def masking_values(self) -> tuple[list[Secret], list[Secret]]:
-        """Every name and every number held in this call, the earlier ones too (a correction
+        """Every name and every number said or held in this call, the earlier ones too (a correction
         replaces the value, but the old one is still in the transcript). Used only by the mask."""
-        return list(self._seen_names), list(self._seen_numbers)
+        return _once(self._seen_names), _once(self._seen_numbers)
 
     def _closed(self) -> bool:
         return self._state is State.CLOSED
@@ -266,6 +266,18 @@ class CallbackCollection:
         self._result = Result.GIVEN_UP
         self._state = State.CLOSED
         return Reply(line=LINE_7)
+
+    def caller_turn_started(self) -> None:
+        """A caller turn started. Only a turn that starts after a read-back can say yes to it."""
+        self._starts += 1
+
+    def remember(self, name: str | None = None, number: str | None = None) -> None:
+        """Keep a value the caller said, for the mask only, whatever happens to it next (a refused
+        step, a window already closed). It is not held and not checked."""
+        if name:
+            self._seen_names.append(Secret(check_name(name) or name))
+        if number:
+            self._seen_numbers.append(Secret(check_number(number) or number))
 
     def offer(self, *, unanswered: bool) -> Reply:
         """Line 1, or line 1b after nobody could join. Once per call; after a recovery that cut the
@@ -292,8 +304,9 @@ class CallbackCollection:
 
     def propose(self, name: str | None = None, number: str | None = None) -> Reply:
         """Check the shape of a value and hold it. A value that is not a name or a number counts as
-        wrong; the second wrong one gives line 7. Both held: the read-back is due (line 3, no line
-        returned here: the runtime speaks it with :func:`read_back_line`)."""
+        wrong; the second wrong one gives line 7. Both held: the read-back is due (line 3, spoken by
+        the model). During a read-back, any new value drops both held values first (B1): the caller
+        must give both again, and the old read-back cannot be confirmed."""
         if self._result is Result.SAVED:
             return self._after_save()
         if self._sent or self._result is Result.NOT_SAVED:
@@ -302,6 +315,10 @@ class CallbackCollection:
             return Reply(refused="closed")
         if self._state is State.IDLE:
             return Reply(refused="not_offered")
+        if self._state is State.READ_BACK:
+            self._name = None
+            self._number = None
+            self._state = State.CORRECTING
         if name is None and number is None:
             return Reply(refused="no_values")
         new_name, new_number = self._name, self._number
@@ -328,7 +345,7 @@ class CallbackCollection:
         if self._readbacks >= MAX_READBACKS:
             return self._give_up()
         self._readbacks += 1
-        self._readback_turn = self._turns
+        self._readback_start = self._starts
         self._state = State.READ_BACK
         return Reply()
 
@@ -341,33 +358,22 @@ class CallbackCollection:
         """A correction after a committed save: line 9, once. No value is held or saved."""
         if self._post == "none":
             self._post = "offered"
-            self._offer_turn = self._turns
+            self._offer_start = self._starts
             return Reply(line=LINE_9)
         return Reply(refused="sent")
 
-    def caller_turn_ended(self) -> None:
-        self._turns += 1
-
-    def correction(self) -> Reply:
-        """The caller changed something after the read-back (line 4). The new value is then read
-        back again. After the request left, a correction gets line 8 (or nothing once a result is
-        set)."""
-        if self._result is Result.SAVED:
-            return self._after_save()
+    def give_up_by_time(self) -> Reply:
+        """The window's time limit (end 9). Line 7 when nothing has been sent. Once a save has left,
+        the save's answer decides what is said, so nothing is said here (refused "sent")."""
         if self._sent:
-            if self._state is State.SENDING:
-                return Reply(line=LINE_8B, refused="sent")  # sent, no answer yet: not sure
             return Reply(refused="sent")
-        if self._closed():
+        if self._closed() or self._result is not Result.NONE:
             return Reply(refused="closed")
-        if self._state in (State.READ_BACK, State.CONFIRMED):
-            self._state = State.CORRECTING
-            return Reply(line=LINE_4)
-        return Reply(refused="no_readback")
+        return self._give_up()
 
     def confirm(self) -> Reply:
-        """The caller said yes to the read-back. Allowed only in a NEW caller turn since the
-        read-back, and never with values that were not read back."""
+        """The caller said yes to the read-back. Allowed only after a caller turn that STARTED after
+        the read-back, and never with values that were not read back."""
         if self._sent or self._result in (Result.SAVED, Result.NOT_SAVED):
             return Reply(refused="sent")
         if self._closed():
@@ -376,7 +382,7 @@ class CallbackCollection:
             return Reply(refused="already_confirmed")
         if self._state is not State.READ_BACK:
             return Reply(refused="no_readback")
-        if self._turns == self._readback_turn:
+        if self._starts == self._readback_start:
             return Reply(refused="same_turn")
         self._state = State.CONFIRMED
         return Reply()
@@ -394,6 +400,17 @@ class CallbackCollection:
         self._state = State.CLOSED
         self._name = None
         self._number = None
+        return Reply(line=LINE_6)
+
+    def decline_message(self) -> Reply:
+        """The caller declines line 9: no message is left. Line 6, once."""
+        if self._result is not Result.SAVED:
+            return Reply(refused="closed")
+        if self._post == "none":
+            return Reply(refused="no_offer")
+        if self._post != "offered":
+            return Reply(refused="message_done")
+        self._post = "declined"
         return Reply(line=LINE_6)
 
     def begin_send_refused(self) -> str | None:
@@ -414,7 +431,8 @@ class CallbackCollection:
     def sent(self, outcome: str, *, maybe_landed: bool = True) -> Reply:
         """The server's answer for the one key of this ticket. ``committed`` gives line 5 (and only
         that). ``operation_in_progress`` is retried with the same key, a bounded number of times.
-        A refusal that says nothing was done gives 8a; a retryable refusal gives 8a only when no
+        A refusal that says nothing was done gives 8a; an attempt-dependent one gives 8a only when
+        no
         earlier attempt may have landed (``maybe_landed`` False); every other outcome, and an
         exhausted retry, gives 8b. Nothing is given after either line 8 (no offer, no line 9)."""
         if self._state is not State.SENDING:
@@ -429,21 +447,22 @@ class CallbackCollection:
                 return Reply(retry=True)
             outcome = "unknown"  # the retries are used up: an earlier attempt may have landed
         definite = outcome in DEFINITE_REFUSALS or (
-            outcome in RETRYABLE_REFUSALS and not maybe_landed
+            outcome in ATTEMPT_DEPENDENT_REFUSALS and not maybe_landed
         )
         self._result = Result.NOT_SAVED
         self._state = State.CLOSED
         return Reply(line=LINE_8A if definite else LINE_8B)
 
     def confirm_message(self) -> Reply:
-        """The caller said yes to line 9 in a NEW caller turn: the one message may be sent now."""
+        """The caller said yes to line 9 in a caller turn that STARTED after line 9: the one message
+        may be sent now."""
         if self._result is not Result.SAVED:
             return Reply(refused="closed")
         if self._post == "none":
             return Reply(refused="no_offer")
         if self._post != "offered":
             return Reply(refused="message_done")
-        if self._turns == self._offer_turn:
+        if self._starts == self._offer_start:
             return Reply(refused="same_turn")
         self._post = "sending"
         return Reply()

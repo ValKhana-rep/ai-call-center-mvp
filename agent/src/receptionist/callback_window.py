@@ -1,17 +1,20 @@
-"""S1-4c G2 stage 1: the window in which the callback details are not kept.
+"""S1-4c G2: the window in which the callback details are not kept.
 
 The window opens in code when line 1 or 1b is handed over (the runtime calls
-:meth:`CallbackWindow.open`
-with ``callback_committed`` and ``verified``), and it closes at the first of the nine ends
-(:class:`End`). Each end closes it once; the first reason wins. The time limits (90 s without a
-complete
-name and number, 3 min in total) are timers on an injected scheduler. Condition b: at a limit the
-window waits for the caller turn in progress to end, at most :data:`BACKSTOP_S` seconds later.
+:meth:`CallbackWindow.open` with ``callback_committed`` and ``verified``). It closes at the first
+of the nine ends (:class:`End`). Each end closes it once; the first reason wins, and every close
+is heard once by each listener (:meth:`CallbackWindow.add_close_listener`). There is ONE window
+per call: a second ticket gets none. After a recovery (end 7) and before any send, the same
+ticket may open it once more.
 
-Also pure: the overlap rule (:func:`overlaps`, :func:`turn_intervals`) and the reduction of each run
-of
-overlapping turns to ONE marker (:func:`fold_markers`). A turn whose edges are unknown, or whose
-neighbours' stamps are out of order, counts as overlapping, so it is dropped (unclear means
+The time limits (90 s without a complete name and number, 3 min in total) are timers on an
+injected scheduler. The clock is in epoch seconds, the same clock as the turn stamps. Condition
+b: at a limit the window waits for the caller turn in progress to end, at most
+:data:`BACKSTOP_S` seconds later.
+
+Also pure: the overlap rule (:func:`overlaps`, :func:`turn_intervals`) and the reduction of each
+run of overlapping turns to ONE marker (:func:`fold_markers`). A turn whose edges are unknown, or
+whose neighbours' stamps are out of order, counts as overlapping, so it is dropped (unclear means
 dropped).
 """
 
@@ -116,6 +119,7 @@ def fold_markers[T](items: Sequence[T], flags: Sequence[bool]) -> list[T | Marke
 
 @dataclass
 class _Record:
+    ticket_id: str
     opens: int = 0
     end: End | None = None
     sent: bool = False
@@ -127,9 +131,9 @@ class CallbackWindow:
     def __init__(self, *, clock: Callable[[], float], scheduler: Scheduler) -> None:
         self.clock = clock
         self.scheduler = scheduler
-        self._records: dict[str, _Record] = {}
+        self._record: _Record | None = None  # the one record of this call
+        self._listeners: list[Callable[[End], None]] = []
         self._current: str | None = None
-        self._last: str | None = None
         self._open_at: float | None = None
         self._close_at: float | None = None
         self._end: End | None = None
@@ -162,17 +166,18 @@ class CallbackWindow:
         recovery that cut the window (end 7) and before any send, one more open is allowed."""
         if not callback_committed or verified or self._current is not None:
             return False
-        record = self._records.get(ticket_id)
+        record = self._record
         if record is not None:
+            if record.ticket_id != ticket_id:
+                return False
             if not (record.end is End.REPLACED and not record.sent and record.opens == 1):
                 return False
         else:
-            record = _Record()
-            self._records[ticket_id] = record
+            record = _Record(ticket_id=ticket_id)
+            self._record = record
         record.opens += 1
         record.end = None
         self._current = ticket_id
-        self._last = ticket_id
         self._open_at = self.clock()
         self._close_at = None
         self._end = None
@@ -196,6 +201,10 @@ class CallbackWindow:
         if self._no_details_timer is not None:
             self._no_details_timer.cancel()
 
+    def add_close_listener(self, listener: Callable[[End], None]) -> None:
+        """``listener(end)`` is called once for each close, after the window is closed."""
+        self._listeners.append(listener)
+
     def caller_turn_started(self) -> None:
         if self._current is not None:
             self._in_turn = True
@@ -206,15 +215,15 @@ class CallbackWindow:
             self.close(End.TIME_LIMIT)
 
     def mark_sent(self) -> None:
-        """The save request has left for the last ticket: no reopen is allowed after that."""
-        if self._last is not None:
-            self._records[self._last].sent = True
+        """The save request has left: no reopen is allowed after that."""
+        if self._record is not None:
+            self._record.sent = True
 
     def close(self, end: End) -> bool:
         """Close at ``end``. Only the first reason counts; a second close is a no-op (False)."""
-        if self._current is None:
+        if self._current is None or self._record is None:
             return False
-        record = self._records[self._current]
+        record = self._record
         record.end = end
         self._end = end
         self._close_at = self.clock()
@@ -227,6 +236,8 @@ class CallbackWindow:
         self._timers = []
         self._no_details_timer = None
         self._backstop = None
+        for listener in list(self._listeners):
+            listener(end)
         return True
 
     def _no_details_limit(self) -> None:
