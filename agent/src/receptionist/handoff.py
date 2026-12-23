@@ -585,6 +585,7 @@ class HandoffRuntime:
                 # yet used) or in use. The only reconnect: the admitted person joined and has left
                 # again (departure seen) before completion; the grant is then presented once more.
                 return None
+            self.server_committed = False  # before the supervisor knows of this admission
             if self._admit_staff is not None:
                 if not await self._admit_staff(staff_user):
                     return None  # the call supervisor refused the token request (A01 not taken)
@@ -678,7 +679,7 @@ class HandoffRuntime:
         for identity in list(self._dropping):
             if identity not in self._staff_ids_in_room():
                 self._dropping.discard(identity)
-            elif not self._held and self._audible(identity):
+            elif not (self._held or self._release_owed) and self._audible(identity):
                 self._set_held(True)
                 self._set_held(False)  # owed: paid when the person cannot be heard
                 if identity not in self._removing:
