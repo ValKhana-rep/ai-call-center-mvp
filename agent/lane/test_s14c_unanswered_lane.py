@@ -81,9 +81,16 @@ def _handlers(
     escalations: EscalationMap,
     tasks: set[asyncio.Task[Any]],
     admitting: dict[str, bool],
+    *,
+    call_log: Any = None,
+    runtime: Any = None,
+    lifecycle: Any = None,
+    transcript: Any = None,
 ) -> dict[str, Callable[[str], Any]]:
     """The worker's real handlers for this call. The supervisor reports the T10 epoch as written and
-    reads ``admitting`` (False once the recovery has begun), as the real supervisor does."""
+    reads ``admitting`` (False once the recovery has begun), as the real supervisor does. The call
+    log, runtime and lifecycle are the call's own objects when a scenario ends the call (the
+    default is no call log and no runtime)."""
 
     async def metadata_written(epoch: int, timeout_ms: int) -> bool:
         del epoch, timeout_ms
@@ -111,14 +118,14 @@ def _handlers(
         usage_ledger=None,
         binder=None,
         binding=cast(Any, SimpleNamespace(reservation_id="lane", call_key=call_key)),
-        lifecycle=cast(Any, None),
-        runtime=None,
+        lifecycle=cast(Any, lifecycle),
+        runtime=runtime,
         closing=SimpleNamespace(disconnected=False),
         end_flush_ms=0,
         audit=lambda _name: None,
         silence=SilenceKeepalive(),
-        transcript=None,
-        call_log=NoCallLog(),
+        transcript=transcript,
+        call_log=call_log if call_log is not None else NoCallLog(),
         trusted=trusted,
         escalations=escalations,
         tasks=tasks,

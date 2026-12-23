@@ -92,7 +92,8 @@
         "no_show",
         "ai_unavailable",
         "recovery_failed",
-        "floor_unverifiable"
+        "floor_unverifiable",
+        "provider_error"
       ]
     },
     "escalations": {
@@ -167,7 +168,8 @@
                 "no_show",
                 "ai_unavailable",
                 "recovery_failed",
-                "floor_unverifiable"
+                "floor_unverifiable",
+                "provider_error"
               ]
             },
             "by": {

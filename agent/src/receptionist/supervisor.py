@@ -36,10 +36,32 @@ logger = logging.getLogger(__name__)
 FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
+# P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
+# The pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
+# activity: a speech that does not stop on interruption is cancelled by the SDK after
+# INTERRUPTION_TIMEOUT (speech_handle.py, 5.0 s). Only then does it wait for the last user
+# transcript (session_close_transcript_timeout, 2.0 s, not overridden here), and it closes the
+# realtime model (a network round trip, not measured: no live call ran for this change).
+#
+# S1-4c F1 review round 2 (P4): the close runs under the supervisor's lock, so a guest hang-up, a
+# transfer and the timers wait for it. The state machine waits at most AI_SILENCE_AFTER_MS (3 s,
+# which covers the 2 s transcript wait; the output stays on until then, because the C14 goodbye is
+# still playing when the close starts, L-66); past that
+# the input and output are silenced and the state machine goes on while the close runs in its
+# tracked task. Only a close still open after AI_CLOSE_LIMIT_MS (8 s in total) counts as missing.
+# Not a live measurement.
+AI_SILENCE_AFTER_MS = 3_000
+AI_CLOSE_LIMIT_MS = 8_000
 
 
 class AISession(Protocol):
     async def aclose(self) -> None: ...
+
+    def silence(self) -> None:
+        """Input and output of this session off (no audio in or out). Called at the silence
+        window (S1-4c F1, P4), before the state machine goes on. May raise: nothing is then proven
+        silent."""
+        ...
 
 
 class SupervisorPorts(Protocol):
@@ -85,10 +107,29 @@ class CallSupervisor:
         settings: CallStateSettings | None = None,
         on_transition: Callable[[Event, Transition], None] | None = None,
         before_finalize: Callable[[int], Awaitable[None]] | None = None,
+        on_close_timeout: Callable[[AISession], None] | None = None,
+        on_close_open: Callable[[AISession], None] | None = None,
+        close_limit_ms: int = AI_CLOSE_LIMIT_MS,
+        silence_after_ms: int | None = None,
     ) -> None:
         self._ports = ports
         # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
         self._before_finalize = before_finalize
+        # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
+        self._on_close_timeout = on_close_timeout
+        # S1-4c F1, review round 3 (B5): a close still open at the silence window is announced.
+        self._on_close_open = on_close_open
+        self._close_limit_ms = close_limit_ms
+        # Never after the limit: a silence window longer than the limit is the limit.
+        silence_after = AI_SILENCE_AFTER_MS if silence_after_ms is None else silence_after_ms
+        self._silence_after_ms = min(silence_after, close_limit_ms)
+        # Sessions already recorded as missing (a close is counted once).
+        self._missing: set[int] = set()
+        # Closes that went past the limit and are still running (tracked; see _close_bounded).
+        self._closing: set[asyncio.Task[None]] = set()
+        # Sessions past the limit that could not be silenced: no second AI session may start
+        # while one is open (the same rule as a failed hold release, #190).
+        self._unsilenced = 0
         self._call_key = call_key
         self._guest_identity = guest_identity
         self._on_transition = on_transition
@@ -399,14 +440,93 @@ class CallSupervisor:
     async def _close_ai_session(self) -> None:
         session, self._ai = self._ai, None
         if session is not None:
-            try:
-                await session.aclose()
-            except Exception as exc:
-                logger.warning("ai session close failed (%s)", type(exc).__name__)
-                self._ports.audit("ai.close_failed")
+            await self._close_bounded(session)
         # RoomIO.aclose does not unpublish the agent's audio track: do it here, then the floor
         # check reads the room (no local audio publication may remain).
         await self._ports.unpublish_ai_audio()
+
+    async def _aclose_one(self, session: AISession) -> None:
+        try:
+            await session.aclose()
+        except Exception as exc:
+            logger.warning("ai session close failed (%s)", type(exc).__name__)
+            self._ports.audit("ai.close_failed")
+
+    async def _close_bounded(self, session: AISession, *, silence_now: bool = False) -> None:
+        """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
+        inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
+        is heard there. Past the window the session is silenced
+        (input and output off; a failed silencing keeps its rule: no second AI session may start
+        while it is open) and the state machine goes on; the close runs on in a tracked task. A
+        close still open at the limit counts as missing (its usage is charged once by the worker's
+        hook). A close that ends between the two is measured normally."""
+        closing = asyncio.ensure_future(self._aclose_one(session))
+        silenced = False
+        if silence_now:
+            # A late recovery session has no goodbye to finish: its input and output go off at once.
+            self._silence(session, closing)
+            silenced = True
+        try:
+            await asyncio.wait({closing}, timeout=self._silence_after_ms / 1000)
+        except asyncio.CancelledError:
+            # A shutdown cancels the wait. A close that is still open goes on in its task, recorded
+            # as missing; one that has just finished is not missing (review round 3, item 4).
+            if not closing.done():
+                if not silenced:
+                    self._silence(session, closing)
+                self._missing_close(session, closing)
+            raise
+        if closing.done():
+            return
+        if not silenced:
+            self._silence(session, closing)
+        self._spawn(self._watch_close(session, closing))
+
+    async def _watch_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        """The rest of the limit after the silence window: a close still open then is missing."""
+        try:
+            await asyncio.wait(
+                {closing}, timeout=(self._close_limit_ms - self._silence_after_ms) / 1000
+            )
+        except asyncio.CancelledError:
+            self._missing_close(session, closing)
+            raise
+        if not closing.done():
+            self._missing_close(session, closing)
+
+    def _silence(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        self._ports.audit("ai.close_silenced")
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        try:
+            session.silence()
+        except Exception as exc:
+            logger.warning("ai session not silenced (%s)", type(exc).__name__)
+            self._ports.audit("ai.silence_failed")
+            self._unsilenced += 1
+            # Cleared only when the close really finishes: the session is then gone.
+            closing.add_done_callback(lambda _task: self._clear_unsilenced())
+        if self._on_close_open is not None and not closing.done():
+            try:
+                self._on_close_open(session)
+            except Exception as exc:  # the expectation is best effort; the call goes on
+                logger.warning("open session not expected (%s)", type(exc).__name__)
+
+    def _missing_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        if id(session) in self._missing:
+            return
+        self._missing.add(id(session))
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        self._ports.audit("ai.close_timeout")
+        if self._on_close_timeout is not None:
+            try:
+                self._on_close_timeout(session)
+            except Exception as exc:  # the charge is best effort; the call goes on
+                logger.warning("unfinished session charge failed (%s)", type(exc).__name__)
+
+    def _clear_unsilenced(self) -> None:
+        self._unsilenced = max(self._unsilenced - 1, 0)
 
     def attach_ai_session(self, session: AISession) -> None:
         """Adopt the first session (started by the entrypoint) so it is closed on transfer."""
@@ -452,6 +572,13 @@ class CallSupervisor:
     async def _start_recovery_session(self) -> None:
         self._recovery_seq += 1
         seq = self._recovery_seq
+        if self._unsilenced:
+            # P-309: an old session that could not be silenced may still speak. No second AI
+            # session starts (it would be a second voice); the recovery fails as a failed release.
+            self._ports.audit("recovery.refused_unsilenced")
+            if seq == self._recovery_seq and not self._machine.ended:
+                await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+            return
         # Pending grants die before any session can speak again (invariant 5).
         try:
             await self._ports.revoke_pending_grants()
@@ -470,10 +597,8 @@ class CallSupervisor:
             # A start that finished after its timeout (T66), a refusal or the call's end: it never
             # speaks.
             self._ports.audit("recovery.late_session_closed")
-            try:
-                await session.aclose()
-            except Exception as exc:
-                logger.warning("late recovery session close failed (%s)", type(exc).__name__)
+            # The same windows as any close (review P1); silenced at its start (review round 3).
+            await self._close_bounded(session, silence_now=True)
             # Unpublish only when no newer AI can own the track on the room: no session is adopted,
             # and either this is the newest start or the state is not a recovery state (STAFF holds
             # the call, or it ended). In a recovery state a newer start may be pending: leave it.

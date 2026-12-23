@@ -102,8 +102,12 @@ class LineSpeaker:
         audit: Callable[[str], None],
         audio_for: AudioSource = no_audio_assets,
         promise: Callable[[], Awaitable[bool]] | None = None,
+        stopping: Callable[[], bool] | None = None,
     ) -> None:
         self._current_ai = current_ai
+        # True once the call is stopping (a spend stop or a provider error): a line that waits for
+        # the callback record must not speak then (S1-4c F1, review P4).
+        self._stopping = stopping
         # Whether a callback may be promised (a saved callback record). None: never promised.
         self._promise = promise
         self._submit = submit_line_done
@@ -173,6 +177,9 @@ class LineSpeaker:
             return
         if generation != self._generation:
             self._audit("say.cut")
+            return
+        if self._stopping is not None and self._stopping():
+            self._audit("say.skipped_stopping")  # the call stopped while the record was awaited
             return
         text = self._text_for(line, promised=promised)
         if text is None:

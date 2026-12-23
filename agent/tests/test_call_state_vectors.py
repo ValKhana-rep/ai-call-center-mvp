@@ -285,8 +285,8 @@ def test_the_static_rules_hold_on_the_table() -> None:
     assert _static_failures(_table()) == []
 
 
-def test_the_table_is_the_83_row_41_vector_contract() -> None:
+def test_the_table_is_the_86_row_57_vector_contract() -> None:
     table = _table()
-    assert len(table["transitions"]) == 83
-    assert len(table["vectors"]) == 41
+    assert len(table["transitions"]) == 86
+    assert len(table["vectors"]) == 57
     assert table["settings"]["production"]["finalize_window_ms"] == 600_000

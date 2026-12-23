@@ -682,11 +682,13 @@ async def test_a_refused_ticket_then_a_refused_receiver_are_each_dropped_once(
         await settle_tasks()
         await writer.end(disconnected=False)
     ends = requests_to(site, END_LOG)
-    # The first send carries the ticket and the receiver; the refusals drop them in that order.
-    assert len(ends) == 3
+    # The first send carries the ticket and the receiver; the refusals go on in the agreed order:
+    # without the ticket, then with the ticket but without the receiver, then without both.
+    assert len(ends) == 4
     assert "ticket_id" in ends[0].params and "staff_user" in ends[0].params
     assert "ticket_id" not in ends[1].params and "staff_user" in ends[1].params
-    assert "ticket_id" not in ends[2].params and "staff_user" not in ends[2].params
+    assert "ticket_id" in ends[2].params and "staff_user" not in ends[2].params
+    assert "ticket_id" not in ends[3].params and "staff_user" not in ends[3].params
     assert {r.headers["idempotency-key"] for r in ends} == {f"end-{REF}"}
     assert audits.count("call_log.ticket_dropped") == 1
     assert audits.count("call_log.staff_dropped") == 1
@@ -695,7 +697,7 @@ async def test_a_refused_ticket_then_a_refused_receiver_are_each_dropped_once(
     assert log.status == "Completed" and log.ticket_id is None
 
 
-async def test_a_refusal_that_persists_costs_at_most_two_extra_sends(
+async def test_a_refusal_that_persists_costs_at_most_three_extra_sends(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
     site.method_errors["ai_call_center.api.calls.end_call_log"] = "policy_refused"
@@ -713,7 +715,7 @@ async def test_a_refusal_that_persists_costs_at_most_two_extra_sends(
         await settle_tasks()
         await writer.end(disconnected=False)
         await writer.end(disconnected=False)  # the finalizer's next call: no more sends
-    assert len(requests_to(site, END_LOG)) == 3  # the first send and two extra
+    assert len(requests_to(site, END_LOG)) == 4  # the first send and three extra
     assert writer.state == "refused"
     assert audits.count("call_log.ticket_dropped") == 1
     assert audits.count("call_log.staff_dropped") == 1

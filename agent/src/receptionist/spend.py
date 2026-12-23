@@ -149,6 +149,8 @@ class CallSpendGuard:
         self._unarmed_usage = 0
         self._closed = False
         self._charged_unmetered = 0
+        # Sessions that did not close within the close limit (P-309), each charged once.
+        self._unfinished: list[Any] = []
         self._timers: list[Any] = []
         # serial -> (clock time armed, deadline token, deadline handle). The token makes a
         # replaced deadline inert even if its handle cannot be cancelled.
@@ -463,10 +465,22 @@ class CallSpendGuard:
             "call spend stop: room=%s reason=%s cum_usd=%.6f", self._room, reason, self._cum
         )
         if self._session is not None:
+            # Forced: an uninterruptible line does not keep the model talking (S1-4c F1, review P3).
             try:
-                self._session.interrupt()
+                self._session.interrupt(force=True)
             except Exception as exc:  # best effort: the call ends either way
-                logger.warning("call spend interrupt not sent (%s)", type(exc).__name__)
+                logger.warning(
+                    "call spend interrupt not sent: room=%s (%s)", self._room, type(exc).__name__
+                )
+            # The caller's input is off: no new turn opens while the lock is busy with the close.
+            try:
+                self._session.input.set_audio_enabled(False)
+            except Exception as exc:
+                logger.warning(
+                    "call spend input not switched off: room=%s (%s)",
+                    self._room,
+                    type(exc).__name__,
+                )
         try:
             self._end_call(reason)
         except Exception as exc:
@@ -516,6 +530,24 @@ class CallSpendGuard:
             outstanding * worst,
             self._cum,
         )
+
+    def charge_unfinished(self, session: Any) -> None:
+        """A model session that did not close within the close limit (S1-4c F1, P-309). Its usage
+        is not known, so it is charged at the guard's worst case: one reserve (two worst-case turns
+        at the context cap), once per session. Its open generations are charged and retired here
+        too (session_closed), so a close that finishes late charges nothing a second time; its
+        usage snapshot is added once when that close finishes, as for any session."""
+        if self._closed or session is None or any(item is session for item in self._unfinished):
+            return
+        self._unfinished.append(session)
+        self._cum += self.reserve_usd
+        logger.warning(
+            "call spend unfinished session: room=%s charged_usd=%.6f cum_usd=%.6f",
+            self._room,
+            self.reserve_usd,
+            self._cum,
+        )
+        self.session_closed(session)
 
     def close(self) -> None:
         """Freeze the guard at the end of the call; idempotent, never raises.

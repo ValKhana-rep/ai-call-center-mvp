@@ -152,6 +152,9 @@ async def test_the_old_ai_is_silent_when_everything_about_its_end_fails() -> Non
     start = rig.ports.start_ai_session
 
     class Held:
+        def silence(self) -> None:
+            return None
+
         async def aclose(self) -> None:
             raise RuntimeError("synthetic: close failed")
 

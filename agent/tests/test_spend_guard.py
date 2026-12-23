@@ -99,7 +99,8 @@ class FakeSession:
         for callback in self.handlers.get(name, []):
             callback(payload)
 
-    def interrupt(self) -> None:
+    def interrupt(self, *, force: bool = False) -> None:
+        del force  # the guard forces the interrupt (S1-4c F1, review P3)
         self.interrupts += 1
 
 
