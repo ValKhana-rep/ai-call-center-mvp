@@ -1122,7 +1122,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript=transcript_writer,
         call_log=call_log,
     )
-    ctx.add_shutdown_callback(shutdown)
+    # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
+    ctx.add_shutdown_callback(shutdown.__call__)
     if not await runtime.start():
         logger.warning("ai session could not be started; session-bound tools are disabled")
     if runtime.state == "active":
