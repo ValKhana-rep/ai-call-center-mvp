@@ -108,6 +108,7 @@ class CallSupervisor:
         on_transition: Callable[[Event, Transition], None] | None = None,
         before_finalize: Callable[[int], Awaitable[None]] | None = None,
         on_close_timeout: Callable[[AISession], None] | None = None,
+        on_close_open: Callable[[AISession], None] | None = None,
         close_limit_ms: int = AI_CLOSE_LIMIT_MS,
         silence_after_ms: int | None = None,
     ) -> None:
@@ -116,6 +117,8 @@ class CallSupervisor:
         self._before_finalize = before_finalize
         # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
         self._on_close_timeout = on_close_timeout
+        # S1-4c F1, review round 3 (B5): a close still open at the silence window is announced.
+        self._on_close_open = on_close_open
         self._close_limit_ms = close_limit_ms
         # Never after the limit: a silence window longer than the limit is the limit.
         silence_after = AI_SILENCE_AFTER_MS if silence_after_ms is None else silence_after_ms
@@ -449,7 +452,7 @@ class CallSupervisor:
             logger.warning("ai session close failed (%s)", type(exc).__name__)
             self._ports.audit("ai.close_failed")
 
-    async def _close_bounded(self, session: AISession) -> None:
+    async def _close_bounded(self, session: AISession, *, silence_now: bool = False) -> None:
         """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
         inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
         is heard there. Past the window the session is silenced
@@ -458,16 +461,25 @@ class CallSupervisor:
         close still open at the limit counts as missing (its usage is charged once by the worker's
         hook). A close that ends between the two is measured normally."""
         closing = asyncio.ensure_future(self._aclose_one(session))
+        silenced = False
+        if silence_now:
+            # A late recovery session has no goodbye to finish: its input and output go off at once.
+            self._silence(session, closing)
+            silenced = True
         try:
             await asyncio.wait({closing}, timeout=self._silence_after_ms / 1000)
         except asyncio.CancelledError:
-            # A shutdown cancels the wait. The close goes on in its task, recorded as missing.
-            self._silence(session, closing)
-            self._missing_close(session, closing)
+            # A shutdown cancels the wait. A close that is still open goes on in its task, recorded
+            # as missing; one that has just finished is not missing (review round 3, item 4).
+            if not closing.done():
+                if not silenced:
+                    self._silence(session, closing)
+                self._missing_close(session, closing)
             raise
         if closing.done():
             return
-        self._silence(session, closing)
+        if not silenced:
+            self._silence(session, closing)
         self._spawn(self._watch_close(session, closing))
 
     async def _watch_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
@@ -494,6 +506,11 @@ class CallSupervisor:
             self._unsilenced += 1
             # Cleared only when the close really finishes: the session is then gone.
             closing.add_done_callback(lambda _task: self._clear_unsilenced())
+        if self._on_close_open is not None and not closing.done():
+            try:
+                self._on_close_open(session)
+            except Exception as exc:  # the expectation is best effort; the call goes on
+                logger.warning("open session not expected (%s)", type(exc).__name__)
 
     def _missing_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
         if id(session) in self._missing:
@@ -580,7 +597,8 @@ class CallSupervisor:
             # A start that finished after its timeout (T66), a refusal or the call's end: it never
             # speaks.
             self._ports.audit("recovery.late_session_closed")
-            await self._close_bounded(session)  # the same limit as any close (review P1)
+            # The same windows as any close (review P1); silenced at its start (review round 3).
+            await self._close_bounded(session, silence_now=True)
             # Unpublish only when no newer AI can own the track on the room: no session is adopted,
             # and either this is the newest start or the state is not a recovery state (STAFF holds
             # the call, or it ended). In a recovery state a newer start may be pending: leave it.

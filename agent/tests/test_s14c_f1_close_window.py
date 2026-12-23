@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
+from receptionist import call_contract as cc
 from receptionist.call_state import CallStateSettings
 from receptionist.supervisor import AI_CLOSE_LIMIT_MS, AI_SILENCE_AFTER_MS, CallSupervisor
-from tests.test_s14c_f1_endings import Ports
-from tests.test_supervisor import CALL_KEY, GUEST
+from tests.test_s14c_f1_endings import LogSession, Model, Ports, reach
+from tests.test_supervisor import CALL_KEY, GUEST, settle
 
 SILENCE_MS = 150
 LIMIT_MS = 400
@@ -52,7 +53,7 @@ def _window_supervisor(ports: Ports, charged: list[object]) -> CallSupervisor:
     )
 
 
-async def test_a_close_inside_the_silence_window_is_normal_and_muted_at_its_start() -> None:
+async def test_a_close_inside_the_silence_window_is_normal_and_not_muted() -> None:
     ports = Ports()
     charged: list[object] = []
     sup = _window_supervisor(ports, charged)
@@ -138,3 +139,30 @@ def test_the_silence_window_is_inside_the_limit_and_the_limit_is_eight_seconds()
     assert AI_CLOSE_LIMIT_MS == 8_000
     assert AI_SILENCE_AFTER_MS == 3_000  # covers the 2 s transcript wait of the SDK close
     assert AI_SILENCE_AFTER_MS < AI_CLOSE_LIMIT_MS
+
+
+async def test_a_late_recovery_session_is_silenced_at_the_start_of_its_close() -> None:
+    # Review round 3, polish 1: the late session has no goodbye to finish; its input and output go
+    # off at once (not after the silence window), and its close still runs in the tracked task.
+    ports = Ports()
+    charged: list[object] = []
+    sup = _window_supervisor(ports, charged)
+    start_done = asyncio.Event()
+    session = WindowSession(ports.log, close_after=None)
+
+    async def slow_start() -> Any:
+        await start_done.wait()
+        ports.log.append("start")
+        return session
+
+    ports.start_ai_session = slow_start  # type: ignore[method-assign]
+    await reach(sup, ports, "ai_recovery", Model(LogSession(ports.log)))
+    await settle()
+    await sup.submit(sup.event(cc.EVENT_SPEND_STOP))  # the call ends while the start is pending
+    assert sup.machine.ended
+    start_done.set()  # the start finishes after the end: it is discarded
+    await asyncio.sleep(0.02)  # well inside the silence window of 150 ms
+    after_start = ports.log[ports.log.index("start") + 1 :]
+    assert after_start == ["silence"]  # silenced at the start of its close, before anything else
+    assert "session.close" not in ports.log[ports.log.index("start") :]  # still running
+    assert "recovery.late_session_closed" in ports.audits

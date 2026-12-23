@@ -570,6 +570,7 @@ class CloseWiring:
 
     on_close: Callable[[Any, Any], None]
     on_close_timeout: Callable[[Any], None]
+    on_close_open: Callable[[Any], None]
 
 
 def close_wiring(
@@ -618,7 +619,14 @@ def close_wiring(
         # P-309: a session that did not close in time is charged at the guard's worst case, once.
         close_timed_out(session, guard, ledger)
 
-    return CloseWiring(on_close=on_close, on_close_timeout=on_close_timeout)
+    def on_close_open(session: Any) -> None:
+        # The silence window ended with the close still open (review round 3, B5): the ledger
+        # expects the session now, so the call cannot settle as measured before it finishes.
+        ledger.expect(session)
+
+    return CloseWiring(
+        on_close=on_close, on_close_timeout=on_close_timeout, on_close_open=on_close_open
+    )
 
 
 def close_timed_out(session: Any, guard: Any, ledger: Any) -> None:

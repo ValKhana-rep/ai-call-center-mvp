@@ -207,11 +207,20 @@ class CallUsage:
         if self._emitted:
             return
         self._emitted = True
+        # The room is the same field as the normal line, so the harness reads it as its own record.
         logger.info(
-            "call usage: unavailable=1 missing_sessions=%d model_sessions=%d",
+            "call usage: room=%s unavailable=1 missing_sessions=%d model_sessions=%d",
+            self._room or "unbound",
             missing,
             model_sessions,
         )
+
+    def charge_unfinished(self, token: object) -> None:
+        """A session still expected when the call settles: its usage is unknown, so the guard
+        charges it at the worst case, once (review round 3, B5). Its agent session is the token's
+        ``session``; the guard dedupes, and it charges nothing once closed."""
+        if self._guard is not None:
+            self._guard.charge_unfinished(getattr(token, "session", None))
 
     def emit(self, usage: _UsageArg) -> None:
         """Log the usage line once per call; later calls do nothing. A single usage, or a list
@@ -277,14 +286,22 @@ class CallUsageLedger:
             model_sessions=len(self._usages),
         )
 
+    def _charge_expected(self) -> None:
+        """Charge every session still expected (its close is open): once per session, on the guard,
+        before the guard closes. A session whose snapshot arrives first is no longer expected."""
+        for token in list(self._expected):
+            self._collector.charge_unfinished(token)
+
     def emit(self) -> None:
         """Log one usage.aggregate line and one ``call usage`` line for the whole call; later calls
-        do nothing."""
+        do nothing. Order: the expected sessions are charged, then the guard closes, then the lines
+        (review round 3, B5)."""
         if self._emitted:
             return
         self._emitted = True
         # S2-7: the guard closes after the last session is closed (timers off, unmetered turns
         # charged) and before any final line, so no stop line can follow them.
+        self._charge_expected()
         self._collector.close_guard()
         aggregate = self.aggregate()
         line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
@@ -302,5 +319,6 @@ class CallUsageLedger:
             logger.info("ledger.settle_duplicate")
             return False
         self._settled = True
+        self._charge_expected()  # before the settlement reads the aggregate (review round 3, B5)
         await binder.settle(reservation_id, self.aggregate())
         return True
