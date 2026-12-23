@@ -203,6 +203,9 @@ async def test_what_ends_the_cycles_releases_the_ai(
         await until(lambda: h.holds[-1] is False, 3)
         await h.settle(0.6)
         assert len(spy.at) == 4  # no further send
+        # B2: told once when the AI is released; nothing to a session that is closing.
+        told = [] if ends == "shutdown" else [STATUS_INSTRUCTIONS["unconfirmed"]]
+        assert h.notes == told
 
 
 async def test_an_expiry_holds_a_live_person_again_before_the_removal(

@@ -1,0 +1,432 @@
+"""Round 3. While the worker's own room connection is not up nobody's silence is known: the hold
+stays on and the reconnect decides (B1). And the smaller points of review 2. The real supervisor,
+its release gate and ``HandoffRuntime`` over the real ``LiveKitAPI`` on a local socket."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2
+import pytest
+from livekit import rtc
+
+from receptionist import call_contract as cc
+from receptionist.call_wiring import route_joined, route_left
+from receptionist.config import ApiCredential
+from receptionist.handoff import COMPLETE_METHOD, STATUS_INSTRUCTIONS
+from tests.contract_fake import FakeSite
+from tests.grant_support import GUEST, STAFF, Call, server, short_limits, until
+from tests.handoff_support import (
+    OTHER_STAFF,
+    STAFF_USER,
+    Harness,
+    handoff_call,
+    live_mic,
+    release_grant,
+    request_grant,
+)
+from tests.livekit_socket import SocketServer
+from tests.test_grant_withdraw import _held_call
+
+__all__ = ["server", "short_limits"]
+UP = rtc.ConnectionState.CONN_CONNECTED
+DOWN = rtc.ConnectionState.CONN_RECONNECTING
+
+
+def _worker(call: Call | None, h: Harness, state: int) -> None:
+    h.room.connection_state = state  # type: ignore[attr-defined]
+    if call is not None:
+        call.room.connection_state = state  # type: ignore[attr-defined]
+    h.room.touch("connection_state_changed")
+
+
+class _Sends:
+    """The trusted client; a send can be made to wait for ``answer``."""
+
+    def __init__(self, real: Any, *, wait: bool = False) -> None:
+        self._real = real
+        self.count = 0
+        self.answer = asyncio.Event()
+        if not wait:
+            self.answer.set()
+
+    async def call(self, method: str, body: Any, **kwargs: Any) -> Any:
+        outcome = await self._real.call(method, body, **kwargs)
+        if method == COMPLETE_METHOD:
+            self.count += 1
+            await self.answer.wait()
+        return outcome
+
+
+def _spy(h: Harness, **kwargs: Any) -> _Sends:
+    spy = _Sends(h.handoff._trusted, **kwargs)
+    h.handoff._trusted = spy  # type: ignore[assignment]
+    return spy
+
+
+async def _join(call: Call, h: Harness, sid: str = "s1") -> None:
+    h.room.join(STAFF_USER, live_mic())
+    await call.sup.staff_joined(STAFF_USER, sid)
+
+
+@pytest.mark.parametrize("when", ["in_the_hold", "between_retries", "after_the_last_send"])
+async def test_a_reconnecting_worker_keeps_the_ai_held_until_it_is_back(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    when: str,
+) -> None:
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
+        h.handoff._hold = 0.3
+        h.handoff._retry = 0.2
+        spy = _spy(h, wait=when == "after_the_last_send")
+        if when != "in_the_hold":
+            sends = 1 if when == "between_retries" else 4
+            site.fail_after = [httpx2.ReadTimeout("synthetic") for _ in range(sends)]
+        if when == "after_the_last_send":
+            site.fail_after = [httpx2.ReadTimeout("synthetic") for _ in range(4)]
+            spy.answer.set()
+        await _join(call, h)
+        if when == "in_the_hold":
+            await until(lambda: hold.held)
+        else:
+            await until(lambda: spy.count == (1 if when == "between_retries" else 4))
+        _worker(call, h, DOWN)
+        sent = spy.count
+        await h.settle(1.0)
+        assert hold.held and h.notes == []
+        assert spy.count == sent  # nothing is sent while the connection is down
+        _worker(call, h, UP)
+        await until(lambda: h.handoff.transferred, 5)
+        assert h.notes == []
+
+
+async def test_a_commit_that_arrives_while_reconnecting_waits_for_the_connection(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
+        spy = _spy(h, wait=True)
+        await _join(call, h)
+        await until(lambda: spy.count == 1)
+        _worker(call, h, DOWN)
+        spy.answer.set()
+        await h.settle(0.5)
+        assert hold.held and not h.handoff.transferred
+        assert not h.call.runtime.evidence.handoff_diverged
+        _worker(call, h, UP)
+        await until(lambda: h.handoff.transferred, 5)
+
+
+async def test_an_expiry_while_reconnecting_removes_before_it_releases(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
+        h.handoff._hold = 30
+        await _join(call, h)
+        await until(lambda: hold.held)
+        server.plan["RemoveParticipant"] = [0.8, "ok"]
+        _worker(call, h, DOWN)
+        site.now += timedelta(minutes=6)
+        await until(lambda: "RemoveParticipant" in server.methods())
+        assert hold.held
+        await until(lambda: not hold.held, 5)
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_a_connection_that_never_returns_ends_at_the_hold_limit(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    async with _held_call(
+        server, site, credential, trusted_credential, initial_hold_max_ms=2_000
+    ) as (call, h, hold, _):
+        h.handoff._hold = 30
+        call.sup.arm_timers()
+        await _join(call, h)
+        await until(lambda: hold.held)
+        _worker(call, h, DOWN)
+        await until(lambda: call.sup.machine.ended, 10)
+        assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
+        assert hold.held
+
+
+async def test_a_reconnecting_worker_drops_no_removal(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    """Absent from a list that is only a cache is not gone."""
+    async with handoff_call(site, credential, trusted_credential) as h:
+        tries: list[str] = []
+
+        async def remove(identity: str) -> None:
+            tries.append(identity)
+            raise TimeoutError
+
+        h.handoff._remove = remove
+        _worker(None, h, DOWN)
+        await h.handoff._remove_human(STAFF_USER)
+        assert len(tries) == 3
+
+
+async def test_a_replaced_person_is_removed_while_reconnecting(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(site, credential, trusted_credential) as h:
+        ticket = await h.escalate()
+        first = await request_grant(site, ticket)
+        assert await h.handoff.present(first) is not None
+        release_grant(site, first)
+        _worker(None, h, DOWN)
+        assert await h.handoff.present(await request_grant(site, ticket, OTHER_STAFF))
+        assert h.removed == [STAFF_USER]
+
+
+async def test_a_note_of_an_earlier_admission_is_not_told_later(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    """P2: after a late commit the table releases the AI, not the runtime."""
+    async with handoff_call(site, credential, trusted_credential) as h:
+        h.handoff.withdraw_ungranted()
+        h.handoff._tell("diverged")  # held: the note waits
+        ticket = await h.escalate()
+        assert await h.handoff.present(await request_grant(site, ticket)) is not None
+        h.handoff._may_complete = lambda: False
+        h.room.join(STAFF_USER, live_mic())
+        h.room.participants[STAFF_USER].track_publications["TR_0"].muted = True
+        h.room.touch("track_muted")
+        assert h.holds[-1] is False and h.notes == []
+
+
+async def test_a_reopened_call_does_not_release_inside_the_next_hold(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(site, credential, trusted_credential, close_on_transfer=False) as h:
+        ticket = await h.escalate()
+        assert await h.handoff.present(await request_grant(site, ticket)) is not None
+        h.room.join(STAFF_USER, live_mic())
+        await asyncio.wait_for(h.done.wait(), 3)
+        h.room.leave(STAFF_USER)
+        h.handoff._note = STATUS_INSTRUCTIONS["unconfirmed"]
+        h.handoff.reopen()
+        assert not h.handoff._held and h.handoff._note is None
+        h.holds.clear()
+        ticket = await h.escalate()
+        assert await h.handoff.present(await request_grant(site, ticket, OTHER_STAFF))
+        assert h.holds == []
+
+
+# --- the release gate ----------------------------------------------------------------------
+
+
+async def _gated(server: SocketServer) -> tuple[Call, list[str]]:
+    """A call in the hold with one person nobody can show to be silent."""
+    server.plan["RemoveParticipant"] = ["fail"]
+    call = Call(server)
+    await call.escalated()
+    call.sup._unshown = {"staff-9"}
+    return call, []
+
+
+def _removals(server: SocketServer, identity: str = "staff-9") -> int:
+    return sum(
+        method == "RemoveParticipant" and identity.encode() in body
+        for method, body in server.requests
+    )
+
+
+def _ask(call: Call, made: list[str], name: str, wanted: Any = lambda: True) -> None:
+    call.sup.gate_release(lambda: made.append(name), wanted)
+
+
+async def test_only_the_newest_owed_release_is_made_and_rounds_are_paused(
+    server: SocketServer,
+) -> None:
+    call, made = await _gated(server)
+    _ask(call, made, "old")
+    _ask(call, made, "new")
+    await asyncio.sleep(2.2)
+    assert 2 <= _removals(server) <= 8  # a round a second, each with the adapter's late tries
+    server.plan["RemoveParticipant"] = ["ok"]
+    await until(lambda: made, 3)
+    await asyncio.sleep(1.2)
+    assert made == ["new"]
+    await call.close()
+
+
+@pytest.mark.parametrize("how", ["not_wanted", "ai_hold", "call_ends"])
+async def test_a_void_release_ends_the_rounds(server: SocketServer, how: str) -> None:
+    call, made = await _gated(server)
+    wanted = [True]
+    _ask(call, made, "one", lambda: wanted[0])
+    await until(lambda: _removals(server) >= 1)
+    if how == "not_wanted":
+        wanted[0] = False
+    elif how == "ai_hold":
+        await call.sup._run_effect("ai.hold")
+    else:
+        await call.sup.guest_left("g1", "CLIENT_INITIATED")
+    releaser = call.sup._releaser
+    assert releaser is not None
+    await until(releaser.done, 2)
+    assert made == []
+    await call.close()
+
+
+async def test_a_person_admitted_again_is_not_removed_by_an_owed_release(
+    server: SocketServer,
+) -> None:
+    call, made = await _gated(server)
+    call.sup._unshown = {STAFF}
+    _ask(call, made, "one")
+    await until(lambda: _removals(server, STAFF) >= 1)
+    await call.sup.staff_token_request(STAFF)
+    await asyncio.sleep(1.0)  # the adapter's late tries of the earlier round are superseded
+    before = _removals(server, STAFF)
+    await asyncio.sleep(1.5)
+    assert _removals(server, STAFF) == before and made == []
+    await call.close()
+
+
+async def test_who_may_publish_is_noted_at_the_grant_and_cleared_by_answers(
+    server: SocketServer,
+) -> None:
+    call = Call(server)
+    await call.transferred()
+    assert call.sup.may_publish(STAFF)
+    await call.sup.capability("cap.hold", call.sup.machine.ctx.epoch)
+    assert not call.sup.may_publish(STAFF)  # the revoke was answered
+    await call.sup.capability("cap.resume", call.sup.machine.ctx.epoch)
+    assert call.sup.may_publish(STAFF)
+    await call.sup.staff_left(STAFF, "an-old-sid", "DUPLICATE_IDENTITY")
+    call.sup._latest_sid[STAFF] = "s2"
+    call.sup._unshown = {STAFF}
+    await call.sup.staff_left(STAFF, "s1", "DUPLICATE_IDENTITY")  # not the newest connection
+    assert call.sup.may_publish(STAFF) and STAFF in call.sup._unshown
+    await call.sup.staff_left(STAFF, "s2", "CLIENT_INITIATED")
+    assert not call.sup.may_publish(STAFF) and STAFF not in call.sup._unshown
+    await call.close()
+
+
+@pytest.mark.parametrize("state", ["initial_hold", "ai_active"])
+@pytest.mark.usefixtures("short_limits")
+async def test_a_refused_joiner_who_cannot_be_removed_is_unshown_again(
+    server: SocketServer, state: str
+) -> None:
+    """P1: a late grant can have reached the new connection."""
+    call = Call(server, initial_hold_max_ms=3_000)
+
+    async def record(name: str) -> None:
+        call.log.append(name)
+
+    call.ports._effects["ai.hold"] = record
+    if state == "ai_active":
+        await call.transferred()
+        server.plan["UpdateParticipant"] = ["stall", "stall", "ok"]
+        participant = SimpleNamespace(identity=STAFF, sid="s2")
+        await route_joined(call.sup, call.ports, GUEST, participant)  # T56 fails: T54
+        await until(lambda: call.state == cc.STATE_AI_ACTIVE, 10)
+        sid = "s2"
+    else:
+        await call.escalated()
+        await call.sup.staff_token_request(STAFF)
+        server.plan["UpdateParticipant"] = ["ok", "stall"]
+        server.plan["RemoveParticipant"] = ["stall"]
+        await call.sup.staff_joined(STAFF, "s1")
+        await until(lambda: call.state == "initial_hold", 10)
+        sid = "s1"
+    server.plan["RemoveParticipant"] = ["fail"]
+    gone = SimpleNamespace(
+        identity=STAFF, sid=sid, disconnect_reason=rtc.DisconnectReason.CLIENT_INITIATED
+    )
+    await route_left(call.sup, call.ports, GUEST, gone)
+    call.log.clear()
+    with pytest.raises(Exception, match="."):
+        await route_joined(call.sup, call.ports, GUEST, SimpleNamespace(identity=STAFF, sid="s9"))
+    assert STAFF in call.sup._unshown and call.sup.may_publish(STAFF)
+    if state == "ai_active":
+        assert "ai.hold" in call.log  # silent again beside a person who may be heard
+        server.plan["RemoveParticipant"] = ["ok"]
+        await until(lambda: "ai.release_hold" in call.log, 5)
+    else:
+        call.sup.arm_timers()
+        await until(lambda: call.sup.machine.ended, 15)
+        assert "ai.release_hold" not in call.log
+    await call.close()
+
+
+async def test_a_stranger_who_cannot_be_removed_holds_nothing(server: SocketServer) -> None:
+    server.plan["RemoveParticipant"] = ["fail"]
+    call = Call(server)
+    await call.escalated()
+    with pytest.raises(Exception, match="."):
+        await call.sup.staff_joined("stranger-1", "x1")
+    assert not call.sup._unshown
+    await call.close()
+
+
+async def test_the_floor_knows_no_silence_while_the_worker_reconnects(
+    server: SocketServer,
+) -> None:
+    call = Call(server)
+    assert call.ports.floor.staff_silent(OTHER_STAFF)
+    call.room.connection_state = DOWN  # type: ignore[attr-defined]
+    assert not call.ports.floor.staff_silent(OTHER_STAFF)
+    await call.close()
+
+
+# --- the end of a hold whose connection never returns: existing limits only ---------------------
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_a_commit_that_waits_for_a_connection_that_never_returns_ends_at_the_hold_limit(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    async with _held_call(
+        server, site, credential, trusted_credential, initial_hold_max_ms=2_000
+    ) as (call, h, hold, _):
+        call.sup.arm_timers()
+        spy = _spy(h, wait=True)
+        await _join(call, h)
+        await until(lambda: spy.count == 1)
+        _worker(call, h, DOWN)
+        spy.answer.set()
+        await until(lambda: call.sup.machine.ended, 10)
+        assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
+        assert hold.held and not h.handoff.transferred
+
+
+@pytest.mark.parametrize(
+    ("state", "setting", "reason"),
+    [
+        ("transferred", "max_call_ms", "max_duration"),
+        ("staff_hold", "staff_hold_hard_max_ms", "floor_unverifiable"),
+    ],
+)
+async def test_after_the_admission_an_existing_limit_ends_a_call_whose_worker_stays_away(
+    server: SocketServer, state: str, setting: str, reason: str
+) -> None:
+    call = Call(server, **{setting: 1_500})
+    await call.transferred()
+    if state == "staff_hold":
+        await call.sup.capability("cap.hold", call.sup.machine.ctx.epoch)
+    assert call.state == state
+    call.room.connection_state = DOWN  # type: ignore[attr-defined]
+    call.sup.arm_timers()
+    await until(lambda: call.sup.machine.ended, 10)
+    assert call.sup.machine.ctx.end_reason == reason
+    assert "ai.release_hold" not in call.log and "ai.session_start" not in call.log
+    await call.close()
