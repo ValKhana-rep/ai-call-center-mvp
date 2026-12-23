@@ -24,7 +24,9 @@ from tests.handoff_support import (
     Harness,
     handoff_call,
     live_mic,
+    release_grant,
     request_grant,
+    request_grant_despite_the_claim,
 )
 from tests.test_handoff import count, done, ready
 
@@ -64,8 +66,10 @@ async def test_r41_a_stale_validation_reply_issues_no_token_after_the_transfer(
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         first = await request_grant(site, ticket, STAFF_USER)
-        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(first) is not None
+        # The server refuses a second person while the first grant is pending: this is the
+        # runtime's own guard, against a server that would issue one anyway.
+        second = await request_grant_despite_the_claim(site, ticket, OTHER_STAFF)
         late = LateValidate(h.handoff._trusted, second)
         h.handoff._trusted = late  # type: ignore[assignment]
         # Staff B's validation is answered by the server now, but the reply is held back.
@@ -154,8 +158,10 @@ async def test_r44_a_replaced_grant_presented_again_issues_no_second_token(
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         first = await request_grant(site, ticket, STAFF_USER)
-        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(first) is not None
+        # The server refuses a second person while the first grant is pending: this
+        # is the runtime's own guard, against a server that would issue one anyway.
+        second = await request_grant_despite_the_claim(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(second) is not None  # replaces the first
         assert await h.handoff.present(first) is None
         assert len(h.minter.minted) == 2
@@ -267,7 +273,6 @@ async def test_r5_a_replacement_grant_that_never_sent_does_not_inherit_the_flag(
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         first = await request_grant(site, ticket, STAFF_USER)
-        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(first) is not None
         site.fail_before.extend(
             httpx2.ConnectError(LOST) for _ in range(4)
@@ -275,6 +280,8 @@ async def test_r5_a_replacement_grant_that_never_sent_does_not_inherit_the_flag(
         h.room.join(STAFF_USER, live_mic())
         await h.settle()  # the first grant sent and never confirmed
         site.fail_before.clear()
+        release_grant(site, first)  # the server refuses a second person while it is pending
+        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(second) is not None  # replaced
         h.room.join(OTHER_STAFF)  # no live audio: this grant never sends
         site.now += GRANT_TTL + timedelta(seconds=1)
@@ -355,7 +362,6 @@ async def _present_b_while_a_is_being_removed(
 
     ticket = await h.escalate()
     first = await request_grant(site, ticket, STAFF_USER)
-    second = await request_grant(site, ticket, OTHER_STAFF)
     assert await h.handoff.present(first) is not None
     h.room.join(STAFF_USER)
     entered, gate = asyncio.Event(), asyncio.Event()
@@ -368,6 +374,8 @@ async def _present_b_while_a_is_being_removed(
             await gate.wait()
 
     h.handoff._remove = gated
+    release_grant(site, first)  # the server refuses a second person while it is pending
+    second = await request_grant(site, ticket, OTHER_STAFF)
     pending: asyncio.Future[Any]
     if via_endpoint:
         endpoint = endpoint_for(h)

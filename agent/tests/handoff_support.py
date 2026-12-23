@@ -175,6 +175,24 @@ async def request_grant(site: FakeSite, ticket_id: str, user: str = STAFF_USER) 
     return str(envelope["data"]["handoff_token"])
 
 
+def release_grant(site: FakeSite, token: str) -> None:
+    """The staff page gives its pending grant up (``handoff.release``): only then does the server
+    give another staff user a grant for the same escalation."""
+    next(g for g in site.grants.values() if g.token == token).status = "revoked"
+
+
+async def request_grant_despite_the_claim(site: FakeSite, ticket_id: str, user: str) -> str:
+    """A grant the real server would not issue: a second person while another's is still pending.
+    Only for tests of the worker's own guard behind the server's rule."""
+    pending = [g for g in site.grants.values() if g.status == "pending"]
+    for grant in pending:
+        grant.status = "revoked"
+    token = await request_grant(site, ticket_id, user)
+    for grant in pending:
+        grant.status = "pending"
+    return token
+
+
 def add_staff(site: FakeSite, *users: str) -> None:
     for user in users:
         key, secret = STAFF_KEYS[user]

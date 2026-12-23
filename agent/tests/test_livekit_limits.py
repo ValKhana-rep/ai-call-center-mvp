@@ -256,7 +256,7 @@ async def _staff_hold(
 
 async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -> None:
     """The resume with every LiveKit call stalled, with the real limits: two grants, then the
-    revoke and the removal of the way out. 8 s of limits (10 s when the mute stalls too)."""
+    revoke and the removal of the way out, then T54's removal. 10 s of limits."""
     room = SocketRoom()
     audits: list[str] = []
     sup, ports = await _staff_hold(server, room, audits)
@@ -267,17 +267,17 @@ async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -
     async with asyncio.timeout(30):
         await sup.capability("cap.resume", sup.machine.ctx.epoch)
     took = time.monotonic() - start
-    assert 7.9 < took < 11.5, took
+    assert 9.9 < took < 11.5, took
     assert "floor.grant_failed" in audits
-    # The handoff is committed: the call stays a transfer, under the staff grace (T55).
-    assert sup.machine.state == cc.STATE_TRANSFERRED
-    assert cc.TIMER_STAFF_GRACE in sup.machine.ctx.timers
+    # T54 at once. Its removal stalls too and uses up the silence window: fail closed.
+    await _until(lambda: sup.machine.ended)
+    assert sup.machine.ctx.end_reason == "floor_unverifiable"
     await sup.aclose()
     await ports.settle_late_tries(0.1)
 
 
 @pytest.mark.usefixtures("short_limits")
-async def test_a_grant_that_fails_twice_on_resume_stays_a_transfer_with_the_grace(
+async def test_a_grant_that_fails_twice_on_resume_goes_back_to_the_ai_at_once(
     server: SocketServer,
 ) -> None:
     audits: list[str] = []
@@ -285,8 +285,8 @@ async def test_a_grant_that_fails_twice_on_resume_stays_a_transfer_with_the_grac
     server.plan["UpdateParticipant"] = ["stall", "stall", "ok"]
     server.requests.clear()
     await sup.capability("cap.resume", sup.machine.ctx.epoch)
-    assert sup.machine.state == cc.STATE_TRANSFERRED
-    assert cc.TIMER_STAFF_GRACE in sup.machine.ctx.timers
+    assert sup.machine.state in cc.RECOVERY_STATES
+    assert sup.machine.ctx.recovery_reason == "staff_left"
     assert _permissions(server) == [True, True, False]  # granted twice, then revoked
     assert "RemoveParticipant" in server.methods()
     await sup.aclose()

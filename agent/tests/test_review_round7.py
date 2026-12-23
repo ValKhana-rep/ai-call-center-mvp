@@ -24,6 +24,7 @@ from tests.handoff_support import (
     Harness,
     handoff_call,
     live_mic,
+    release_grant,
     request_grant,
 )
 from tests.test_call_log_handoff_flag import real_shutdown
@@ -185,12 +186,13 @@ async def test_b_a_replaced_grant_with_an_unknown_send_is_flagged_at_shutdown(
     async with handoff_call(site, credential, trusted_credential) as h:
         ticket = await h.escalate()
         first = await request_grant(site, ticket, STAFF_USER)
-        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(first) is not None
         site.fail_before.extend(httpx2.ConnectError(LOST) for _ in range(4))
         h.room.join(STAFF_USER, live_mic())
         await h.settle()  # the first grant sent and its outcome is unknown
         site.fail_before.clear()
+        release_grant(site, first)  # the server refuses a second person while it is pending
+        second = await request_grant(site, ticket, OTHER_STAFF)
         assert await h.handoff.present(second) is not None  # replaced
         await shutdown_sequence(h)
         assert HANDOFF_UNCONFIRMED_TEXT in logged_summary(site)

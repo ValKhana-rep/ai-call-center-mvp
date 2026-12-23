@@ -57,7 +57,7 @@ GRANT_TRIES: Final = 2
 # outside the lock.
 REMOVE_LIMIT_S: Final = 2.0
 REMOVE_LATE_TRIES: Final = 3
-# Room metadata, in its own task; no retry here.
+# Room metadata, in its own task; the retries are the supervisor's.
 METADATA_LIMIT_S: Final = 3.0
 # Unpublishing our own track has no limit in the SDK (rtc/participant.py). Output is off already.
 UNPUBLISH_LIMIT_S: Final = 2.0

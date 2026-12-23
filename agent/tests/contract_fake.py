@@ -1309,6 +1309,17 @@ def _request_grant(call: Call) -> Result:
             and older.status == "pending"
         ):
             older.status = "revoked"  # superseded
+    # `handoff._live_grant_of_other_user`: one live grant per escalation of a call.
+    if any(
+        other.session == ticket.escalation_session
+        and other.call_key == call_key
+        and other.escalation == n
+        and other.status == "pending"
+        and other.staff_user != user
+        and site.now < other.expires_at
+        for other in site.grants.values()
+    ):
+        raise Refusal("conflict")  # handoff_claimed
     site.grant_seq += 1
     grant = FakeGrant(
         grant_id=f"AIHG-{site.grant_seq:04d}",

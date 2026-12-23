@@ -105,3 +105,18 @@ def test_the_activation_waits_as_long_as_the_tries_can_take() -> None:
     # One older try in flight and its pause, then every try of the newest epoch.
     longest = (tries + 1) * room_adapter.METADATA_LIMIT_S + tries * 0.5
     assert longest * 1000 <= call_wiring.METADATA_CONFIRM_MS
+
+
+async def test_each_epoch_has_its_own_tries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two failures of the old epoch, one of the new: the new one is still tried again."""
+    monkeypatch.setattr(supervisor_module, "METADATA_RETRY_PAUSE_S", 0.2)
+    ports, sup = await _started(3)
+    old = sup.machine.ctx.epoch
+    while len(ports.attempts) < 2:
+        await asyncio.sleep(0.01)
+    ports.now = 10 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    new = sup.machine.ctx.epoch
+    assert await sup.metadata_written(new, 2_000)
+    assert ports.attempts == [old, old, new, new]
+    await sup.aclose()

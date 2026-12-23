@@ -400,6 +400,7 @@ class HandoffRuntime:
         remove_participant: Remover | None = None,
         notify: Notify | None = None,
         on_hold: HoldChanged | None = None,
+        release_gate: Callable[[Callable[[], None]], None] | None = None,
         caller_present: Callable[[], bool] = lambda: True,
         warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
         admitting: Callable[[], bool] = lambda: True,
@@ -425,6 +426,7 @@ class HandoffRuntime:
         self._remove = remove_participant
         self._notify = notify
         self._on_hold = on_hold
+        self._release_gate = release_gate
         self._held = False
         self._caller_present = caller_present
         self._warm_tickets = warm_transfer_tickets
@@ -777,6 +779,16 @@ class HandoffRuntime:
         if held == self._held:
             return
         self._held = held
+        if held or self._release_gate is None:
+            self._tell_hold(held)
+        else:  # the worker may have to show somebody silent first
+            self._release_gate(self._release_unless_held)
+
+    def _release_unless_held(self) -> None:
+        if not self._held:  # held again meanwhile: the late release is dropped
+            self._tell_hold(False)
+
+    def _tell_hold(self, held: bool) -> None:
         if self._on_hold is not None:
             try:
                 self._on_hold(held)

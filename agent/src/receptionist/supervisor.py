@@ -273,9 +273,9 @@ class CallSupervisor:
         self._grant_open = False
         self._grant_confirmed: Callable[[], None] | None = None
         self._grant_withdraw: Callable[[], None] | None = None
-        # A staff member whose failed grant was never undone for certain (neither the revoke nor
-        # the removal got its answer): no AI audio until they are shown to be silent.
-        self._unshown: str | None = None
+        # Staff whose failed grant was never undone for certain (neither the revoke nor the
+        # removal got its answer): no AI audio until each is shown to be silent.
+        self._unshown: set[str] = set()
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
         self._release_token: int | None = None
@@ -564,9 +564,11 @@ class CallSupervisor:
     async def _drop_ungranted_staff(self) -> None:
         """The microphone grant failed. A request that was cut off may still have worked, so the
         microphone is revoked and the person removed. During an admission it is a failed admission
-        (T45: back to the hold) and nothing was committed. After the handoff committed it stays a
-        transfer, and the staff grace applies (T55, then T57): the person may come back. Runs
-        under the lock, as the next step after the one that asked for the grant."""
+        (T45: back to the hold) and nothing was committed. After the handoff committed the guest
+        goes back to the AI at once (T54, T75): we locked the person out ourselves, so no grace
+        could bring them back. The server's record stays ``transferred``. A grant given up for a
+        changed connection does not come here: nothing is revoked and the ordinary rows apply.
+        Runs under the lock, as the next step after the one that asked for the grant."""
         identity = self._machine.ctx.staff.identity
         if identity is None or self._closed or self._machine.ended:
             return
@@ -589,7 +591,7 @@ class CallSupervisor:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
         if not confirmed:
-            self._unshown = identity
+            self._unshown.add(identity)
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
@@ -600,29 +602,41 @@ class CallSupervisor:
                 cc.EVENT_STAFF_DISCONNECTED,
                 at_ms=self._machine.ctx.now,
                 sid=sid,
-                reason=cc.REASON_TRANSIENT if committed else cc.REASON_CLIENT_INITIATED,
+                reason=cc.REASON_CLIENT_INITIATED,
             )
         )
 
-    async def _staff_shown_silent(self) -> bool:
+    async def _staff_shown_silent(self, but: str | None = None) -> bool:
         """Whether the AI may be heard again. Unknown is not silent: the room's list of tracks
         says nothing about a grant that may still take effect. A removal that is answered (not
-        found counts) shows it; it is asked for again here."""
-        identity = self._unshown
-        if identity is None:
-            return True
-        try:
-            await self._ports.remove_participant(identity, self._ports.now_ms())
-        except Exception as exc:
-            logger.warning("staff not shown silent (%s)", type(exc).__name__)
-            self._ports.audit("floor.staff_unshown")
-            return False
-        self._shown_silent(identity)
-        return True
+        found counts) shows it; it is asked for again here. ``but`` is left alone."""
+        shown = True
+        for identity in sorted(self._unshown - {but}):
+            try:
+                await self._ports.remove_participant(identity, self._ports.now_ms())
+            except Exception as exc:
+                logger.warning("staff not shown silent (%s)", type(exc).__name__)
+                self._ports.audit("floor.staff_unshown")
+                shown = False
+                continue
+            self._shown_silent(identity)
+        return shown
 
     def _shown_silent(self, identity: str | None) -> None:
-        if identity is not None and identity == self._unshown:
-            self._unshown = None
+        if identity is not None:
+            self._unshown.discard(identity)
+
+    def gate_release(self, release: Callable[[], None]) -> None:
+        """The handoff runtime's release of its hold on the AI: at once, unless somebody is not
+        shown to be silent; then only after that is shown."""
+        if not self._unshown:
+            release()
+        elif not self._closed:
+            self._spawn(self._release_when_shown(release))
+
+    async def _release_when_shown(self, release: Callable[[], None]) -> None:
+        if await self._staff_shown_silent():
+            release()
 
     def _notify_transition(self, event: Event, result: Transition) -> None:
         """The worker's observer of each accepted transition, before its effects. Its failure is
@@ -1121,6 +1135,8 @@ class CallSupervisor:
             supersede = getattr(self._ports, "supersede", None)
             if supersede is not None:  # a late removal must not reach the admitted person
                 supersede(identity)
+            if self._unshown - {identity}:  # somebody else is admitted: the unshown one goes
+                self._spawn(self._staff_shown_silent(but=identity))
             if previous is not None and previous[1] != identity:
                 self._revoke()  # another person is admitted: the previous one's capabilities end
         return result
