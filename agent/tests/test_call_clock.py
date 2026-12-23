@@ -172,6 +172,16 @@ class _Entry:
         self.sup: CallSupervisor
         entry = self
 
+        class _Frappe:
+            def __init__(self, *_args: Any, session: Any = None, **_kwargs: Any) -> None:
+                self.session = session or SimpleNamespace(ever_verified=False, ended=False)
+
+            async def call(self, *_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(succeeded=True, data={}, code=None)
+
+            async def aclose(self) -> None:
+                return None
+
         class _Factory:
             def __init__(self, **_kwargs: Any) -> None:
                 self.starts = 0
@@ -209,6 +219,7 @@ class _Entry:
             return real_settings(scaled)
 
         monkeypatch.setattr(agent, "CallStateSettings", SimpleNamespace(from_mapping=settings))
+        monkeypatch.setattr(agent, "FrappeClient", _Frappe)
         monkeypatch.setattr(agent, "ModelSessionFactory", _Factory)
         monkeypatch.setattr(agent, "SessionRuntime", _Runtime)
         monkeypatch.setattr(agent, "CallSupervisor", _Supervisor)

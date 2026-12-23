@@ -1076,6 +1076,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
     )
     supervisor_ref.set(supervisor)
+    supervisor.arm_timers()  # the connect timeout runs from the start, not from the first input
     gate = SupervisorEscalationGate(supervisor, ports, escalations)
     shutdown = CallShutdown(
         supervisor=supervisor,
