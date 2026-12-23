@@ -1390,6 +1390,21 @@ class CallSupervisor:
         await self._ports.sleep_ms(ROOM_AWAY_LIMIT_MS)
         await self.room_lost()
 
+    async def late_commit(self) -> bool:
+        """The server committed a handoff this call does not take: back to the hold if need be
+        (T43), and from there to the AI (T34). True when T34 took it."""
+        async with self._lock:
+            if self._closed:
+                return False
+            await self._advance_timers(self._ports.now_ms())
+            if self._machine.state == cc.STATE_STAFF_ADMITTING:
+                await self._dispatch(self._event(cc.EVENT_ADMISSION_REFUSED))
+            taken = self._machine.state == cc.STATE_INITIAL_HOLD
+            if taken:
+                await self._dispatch(self._event(cc.EVENT_ADMISSION_COMPLETED))
+            self._rearm()
+            return taken
+
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
         await self._ports.remove_participant(identity, self._ports.now_ms())

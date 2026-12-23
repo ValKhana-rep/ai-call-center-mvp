@@ -151,6 +151,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             self.done = asyncio.Event()
             # The machine as the call ended: a normal hang-up (the call log logs it Completed).
             self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
+            self.end_reason = "guest_hangup"  # R2b: what the call log reads
             self.done.set()  # the call is over as soon as the wiring has run
 
         def arm_timers(self) -> None:
@@ -588,7 +589,7 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     fake = agent.CallSupervisor  # type: ignore[attr-defined]
     for name in ("admitting", "admit_staff", "may_complete", "gate_release"):
         monkeypatch.setattr(fake, name, lambda self, *args: None, raising=False)
-    for name in ("not_shown_silent", "may_publish"):
+    for name in ("not_shown_silent", "may_publish", "late_commit"):
         monkeypatch.setattr(fake, name, lambda self, *args: None, raising=False)
     monkeypatch.setattr(
         fake, "watch_grants", lambda self, **kwargs: watched.update(kwargs), raising=False
@@ -600,4 +601,5 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     assert handoff.kwargs["release_gate"] == supervisor.gate_release
     assert handoff.kwargs["on_unshown"] == supervisor.not_shown_silent
     assert handoff.kwargs["may_publish"] == supervisor.may_publish
+    assert handoff.kwargs["on_late_commit"] == supervisor.late_commit
     assert watched["committed"]() is True

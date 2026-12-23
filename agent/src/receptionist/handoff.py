@@ -414,6 +414,7 @@ class HandoffRuntime:
         clock: Clock = utc_now,
         admit: Callable[[str], Awaitable[bool]] | None = None,
         may_complete: Callable[[], bool] = lambda: True,
+        on_late_commit: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
@@ -423,6 +424,8 @@ class HandoffRuntime:
         self._admit_staff = admit
         # The floor must be the staff member's before the handoff is completed (the supervisor).
         self._may_complete = may_complete
+        # A commit this call does not take (diverged): the supervisor's row for it.
+        self._on_late_commit = on_late_commit
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -1010,6 +1013,12 @@ class HandoffRuntime:
         # P-357: a person about to be removed is removed first; the release below waits for it.
         if verdict in ("diverged", "refused") or (current and undecided and expired):
             self._dropping.add(admission.staff_user)
+        if verdict == "diverged" and self._on_late_commit and await self._on_late_commit():
+            # The table has taken the call to the AI: its rows release the hold (T61).
+            self._held = self._release_owed = self._ai_held = False
+            self._withdraw(admission)
+            await self._remove_human(admission.staff_user)
+            return
         if verdict != "committed" and not still:
             self._set_held(False)  # before any status is told to the model: it can speak again
         if verdict == "diverged":

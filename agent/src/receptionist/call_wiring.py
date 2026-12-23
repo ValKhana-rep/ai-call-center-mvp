@@ -96,6 +96,7 @@ HOLD_END_HOW: Final[dict[str, str]] = {
     "T71": "return_to_ai",
     "T72": "hang_up",
     "T74": "limit",
+    "T34": "staff_left",
     "T75": "staff_left",
     "T78": "staff_left",
 }

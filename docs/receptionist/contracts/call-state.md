@@ -230,6 +230,7 @@ Rows are tried in order; the first row whose state, event and guard match wins. 
 | T31 | initial_hold | `timer.initial_hold_max` |  | ai_recovery (unanswered, pre) | none | - / invite_renotify | `worker.refuse_admissions`, `frappe.reset_after_recovery:unanswered`, `frappe.mark_unanswered`, `ai.release_hold` | `escalation.unanswered` |
 | T32 | initial_hold | `staff.claimed` |  | staff_admitting | none | floor_verify / - | `lk.revoke_publish:staff`, `floor.verify_silent:ai` | `admission.started` |
 | T33 | initial_hold | `staff.released` |  | (same) | (same) |  |  | `admission.released` |
+| T34 | initial_hold | `admission.completed` |  | ai_recovery (staff_left, pre) | none | floor_verify / invite_renotify, initial_hold_max | `worker.refuse_admissions`, `frappe.reset_after_recovery:staff_left`, `floor.verify_silent:staff` | `hold.ended`, `staff.left` |
 | T40 | staff_admitting | `floor.verified` | verify_ai | (same) | staff | - / floor_verify | `lk.grant_publish:staff:microphone` | `floor.granted` |
 | T41 | staff_admitting | `admission.completed` | floor_staff | transferred | staff | - / invite_renotify, initial_hold_max | `ai.session_close` | `hold.ended`, `staff.joined` |
 | T42 | staff_admitting | `admission.completed` | floor_not_staff | (same) | (same) |  | `worker.refuse_completion` | `admission.refused` |
@@ -299,6 +300,7 @@ Each vector starts in `connecting` at time 0 with epoch 1 and the production set
 | Hang-ups | V01, V10, V11, V12a-V12h: a guest hang-up and a staff hang-up attempt in every non-ended state |
 | Sol's races | `delayed_disconnect` V06, V15; `duplicate_dispatch` V14; `pending_invite` V02; `reconnect_race` V06, V08, V15, V18, V22; `staff_drop_on_hold` V06; `failed_recovery` V07, V08; `immediate_resume` V21 (after Hold), V22 (after a rejoin on hold), V25; `revoke_while_queued` V23; `queued_stale_timeout` V25; `expired_while_queued` V26; `late_finalization` V27 |
 | Admission edges | V13, V17, V18 |
+| Late commit | V61: the handoff commits after the staff member has left and the call is back in its hold (T34); a second commit answer changes nothing |
 | Publish grant | V01, V21 (T40 grant after the AI is silent, T70 on Resume), V22 (no grant on a rejoin on hold), V23 (T56 grant on a rejoin in `transferred`) |
 | Finalization order | V01, V05, V21, V22, V23 (final writes, then `worker.await_finalization`, then `end_session`); V01, V21 (`finalization.done` after the flush: room deleted then), V24 (before the flush: one row does it all), V27 (Frappe down at the end, recovers after 3 minutes; late joins removed), V28 (no report within the window: backstop) |
 | Queued inputs | V25 (stale `floor_verify` timeout queued behind Resume), V26 (capability expired while queued), V23 (revoked while queued) |

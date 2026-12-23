@@ -1228,6 +1228,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             room_name=binding.call_key,
             minter=livekit_minter(settings.handoff),
             on_transferred=handoff_committed,
+            on_late_commit=supervisor.late_commit,
             remove_participant=remove_participant,
             notify=notify,
             on_hold=hold,

@@ -812,6 +812,43 @@
       ]
     },
     {
+      "id": "T34",
+      "from": [
+        "initial_hold"
+      ],
+      "event": "admission.completed",
+      "guard": null,
+      "to": "ai_recovery",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "held",
+      "notice": "staff_left",
+      "recovery_reason": "staff_left",
+      "recovery_origin": "pre",
+      "timers": {
+        "start": [
+          "floor_verify"
+        ],
+        "cancel": [
+          "invite_renotify",
+          "initial_hold_max"
+        ]
+      },
+      "ctx": [
+        "recovery_attempt=0",
+        "verify=staff"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "frappe.reset_after_recovery:staff_left",
+        "floor.verify_silent:staff"
+      ],
+      "audit": [
+        "hold.ended",
+        "staff.left"
+      ]
+    },
+    {
       "id": "T40",
       "from": [
         "staff_admitting"
@@ -8645,6 +8682,117 @@
             "effects": [
               "lk.delete_room",
               "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V61",
+      "title": "A commit that arrives after the call is back in its hold: the guest goes to the AI, no unanswered mark (T34)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting"
+          }
+        },
+        {
+          "at": 21000,
+          "event": "staff.disconnected",
+          "sid": "s1",
+          "reason": "transient",
+          "expect": {
+            "rule": "T45",
+            "state": "initial_hold"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T34",
+            "state": "ai_recovery",
+            "floor": "none",
+            "notice": "staff_left",
+            "effects": [
+              "worker.refuse_admissions",
+              "frappe.reset_after_recovery:staff_left",
+              "floor.verify_silent:staff"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.left"
+            ],
+            "timers_armed": {
+              "floor_verify": 24000
+            },
+            "timers_cancelled": [
+              "invite_renotify",
+              "initial_hold_max"
+            ]
+          }
+        },
+        {
+          "at": 22500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "Z01",
+            "state": "ai_recovery"
+          }
+        },
+        {
+          "at": 23000,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T61",
+            "effects": [
+              "ai.release_hold"
+            ]
+          }
+        },
+        {
+          "at": 23500,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai",
+            "audit": [
+              "ai.recovered"
             ]
           }
         }
