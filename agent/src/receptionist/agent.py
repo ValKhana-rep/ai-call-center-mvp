@@ -58,9 +58,8 @@ from receptionist.call_wiring import (
     agent_session_of,
     build_effects,
     build_first_seed,
-    close_timed_out,
+    close_wiring,
     make_callback_promise,
-    provider_error_ends_call,
     route_joined,
     route_left,
     settle_escalations,
@@ -972,31 +971,16 @@ async def receptionist_session(ctx: JobContext) -> None:
         stopping=lambda: trigger.stopping,
     )
 
-    def close_handler(event: CloseEvent, session: Any) -> None:
-        # A late close of an OLD session must not record its reason over the newer session's, nor
-        # stop the silence keepalive of the held session (S1-4c F1, review polish 6). Only the
-        # current session's close, or a close with no current session (the worker's own), counts.
-        current = supervisor_ref.ai_session
-        if current is None or agent_session_of(current) is session:
-            closing(event)
-            silence.stop()  # the session that was holding is closing
-        if not log_voice_error(voice, event):
-            return
-
-        def provider_error_applies() -> bool:
-            return provider_error_ends_call(
-                supervisor_ref.machine.state, supervisor_ref.ai_session, session
-            )
-
-        if supervisor_ref.machine.state == cc.STATE_CONNECTING:
-            trigger.request_session_failed(provider_error_applies)  # T03, or the same error later
-            return
-        # S1-4c F1 (row C15): only the call's CURRENT session, closed by the provider and not by the
-        # worker, ends the call. The check is repeated inside the supervisor's lock (trigger).
-        if provider_error_applies():
-            trigger.request(cc.EVENT_SESSION_LOST, when=provider_error_applies)
-        else:
-            _audit_line("session.late_error_ignored")
+    wiring = close_wiring(
+        supervisor_ref=supervisor_ref,
+        closing=closing,
+        silence_stop=silence.stop,
+        voice_error=lambda event: log_voice_error(voice, event),
+        trigger=trigger,
+        audit=_audit_line,
+        guard=guard,
+        ledger=usage_ledger,
+    )
 
     def make_agent(model: Any, seed: Any) -> Receptionist:
         first = factory.starts == 0
@@ -1034,7 +1018,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         make_agent=make_agent,
         session_options=voice.session_options,
         attach_usage=attach_meters,
-        on_close=close_handler,
+        on_close=wiring.on_close,
         usage_sink=usage_ledger.add,
         history_sink=capture_history,
     )
@@ -1102,7 +1086,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         on_transition=observe_transition,
         before_finalize=lambda timeout_ms: settle_escalations(escalations, timeout_ms),
         # P-309: a session that did not close in time is charged at the guard's worst case, once.
-        on_close_timeout=lambda session: close_timed_out(session, guard, usage_ledger),
+        on_close_timeout=wiring.on_close_timeout,
     )
     supervisor_ref.set(supervisor)
     gate = SupervisorEscalationGate(supervisor, ports, escalations)

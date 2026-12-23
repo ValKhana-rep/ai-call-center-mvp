@@ -563,11 +563,68 @@ def _always() -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class CloseWiring:
+    """The worker's two session-close hooks: the close handler each voice session calls, and the
+    supervisor's callback for a close that went past the limit (S1-4c F1)."""
+
+    on_close: Callable[[Any, Any], None]
+    on_close_timeout: Callable[[Any], None]
+
+
+def close_wiring(
+    *,
+    supervisor_ref: Any,
+    closing: Callable[[Any], None],
+    silence_stop: Callable[[], None],
+    voice_error: Callable[[Any], bool],
+    trigger: Any,
+    audit: Callable[[str], None],
+    guard: Any,
+    ledger: Any,
+) -> CloseWiring:
+    """Build the close hooks of one call. ``closing`` records the close reason, ``silence_stop``
+    stops the silence keeper of the held session, ``voice_error`` logs a voice error and says
+    whether there was one, and ``trigger`` takes the provider error (S1-4c F1, rows C15 and T03)."""
+
+    def on_close(event: Any, session: Any) -> None:
+        # A late close of an OLD session must not record its reason over the newer session's, nor
+        # stop the silence keeper of the held session (review polish 6). Only the current
+        # session's close, or a close with no current session (the worker's own), counts.
+        current = supervisor_ref.ai_session
+        if current is None or agent_session_of(current) is session:
+            closing(event)
+            silence_stop()  # the session that was holding is closing
+        if not voice_error(event):
+            return
+
+        def provider_error_applies() -> bool:
+            return provider_error_ends_call(
+                supervisor_ref.machine.state, supervisor_ref.ai_session, session
+            )
+
+        if supervisor_ref.machine.state == cc.STATE_CONNECTING:
+            # T03 while connecting; queued behind the connect, the same error is C15 (polish 7).
+            trigger.request_session_failed(provider_error_applies)
+            return
+        # S1-4c F1 (row C15): only the call's CURRENT session, closed by the provider and not by the
+        # worker, ends the call. The check is repeated inside the supervisor's lock (trigger).
+        if provider_error_applies():
+            trigger.request(cc.EVENT_SESSION_LOST, when=provider_error_applies)
+        else:
+            audit("session.late_error_ignored")
+
+    def on_close_timeout(session: Any) -> None:
+        # P-309: a session that did not close in time is charged at the guard's worst case, once.
+        close_timed_out(session, guard, ledger)
+
+    return CloseWiring(on_close=on_close, on_close_timeout=on_close_timeout)
+
+
 def close_timed_out(session: Any, guard: Any, ledger: Any) -> None:
-    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing,
-    so the
-    call's aggregate is not measured until its snapshot arrives (the reservation settles at its full
-    value), and the guard charges it at its worst case, once."""
+    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing, so
+    the call's aggregate is not measured until its snapshot arrives (the reservation settles at its
+    full value), and the guard charges it at its worst case, once."""
     ledger.expect(session)
     if guard is not None:
         guard.charge_unfinished(agent_session_of(session))
