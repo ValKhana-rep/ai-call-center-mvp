@@ -3,9 +3,8 @@
 The Live API closes a session with code 1008 after 120 seconds without client input, and sends no
 GoAway first. While the caller is on hold the model session is still open, so this module sends a
 silent 10 ms frame every ``KEEPALIVE_INTERVAL_S`` seconds to the session's ``push_audio``. The
-caller starts it when the initial hold engages and stops it on release or when the held
-session's close begins (call_wiring.silence_while_held, P-329). Nothing is sent while there is no
-model session (transferred, staff hold): the gap rule
+caller starts it when the initial hold engages and stops it on release or when the session
+closes. Nothing is sent while there is no model session (transferred, staff hold): the gap rule
 applies only while a model session is open, and the interval leaves a wide margin below 120 s.
 """
 
