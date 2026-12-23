@@ -304,8 +304,8 @@ class CallSupervisor:
         # The handoff runtime's release that waits for the gate, and the one task that pays it.
         self._owed_release: Callable[[], None] | None = None
         self._owed_wanted: Callable[[], bool] = lambda: True
-        # Every identity a microphone grant was ever sent for in this call.
-        self._ever_granted: set[str] = set()
+        # Identities whose failed grant was never undone for certain: it may still take effect.
+        self._doubtful: set[str] = set()
         self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -681,6 +681,7 @@ class CallSupervisor:
             self._granted.discard(identity)
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
+            self._doubtful.add(identity)
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
@@ -832,7 +833,6 @@ class CallSupervisor:
                 raise FloorError("another staff member is not shown to be silent")
             if identity is not None:
                 self._granted.add(identity)  # from the send: an unanswered grant may work
-                self._ever_granted.add(identity)
             try:
                 await self._floor.restore(arg.partition(":")[0])
             except Reconnected:
@@ -1323,7 +1323,7 @@ class CallSupervisor:
             try:
                 await self.unknown_participant(identity)
             except Exception:
-                if identity in self._ever_granted:  # a late grant may have reached them
+                if identity in self._doubtful:  # a late grant may have reached them
                     self.not_shown_silent(identity)
                 raise
             return
