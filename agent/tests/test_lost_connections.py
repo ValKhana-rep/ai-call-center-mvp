@@ -258,6 +258,24 @@ async def test_a_new_staff_connection_is_sent_the_permission_again(
     await sup.aclose()
 
 
+@pytest.mark.parametrize("state", ["transferred", "staff_hold"])
+async def test_a_resume_after_a_replaced_connection_has_left_still_grants(state: str) -> None:
+    """P-358, the order "new first": the old connection's leave notice is not about the new one."""
+    floor = _Floor()
+    sup, ports = await _in_state(state, floor)
+    await _joins(sup, ports, STAFF, "s2")
+    await _leaves(sup, ports, STAFF, "s1", "DUPLICATE_IDENTITY")
+    if state == "transferred":
+        await sup.capability("cap.hold", sup.machine.ctx.epoch)
+        await settle()
+    before = len(floor.sent)
+    await sup.capability("cap.resume", sup.machine.ctx.epoch)
+    await settle()
+    assert [r.permission.can_publish for r in floor.sent[before:]] == [True]
+    assert sup.machine.state == "transferred"
+    await sup.aclose()
+
+
 async def test_a_guests_new_connection_drops_the_cached_permission() -> None:
     floor = _Floor()
     sup, ports = await _in_state("connecting", floor)

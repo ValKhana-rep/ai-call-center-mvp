@@ -154,3 +154,60 @@ async def test_a_waiting_release_is_not_lost_however_the_grant_ends(
     await until(lambda: released == [True])
     assert not call.sup._lock.locked()
     await call.close()
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_a_changed_connection_on_a_committed_call_is_not_a_failed_grant(
+    server: SocketServer,
+) -> None:
+    """The person reconnected and is healthy: nobody is revoked or removed."""
+    call = Call(server)
+    await call.transferred()
+    server.requests.clear()
+    async with call.sup._lock:
+        participant = _participant(STAFF, "s2")
+        joining = asyncio.ensure_future(route_joined(call.sup, call.ports, GUEST, participant))
+        await asyncio.sleep(0.01)
+        call.ports.floor.forget(STAFF)  # the connection changes before the step runs
+    await joining
+    assert "RemoveParticipant" not in server.methods()
+    assert "floor.grant_failed" not in call.audits
+    assert call.state == cc.STATE_TRANSFERRED
+    await call.close()
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_a_grant_never_sent_does_not_leave_its_person_unshown(server: SocketServer) -> None:
+    """The connection changed before the grant and neither the revoke nor the removal is
+    answered: nothing was granted, so there is nothing to be shown silent about."""
+    call = Call(server)
+    await call.escalated()
+    await call.sup.staff_token_request(STAFF)
+    server.plan["UpdateParticipant"] = ["ok", "stall"]
+    server.plan["RemoveParticipant"] = ["stall"]
+    await call.sup.staff_joined(STAFF, "s1")
+    call.ports.floor.forget(STAFF)
+    await until(lambda: call.state == "initial_hold", 10)
+    assert "floor.grant_failed" in call.audits and True not in grants(server)
+    assert STAFF not in call.sup._unshown
+    await call.close()
+
+
+async def test_a_release_looks_at_the_grant_again_after_the_wait_for_silence(
+    server: SocketServer,
+) -> None:
+    """A grant that starts while the release waits for somebody to be shown silent."""
+    server.plan["RemoveParticipant"] = [1.0]
+    call = Call(server)
+    await call.escalated()
+    call.sup._unshown = {"staff-2"}
+    released: list[bool] = []
+    call.sup.gate_release(lambda: released.append(True))
+    await until(lambda: server.requests)
+    async with call.sup._lock:
+        call.sup._granting = True
+        await asyncio.sleep(1.5)  # the removal is answered meanwhile
+        assert released == []
+        call.sup._granting = False
+    await until(lambda: released)
+    await call.close()
