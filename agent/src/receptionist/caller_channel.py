@@ -301,8 +301,9 @@ class AdoptedAgent:
         return getattr(self._session_of(), "agent", None)
 
     def is_adopted(self, agent: object) -> bool:
-        """Whether ``agent`` is the adopted session's agent right now (read at the call)."""
-        return self.agent() is agent
+        """Whether ``agent`` is the adopted session's agent right now (read at the call). No agent
+        is never the adopted one, also while none is adopted."""
+        return agent is not None and self.agent() is agent
 
 
 class CallerRoute:

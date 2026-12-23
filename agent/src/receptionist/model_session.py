@@ -62,14 +62,25 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
         return False
     half = START_CLEANUP_LIMIT_S / 2
 
+    unpublished: set[str] = set()
+
+    async def unpublish() -> None:
+        # RoomIO's close never unpublishes.
+        publication = audio_output._publication if audio_output is not None else None
+        if publication is not None and publication.sid not in unpublished:
+            unpublished.add(publication.sid)
+            await room_io.room.local_participant.unpublish_track(publication.sid)
+
     async def close_room_io() -> None:
+        # P-332: a slow close is not cancelled. Our track comes down without it after half the
+        # limit, and again after it for a publication that appeared in between.
+        closing = asyncio.ensure_future(room_io.aclose())
         try:
-            await asyncio.wait_for(room_io.aclose(), half)
+            await asyncio.wait({closing}, timeout=half)
+            await unpublish()
         finally:
-            # Read after the close cancelled the publish: RoomIO's close never unpublishes.
-            publication = audio_output._publication if audio_output is not None else None
-            if publication is not None:
-                await room_io.room.local_participant.unpublish_track(publication.sid)
+            await closing
+            await unpublish()
 
     async def close_all() -> bool:
         parts = [activity.aclose() for activity in activities]
