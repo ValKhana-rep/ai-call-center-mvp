@@ -59,6 +59,8 @@ class _LocalParticipant:
 
     def __init__(self) -> None:
         self.registered: list[str] = []
+        # The agent's own audio publications: none in these fakes, so unpublishing does nothing.
+        self.track_publications: dict[str, Any] = {}
 
     def register_rpc_method(self, method_name: str, handler: Any) -> Any:
         self.registered.append(method_name)
@@ -152,9 +154,11 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             # The machine as the call ended: a normal hang-up (the call log logs it Completed).
             self.machine = SimpleNamespace(ctx=SimpleNamespace(end_reason="guest_hangup"))
             self.done.set()  # the call is over as soon as the wiring has run
+            self.armed = 0
 
         def arm_timers(self) -> None:
-            return None
+            self.armed += 1
+            events.append("arm_timers")
 
         def start_keepalive(self) -> None:
             events.append("keepalive")
@@ -225,10 +229,11 @@ async def test_a_refused_call_touches_nothing(
     monkeypatch.setattr(agent, "call_binder", _Binder(binding))
     ctx = _Ctx(room_name, probe.events)
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
-    assert probe.events == []  # no connect, no runtime start, no session
+    assert probe.events == []  # no connect, no runtime start, no session, no timer armed
     assert probe.clients == []  # no Frappe client
     assert probe.runtimes == []
     assert probe.factories == []  # no model session factory
+    assert probe.supervisors == []  # no call supervisor, so no timer is ever armed
     assert ctx.callbacks == []
 
 
@@ -239,6 +244,7 @@ async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_mo
     ctx = _Ctx(CALL_KEY, probe.events)
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     assert probe.events == [
+        "arm_timers",  # the connect timeout is armed once, before the runtime starts and connects
         "runtime.start",
         "keepalive",
         "connect",
@@ -252,6 +258,8 @@ async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_mo
     (factory,) = probe.factories
     assert factory.kwargs["guest_identity"] == "guest-1"
     assert factory.starts == 1
+    (supervisor,) = probe.supervisors
+    assert supervisor.armed == 1  # armed exactly once, and the event order above fixes when
     assert ctx.shutdown_reasons == ["call ended"]
     assert len(ctx.callbacks) == 1
 
