@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -74,7 +74,10 @@ async def started(
     ):
         trusted = GatedTrusted(trusted_client)
         runtime = SessionRuntime(
-            client, trusted, external_session_ref="room-synthetic-end-once", clock=lambda: site.now
+            client,
+            cast(FrappeClient, trusted),  # the wrapper answers every client call the runtime makes
+            external_session_ref="room-synthetic-end-once",
+            clock=lambda: site.now,
         )
         assert await runtime.start()
         yield runtime, trusted, spy
@@ -96,7 +99,7 @@ async def test_a_cancel_before_the_end_is_sent_leaves_it_for_the_shutdown_to_sen
         with pytest.raises(asyncio.CancelledError):
             await task
         assert spy.ends == 0
-        assert runtime.state == "active"  # nothing settled: the end is still to be sent
+        assert str(runtime.state) == "active"  # nothing settled: the end is still to be sent
         trusted.before_end = None
         outcome = await runtime.close()  # the shutdown step
         assert outcome is not None
