@@ -96,3 +96,16 @@ Capabilities are also bounded by their own 60 s `exp` and are independent of the
 | H17 | `resume` right after `hold`, before the hold silence check finished | 200; the pending check and its `floor_verify` timer are cancelled, a late result is ignored (T70, G10, V21, V22) |
 | H18 | a capability that passes checks 1-5 but whose `exp` + 5 s passes before the supervisor consumes it | 401 `invalid_capability` (G12); the action does not run (V26) |
 | H19 | `iat` equal to the revocation instant (same second) | 403 `capability_mismatch` at check 4 and at consume time |
+
+## 7. Worker implementation (S1-4c PR D)
+
+Amendments made when the worker route was built. They narrow the design above; they do not weaken a check.
+
+- **Jti store.** Each call has its own in-memory store (`MemoryJtiStore`), recorded on arrival (check 5) and consumed in the queued step (step 5). It is not SQLite. A process restart ends every call, so a token issued before a restart has no registered call to act on and is refused (`403 capability_mismatch`, or `401` when it is also expired). This replaces the SQLite store named in §4.
+- **One worker process.** The route serves only from the process that holds the handoff port (the port is bound exclusively, and the executor is the thread executor), so every call is in that process. A process that is not the one that built the route answers `503 unavailable`. A second worker cannot bind the port and does not start.
+- **Origin.** `ACC_CALL_ACTION_ORIGIN` is one exact origin, the Desk's. It has no default. Missing or invalid, every request gets `503 unavailable`, never "allow all". An origin that is only on `HANDOFF_STAFF_ORIGINS` (the website) is `403 origin_refused`. The route sends no CORS header.
+- **Key.** `ACC_CALL_ACTION_KEY_FILE` is read once at worker start. The key is refused, and the route answers `503`, when the file is unreadable, shorter than 32 bytes after normalising, or equal (constant-time comparison) to the admission key (`ACC_CALL_ADMISSION_KEY`) or the LiveKit secret. The log names the variable and the reason only. A missing or unusable key never stops the worker or a call.
+- **Revocation instant** (section 5, refined). The instant is a wall-clock second. It is recorded when the admission ends: a transition that leaves `transferred` or `staff_hold` for any other state, the end of the call, or a different staff member admitted. Hold and resume keep the same admission, so they record nothing. A grant change within the same staff member is refused by the claim binding (`claim_gen`), not by the instant.
+- **Replies.** The body is exactly `{}` or `{"error": "<code>"}`. Codes come from the enum of `call-token.error.schema.json`. An arrival refusal changes nothing in the call. A consume-time refusal changes state only through the state table (G12, G09, G01, E02).
+- **Timeout.** The listener waits at most 5 s for the call's step. The step is not cancelled: its `jti` is already recorded, so it applies at most once, and the same token is then refused as replayed (`409 capability_replayed`).
+

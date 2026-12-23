@@ -33,8 +33,10 @@ Contract facts this module enforces (``docs/receptionist/contracts/hold-capabili
   check, at arrival and at consume time.
 * The ``jti`` store is part of the call's state. Every consume of one call must use the same store,
   or a store pinned to that call; otherwise a capability could be replayed through a second store.
-  The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
-  ledger. :class:`MemoryJtiStore` is for tests and single-process use.
+  The worker uses one :class:`MemoryJtiStore` per call (S1-4c PR D): a restart ends every call,
+  and one worker process serves every call, so no store outlives its call and none is shared with
+  another call. The S1-3 SQLite ledger is not used for this (it exists only with
+  ``GUEST_LEDGER_PATH``).
 
 Refusals raise :class:`CapabilityRefused` with a fixed reason code. The token, the key and the claim
 values never appear in an exception, ``repr`` or log line.
