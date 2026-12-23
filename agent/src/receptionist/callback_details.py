@@ -121,12 +121,11 @@ DEFINITE_REFUSALS: Final = frozenset(
         "route_not_supported",
     }
 )
-# Refusals that give 8a only when this send cannot have landed, else 8b: the retryable ones,
-# session_ended (the client's precheck: nothing was sent) and NOT_SENT.
+# Refusals that give 8a only when this send cannot have landed, else 8b: rate_limited,
+# session_ended (the client's precheck: nothing was sent) and NOT_SENT. internal_error and
+# unavailable are not here: after such a failure the write can remain, so they give 8b.
 NOT_SENT: Final = "not_sent"  # the time bound passed before the first send
-ATTEMPT_DEPENDENT_REFUSALS: Final = frozenset(
-    {"rate_limited", "internal_error", "unavailable", "session_ended", NOT_SENT}
-)
+ATTEMPT_DEPENDENT_REFUSALS: Final = frozenset({"rate_limited", "session_ended", NOT_SENT})
 # Condition a: every result other than committed carries this instruction, never line 5.
 NO_PROMISE: Final = (
     "Do not promise a call back, and do not say when one will happen. "
@@ -139,13 +138,14 @@ MAX_RETRIES: Final = 3  # operation_in_progress is retried with the same key thi
 COMMITTED: Final = "committed"
 RETRYABLE: Final = "operation_in_progress"
 RESEND: Final = "resend"  # one value was corrected: the model passes both again, asking nobody
+SAVED_AGAIN: Final = "saved_again"  # the saved values passed again: the saved answer, nothing sent
 
 
 def instruction_for(reply: Reply) -> str:
     """What the model is given for a reply: line 5 exactly after committed, else the line (if any)
     followed by the no-promise instruction (condition a)."""
     if reply.promise:
-        return LINE_5 if reply.line in (None, LINE_5) else f"{LINE_5} {reply.line}"
+        return LINE_5
     if reply.line is None:
         return NO_PROMISE
     return f"{reply.line} {NO_PROMISE}"
@@ -392,7 +392,7 @@ class CallbackCollection:
         the model). During a read-back, any new value drops both held values first (B1): the caller
         must give both again, and the old read-back cannot be confirmed."""
         if self._result is Result.SAVED:
-            return self._after_save()
+            return self._propose_after_save(name, number)
         if self._sent or self._result is Result.NOT_SAVED:
             self.note_correction(name, number)
             return Reply(refused="sent")
@@ -451,9 +451,21 @@ class CallbackCollection:
         return Reply(ask_again=True, refused="shape", which=which)
 
     def other_given(self, which: str) -> bool:
-        """Whether the value besides ``which`` was given, so it can be passed again unchanged."""
-        other, held = ("number", self._number) if which == "name" else ("name", self._name)
-        return other in self._given or held is not None
+        """Whether the value besides ``which`` was given in this session, so it can be passed again
+        unchanged."""
+        return ("number" if which == "name" else "name") in self._given
+
+    def _propose_after_save(self, name: str | None, number: str | None) -> Reply:
+        """Line 9 only for a value that differs from the saved one; an unusable name is not one. The
+        saved values again give the saved answer: with line 5 only in the session that saved them,
+        when there was no stop and no correction."""
+        named = _is_given(name) and check_name(name) is not None
+        if (named and self._differs(name, None)) or self._differs(None, number):
+            return self._after_save()
+        if (_is_given(name) or _is_given(number)) and not self._differs(name, number):
+            promise = self._send_session == self._session and self._correction.untouched
+            return Reply(line=LINE_5 if promise else None, promise=promise, refused=SAVED_AGAIN)
+        return Reply(refused="sent")
 
     def _after_save(self) -> Reply:
         """A correction after a committed save: line 9. No value is held or saved."""

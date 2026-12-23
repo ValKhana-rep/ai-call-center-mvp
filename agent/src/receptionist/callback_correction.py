@@ -40,6 +40,11 @@ class CorrectionOffer:
         self._corrected_in: int | None = None  # the session that corrected during the save
         self._stopped = False
 
+    @property
+    def untouched(self) -> bool:
+        """No line 9 was asked and no stop came: the saved answer may still be repeated."""
+        return self._post == "none" and not self._stopped
+
     def begin_save(self) -> None:
         self._corrected_in = None
 

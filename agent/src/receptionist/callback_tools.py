@@ -8,8 +8,9 @@
 - The save goes through the TRUSTED RUNTIME client only (``ticket.set_callback_details``). One key
   is made once per ticket, and every attempt sends that key with the same body. The save is bounded
   in time (``SAVE_BUDGET_S``): when the answer does not come in time, the outcome is unknown and
-  the caller gets line 8. The client's own same-key retry (``MAX_ATTEMPTS_KEYED``) and the
-  collection's bounded retry for ``operation_in_progress`` are the only resends.
+  the caller gets line 8. Each send is one attempt of the client (``max_attempts=1``): the one
+  same-key retry here and the collection's bounded retry for ``operation_in_progress`` are the only
+  resends, and each is checked for a stop.
 - After a committed save: a correction gets line 9 (once). After a yes, one message is left through
   the existing ``ticket.escalate`` (request type ``message``) with the fixed text, and line 10 or 11
   is given.
@@ -67,6 +68,7 @@ CALL_AGAIN_INSTRUCTION: Final = (
 INVALID_ARGUMENTS_INSTRUCTION: Final = (
     "Nothing was held. Pass both values as text: the name and the number."
 )
+INVALID_FIRST_INSTRUCTION: Final = "Nothing was held. Pass what the caller said as text."
 
 PROPOSE_DESCRIPTION: Final = (
     "Hold the name and the callback number the caller gives, for a requested callback only. Use it "
@@ -92,6 +94,23 @@ def _out(status: str, **fields: Any) -> str:
 
 def _refused(reason: str) -> str:
     return _out("refused", reason=reason)
+
+
+def _spoken(value: object) -> list[str]:
+    """What an argument of the wrong type carries, for the mask only. A whole number of seven or
+    more digits is kept as it is and with a leading 0 (an integer has lost its zero)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        digits = str(abs(value))
+        return [digits, "0" + digits] if len(digits) >= cd.MIN_REFUSED_DIGITS else []
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list | tuple):
+        return [text for item in value for text in _spoken(item)]
+    return []
 
 
 def _as_name(value: object) -> tuple[bool, str | None]:
@@ -305,13 +324,25 @@ class CallbackTools:
         self.collection.note_correction(name, number)
         name_ok, checked_name = _as_name(name)
         number_ok, checked_number = _as_number(number)
-        if not (name_ok and number_ok):
-            for which, ok in (("name", name_ok), ("number", number_ok)):
-                if not ok:
-                    self.collection.forget(which)
-            return _out("invalid_arguments", instruction=INVALID_ARGUMENTS_INSTRUCTION)
-        # polish 7: a value said is kept for the mask before any gate can refuse it
+        # a value said is kept for the mask before the type check or any gate can refuse it
         self.collection.remember(name=checked_name, number=checked_number)
+        if not name_ok:
+            for text in _spoken(name):
+                self.collection.remember(name=text, number=text)
+        if not number_ok:
+            for text in _spoken(number):
+                self.collection.remember(number=text)
+        if not (name_ok and number_ok):
+            wrong = [which for which, ok in (("name", name_ok), ("number", number_ok)) if not ok]
+            # "both" only when the other value was given: else the model would invent one
+            other = number if wrong[0] == "name" else name
+            both = other is not None or self.collection.other_given(wrong[0])
+            for which in wrong:
+                self.collection.forget(which)
+            return _out(
+                "invalid_arguments",
+                instruction=INVALID_ARGUMENTS_INSTRUCTION if both else INVALID_FIRST_INSTRUCTION,
+            )
         if self._window_closed_before_result():
             return _refused("window_closed")
         if not self._may_collect():
@@ -327,6 +358,8 @@ class CallbackTools:
                 status, template = "not_usable", NOT_USABLE_FIRST_INSTRUCTION
             instruction = template.format(which=reply.which, other=other)
             return _out(status, which=reply.which, instruction=instruction)
+        if reply.refused == cd.SAVED_AGAIN:
+            return _out("saved", instruction=cd.instruction_for(reply))
         if reply.refused is not None:
             return _refused(reply.refused)
         if reply.line == cd.LINE_9:
