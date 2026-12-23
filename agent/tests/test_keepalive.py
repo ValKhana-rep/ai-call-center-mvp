@@ -6,11 +6,15 @@ clock by its duration and yields once; the frames carry the virtual time they we
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from typing import Any, cast
 
 import pytest
 from livekit import rtc
+from livekit.agents.utils.audio import AudioByteStream
+from livekit.plugins.google.realtime import realtime_api
 
 from receptionist.keepalive import (
     INPUT_SAMPLE_RATE,
@@ -50,11 +54,11 @@ async def until(condition: Callable[[], bool], limit: int = 20_000) -> None:
     raise AssertionError("the condition was never reached")
 
 
-def test_a_silence_frame_is_ten_milliseconds_of_16_khz_mono_silence() -> None:
+def test_a_silence_frame_is_fifty_milliseconds_of_16_khz_mono_silence() -> None:
     frame = silence_frame()
     assert frame.sample_rate == 16000 and INPUT_SAMPLE_RATE == 16000
     assert frame.num_channels == 1
-    assert frame.samples_per_channel == 160  # 10 ms at 16 kHz
+    assert frame.samples_per_channel == 800  # 50 ms at 16 kHz
     assert not any(frame.data)  # every sample is zero
 
 
@@ -141,3 +145,76 @@ async def test_the_interval_is_configurable_for_tests(interval: float) -> None:
     await until(lambda: len(clock.times("live")) >= 2)
     assert clock.times("live")[0] == interval
     await keepalive.aclose()
+
+
+# The plugin sends audio in full chunks only, so a push counts only when a chunk leaves.
+
+PLUGIN_CHUNK_SAMPLES = realtime_api.INPUT_AUDIO_SAMPLE_RATE // 20  # 50 ms, as the plugin sets it
+
+
+class PluginAudioInput:
+    """The pinned plugin's own ``push_audio`` over the SDK's real ``AudioByteStream``. Only the
+    socket is replaced: ``sent`` holds what would be sent to the Live API."""
+
+    def __init__(self) -> None:
+        self._input_resampler: rtc.AudioResampler | None = None
+        self._bstream = AudioByteStream(
+            realtime_api.INPUT_AUDIO_SAMPLE_RATE,
+            realtime_api.INPUT_AUDIO_CHANNELS,
+            samples_per_channel=PLUGIN_CHUNK_SAMPLES,
+        )
+        self.sent: list[Any] = []
+
+    def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
+        return realtime_api.RealtimeSession._resample_audio(cast(Any, self), frame)
+
+    def _send_client_event(self, event: Any) -> None:
+        self.sent.append(event)
+
+    def push_audio(self, frame: rtc.AudioFrame) -> None:
+        realtime_api.RealtimeSession.push_audio(cast(Any, self), frame)
+
+
+def caller_audio(milliseconds: int, sample_rate: int = INPUT_SAMPLE_RATE) -> rtc.AudioFrame:
+    samples = sample_rate * milliseconds // 1000
+    return rtc.AudioFrame(b"\x01\x00" * samples, sample_rate, 1, samples)
+
+
+def test_the_plugin_still_sends_fifty_millisecond_chunks() -> None:
+    source = inspect.getsource(realtime_api.RealtimeSession.__init__)
+    assert "samples_per_channel=INPUT_AUDIO_SAMPLE_RATE // 20" in source
+
+
+@pytest.mark.parametrize("left_over_ms", [0, 1, 10, 20, 30, 40, 49])
+async def test_every_push_makes_one_chunk_leave_whatever_the_caller_left_in_the_buffer(
+    left_over_ms: int,
+) -> None:
+    plugin = PluginAudioInput()
+    if left_over_ms:
+        plugin.push_audio(caller_audio(left_over_ms))
+    assert plugin.sent == []  # less than one chunk: the caller's last audio is still buffered
+    clock = VirtualClock()
+    pushes: list[tuple[float, int]] = []
+
+    def push(frame: rtc.AudioFrame) -> None:
+        before = len(plugin.sent)
+        plugin.push_audio(frame)
+        pushes.append((clock.now, len(plugin.sent) - before))
+
+    keepalive = SilenceKeepalive(sleep=clock.sleep)
+    keepalive.start(push)
+    await until(lambda: len(pushes) >= 12)
+    await keepalive.aclose()
+    assert [chunks for _, chunks in pushes] == [1] * len(pushes)
+    sent_at = [0.0, *(at for at, chunks in pushes if chunks)]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(sent_at)]
+    assert max(gaps) == KEEPALIVE_INTERVAL_S
+
+
+def test_a_push_also_sends_after_caller_audio_at_another_sample_rate() -> None:
+    plugin = PluginAudioInput()
+    plugin.push_audio(caller_audio(10, sample_rate=24000))  # the plugin's resampler is in use
+    for _ in range(3):
+        before = len(plugin.sent)
+        plugin.push_audio(silence_frame())
+        assert len(plugin.sent) == before + 1
