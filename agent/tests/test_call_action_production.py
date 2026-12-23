@@ -14,6 +14,7 @@ import base64
 import secrets
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 import pytest
 from livekit import rtc
@@ -145,11 +146,8 @@ async def test_b2_a_staff_action_is_403_at_arrival_while_the_room_connection_is_
             epoch=sup.machine.ctx.epoch,
             action="hold",
         )
-        cast(
-            Any, h.room
-        ).connection_state = (
-            state  # the worker's own connection  # the participant list is now only a cache
-        )
+        # The participant list is only a cache while the worker's own connection is down.
+        cast(Any, h.room).connection_state = state
         result = await sup.capability_token(
             call_token,
             key=hc.key_from_bytes(raw),
@@ -420,3 +418,34 @@ async def test_cap_route_makes_no_frappe_call(
         )
         assert result == (200, None)
         assert len(site.requests) == before
+
+
+async def test_p_c_a_shutdown_during_the_timer_advance_refuses_a_skewed_queued_token() -> None:
+    """The shutdown lands while the queued step waits in the timer advance. A token whose iat is
+    ahead of the clock by skew (within the leeway) is not yet revoked by the shutdown's second, so
+    only the check after the advance refuses it."""
+    call = await _transferred_call()
+    token = call.token(epoch=call.epoch(), iat=WALL + 3)
+    advanced: list[int] = []
+
+    async def advance_then_shut(now_ms: int) -> None:
+        advanced.append(now_ms)
+        await call.sup.aclose()  # the shutdown lands during the advance
+
+    with mock.patch.object(call.sup, "_advance_timers", advance_then_shut):
+        result = await call.cap(token)
+    assert advanced  # the advance ran while the step held the lock
+    assert result == (409, "call_ended")
+    assert "start" not in call.ports.log
+    assert call.sup.machine.state == cc.STATE_TRANSFERRED
+
+
+async def test_p_d_a_closed_call_never_starts_a_recovery_session() -> None:
+    """The guard before ai.session_start: a closed call starts no session (the mutation `if True`
+    makes this fail: the start and the grant revocation are then recorded)."""
+    call = await _transferred_call()
+    await call.sup.aclose()
+    await call.sup._run_effect("ai.session_start")
+    await settle()
+    assert "start" not in call.ports.log
+    assert "revoke" not in call.ports.log

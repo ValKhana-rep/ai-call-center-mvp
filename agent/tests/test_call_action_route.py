@@ -889,10 +889,6 @@ def test_p6_the_key_file_is_refused_when_group_or_other_can_read_it(
         assert str(path) not in caplog.text
 
 
-ADMISSION_TEXT_FORMS = ("text", "decoded", "zero-padded")
-LIVEKIT_FORMS = ("text", "decoded")
-
-
 def _capability_file(form: str, adm_raw: bytes, adm_text: str, lk_text: str) -> bytes:
     """The capability key file as its raw bytes, in each form a secret may take."""
     lk_raw = base64.urlsafe_b64decode(lk_text + "=" * (-len(lk_text) % 4))
@@ -918,7 +914,7 @@ def _capability_file(form: str, adm_raw: bytes, adm_text: str, lk_text: str) -> 
 def test_b3_a_key_file_in_any_form_of_either_secret_is_refused(tmp_path: Any, form: str) -> None:
     adm_raw = _random_bytes(32)
     adm_text = _b64url(adm_raw)
-    lk_text = secrets.token_urlsafe(32)
+    lk_text = _b64url(_random_bytes(32))  # edge-safe: see _random_bytes
     path = tmp_path / "call-action.key"
     path.write_bytes(_capability_file(form, adm_raw, adm_text, lk_text))
     path.chmod(0o600)
@@ -963,7 +959,7 @@ def test_b3_a_secret_that_is_not_set_is_not_compared(
 ) -> None:
     adm_raw = _random_bytes(32)
     adm_text = _b64url(adm_raw)
-    lk_text = secrets.token_urlsafe(32)
+    lk_text = _b64url(_random_bytes(32))  # edge-safe: see _random_bytes
     path = tmp_path / "call-action.key"
     path.write_bytes(_capability_file(file_form, adm_raw, adm_text, lk_text))
     path.chmod(0o600)
@@ -973,3 +969,70 @@ def test_b3_a_secret_that_is_not_set_is_not_compared(
     else:
         env["LIVEKIT_API_SECRET"] = lk_text
     assert (hc.load_call_action_key(env) is None) is refused
+
+
+# --- P-A, P-E: the key draws are edge-safe; padded and unpadded secrets are the same key ----------
+
+
+def test_p_a_2000_draws_of_the_b3_key_forms_through_the_real_loader(tmp_path: Any) -> None:
+    """Every LiveKit secret, given as its decoded bytes in the key file, is refused; every unrelated
+    key is accepted. 2000 draws, through the real loader; none is refused for its own whitespace."""
+    path = tmp_path / "call-action.key"
+    for _ in range(2000):
+        raw = _random_bytes(32)
+        lk_text = _b64url(raw)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        assert (
+            hc.load_call_action_key(
+                {"ACC_CALL_ACTION_KEY_FILE": str(path), "LIVEKIT_API_SECRET": lk_text}
+            )
+            is None
+        )
+        path.write_bytes(_random_bytes(32))
+        assert (
+            hc.load_call_action_key(
+                {"ACC_CALL_ACTION_KEY_FILE": str(path), "LIVEKIT_API_SECRET": lk_text}
+            )
+            is not None
+        )
+
+
+@pytest.mark.parametrize("secret_name", ["ACC_CALL_ADMISSION_KEY", "LIVEKIT_API_SECRET"])
+@pytest.mark.parametrize("env_padded", [True, False])
+@pytest.mark.parametrize("file_form", ["decoded", "padded-text", "unpadded-text"])
+def test_p_e_a_secret_with_or_without_base64url_padding_is_the_same_key(
+    tmp_path: Any, secret_name: str, env_padded: bool, file_form: str
+) -> None:
+    raw = _random_bytes(32)
+    text = _b64url(raw)
+    padded = text + "=" * (-len(text) % 4)
+    file_bytes = {
+        "decoded": raw,
+        "padded-text": padded.encode(),
+        "unpadded-text": text.encode(),
+    }[file_form]
+    path = tmp_path / "call-action.key"
+    path.write_bytes(file_bytes)
+    path.chmod(0o600)
+    env = {"ACC_CALL_ACTION_KEY_FILE": str(path), secret_name: padded if env_padded else text}
+    assert hc.load_call_action_key(env) is None
+
+
+@pytest.mark.parametrize("env_padded", [True, False])
+def test_p_e_a_really_different_key_is_still_accepted_with_a_padded_secret(
+    tmp_path: Any, env_padded: bool
+) -> None:
+    raw = _random_bytes(32)
+    text = _b64url(raw)
+    other = _random_bytes(32)
+    other_text = _b64url(other)
+    padded = text + "=" * (-len(text) % 4)
+    path = tmp_path / "call-action.key"
+    path.write_bytes(other_text.encode() if env_padded else other)
+    path.chmod(0o600)
+    env = {
+        "ACC_CALL_ACTION_KEY_FILE": str(path),
+        "LIVEKIT_API_SECRET": padded if env_padded else text,
+    }
+    assert hc.load_call_action_key(env) is not None

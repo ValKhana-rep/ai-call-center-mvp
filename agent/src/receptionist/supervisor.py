@@ -912,6 +912,8 @@ class CallSupervisor:
             if self._closed:  # shut down while this input waited: E02, and nothing else runs
                 return ARRIVAL_REPLY["call_ended"]
             await self._advance_timers(self._ports.now_ms())
+            if self._closed:  # a shutdown landed during the advance: checked again, after it
+                return ARRIVAL_REPLY["call_ended"]
             tag, epoch = "current", claims.epoch
             try:
                 hc.consume(

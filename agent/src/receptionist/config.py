@@ -521,15 +521,26 @@ def effective_hmac_key(key: bytes) -> bytes:
     return _hmac_effective_key(key)
 
 
+def secret_forms(text: str) -> tuple[bytes, ...]:
+    """Every byte string a secret may sign with: its text, with and without base64url padding, and
+    its decoded bytes (the padding is not significant, so both texts name the same secret)."""
+    bare = text.rstrip("=")
+    padded = bare + "=" * (-len(bare) % 4)
+    forms: list[bytes] = [text.encode("utf-8"), bare.encode("utf-8"), padded.encode("utf-8")]
+    with contextlib.suppress(ValueError):
+        forms.append(admission_key_bytes(bare, minimum=1))
+    return tuple(dict.fromkeys(forms))
+
+
 def call_action_forbidden_forms(env: Mapping[str, str]) -> tuple[bytes, ...]:
-    """Every byte string the admission key and the LiveKit secret may sign with (their text and,
-    when it decodes, their base64url-decoded form). A secret that is not set adds nothing. The
-    capability key must not be the same HMAC key as any of them (hold-capability.md section 3)."""
+    """Every byte string the admission key and the LiveKit secret may sign with (see
+    :func:`secret_forms`). A secret that is not set adds nothing. The capability key must not be
+    the same HMAC key as any of them (hold-capability.md section 3)."""
     forms: list[bytes] = []
     for name in ("ACC_CALL_ADMISSION_KEY", "LIVEKIT_API_SECRET"):
         text = env.get(name, "").strip()
         if text:
-            forms.extend(_livekit_signing_keys(text))
+            forms.extend(secret_forms(text))
     return tuple(forms)
 
 
