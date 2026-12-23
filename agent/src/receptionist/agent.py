@@ -1155,6 +1155,12 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     ctx.room.on("participant_connected", on_participant_connected)
     ctx.room.on("participant_disconnected", on_participant_disconnected)
+
+    # The SDK has tried to reconnect before it sends this, and it ends the job in any case.
+    def on_room_disconnected(*_reason: Any) -> None:
+        spawn_tracked(tasks, supervisor.room_lost())
+
+    ctx.room.on("disconnected", on_room_disconnected)
     # A participant who joined before the agent fires no event: route each as a join.
     for participant in list(ctx.room.remote_participants.values()):
         on_participant_connected(participant)

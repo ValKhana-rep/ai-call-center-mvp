@@ -1416,6 +1416,8 @@ class CallShutdown:
         self.closing = True
         await self._step("silence", self._silence.aclose())
         await self._step("supervisor", self._supervisor.aclose())
+        if self._ports is not None:  # nobody stays in the room; a no-op once it is deleted
+            await self._step("room", self._ports.delete_room())
         # S1-8w: one attempt at the transcript, only while pending and inside the retry window.
         await self._step("transcript", self._transcript.store_at_shutdown())
         await self._step(

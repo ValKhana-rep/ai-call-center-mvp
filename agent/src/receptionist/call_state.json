@@ -2174,6 +2174,87 @@
       ]
     },
     {
+      "id": "T07",
+      "from": [
+        "connecting"
+      ],
+      "event": "room.lost",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "provider_error",
+      "end_reason": "provider_error",
+      "end_by": "system",
+      "never_connected": true,
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "lk.delete_room",
+        "ai.session_close",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
+      ],
+      "audit": [
+        "room.lost",
+        "call.ended"
+      ]
+    },
+    {
+      "id": "C17",
+      "from": "*",
+      "event": "room.lost",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "provider_error",
+      "end_reason": "provider_error",
+      "end_by": "system",
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "lk.delete_room",
+        "ai.session_close",
+        "frappe.mark_unanswered_if_pending",
+        "frappe.call_live_clear",
+        "frappe.call_log_end",
+        "frappe.store_transcript",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
+      ],
+      "audit": [
+        "room.lost",
+        "call.ended"
+      ]
+    },
+    {
       "id": "E01",
       "from": [
         "ended"
@@ -8334,6 +8415,238 @@
           "event": "finalization.done",
           "expect": {
             "rule": "E07"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V58",
+      "title": "Room lost while connecting: ends as never connected, the room is deleted (T07)",
+      "steps": [
+        {
+          "at": 5000,
+          "event": "room.lost",
+          "expect": {
+            "rule": "T07",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "lk.delete_room",
+              "ai.session_close",
+              "frappe.end_session_if_started"
+            ],
+            "audit": [
+              "room.lost",
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V59",
+      "title": "Room lost in ai_active: the call ends at once; a second room.lost in ended changes nothing (C17, E05)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 5000,
+          "event": "room.lost",
+          "expect": {
+            "rule": "C17",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "lk.delete_room",
+              "ai.session_close",
+              "frappe.mark_unanswered_if_pending",
+              "frappe.call_live_clear",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "room.lost",
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 7000
+            }
+          }
+        },
+        {
+          "at": 5500,
+          "event": "room.lost",
+          "expect": {
+            "rule": "E05",
+            "state": "ended",
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 7000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 8000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V60",
+      "title": "Room lost during a staff call: the call ends, nobody is left in the room (C17)",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 2,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting"
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred"
+          }
+        },
+        {
+          "at": 30000,
+          "event": "room.lost",
+          "expect": {
+            "rule": "C17",
+            "state": "ended",
+            "floor": "none",
+            "end_reason": "provider_error",
+            "notice": "provider_error",
+            "effects": [
+              "worker.refuse_admissions",
+              "lk.delete_room",
+              "ai.session_close",
+              "frappe.mark_unanswered_if_pending",
+              "frappe.call_live_clear",
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ],
+            "audit": [
+              "room.lost",
+              "call.ended"
+            ],
+            "timers_armed": {
+              "end_flush": 32000
+            }
+          }
+        },
+        {
+          "at": 32000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01"
+          }
+        },
+        {
+          "at": 33000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ]
           }
         }
       ]

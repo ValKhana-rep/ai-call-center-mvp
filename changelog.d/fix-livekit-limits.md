@@ -8,3 +8,5 @@
   a failed admission). The worker also revokes and removes, because a request that timed out may
   have worked.
 - A late retry never removes or grants after a newer step for the same person.
+- A worker that loses its room now ends the call at once (`room.lost`, reason `provider_error`),
+  also during a staff call, and deletes the room, so the guest is not left alone in it.
