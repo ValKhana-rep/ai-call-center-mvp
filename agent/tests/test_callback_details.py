@@ -521,3 +521,15 @@ def test_a_correction_keeps_the_old_value_for_the_mask() -> None:
     names, numbers = c.masking_values()
     assert [v.reveal() for v in names] == [NAME, "Ada Lovelace"]
     assert [v.reveal() for v in numbers] == [NUMBER_STORED]
+
+
+def test_asdict_over_a_holder_of_a_value_shows_no_value() -> None:
+    @dataclasses.dataclass
+    class Holder:
+        name: Secret
+
+    holder = Holder(name=Secret(NAME))
+    assert "Grace" not in repr(holder)
+    with pytest.raises(TypeError) as caught:
+        dataclasses.asdict(holder)
+    assert NAME not in str(caught.value) and "Grace" not in repr(caught.value)
