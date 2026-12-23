@@ -13,6 +13,8 @@ order; once the plan is empty the answer is ``commit``. The entries:
   403 ``policy_refused``.
 - ``commit_then_timeout``: the save is stored, then the transport times out (a lost answer).
 - ``timeout_before``: the transport times out; nothing is stored.
+- ``hold_timeout``: waits for :attr:`CallbackSite.release`, then the transport times out (a
+  request that is on its way when a stop lands). Stage 2d.
 - ``hold``: waits until :attr:`CallbackSite.release` is set, then commits (stop and cancel tests).
 - ``in_progress``: 409 ``operation_in_progress`` (retryable); nothing stored.
 - ``refuse``: 403 ``policy_refused``. ``invalid``: 400 ``invalid_request``. ``conflict``: 409
@@ -105,6 +107,9 @@ class CallbackSite:
             return _envelope(403, "rejected", "policy_refused")  # the receptionist is refused
         if behaviour == "timeout_before":
             raise httpx2.ReadTimeout("fake timeout before the server acted")
+        if behaviour == "hold_timeout":
+            await self.release.wait()
+            raise httpx2.ReadTimeout("fake timeout after a held attempt")
         if behaviour == "hold":
             await self.release.wait()
             behaviour = "commit"
@@ -142,6 +147,11 @@ class CallbackSite:
         behaviour = self.escalate_plan.pop(0) if self.escalate_plan else "commit"
         if principal != RECEPTIONIST_PRINCIPAL:
             return _envelope(403, "rejected", "policy_refused")
+        if behaviour == "timeout_before":
+            raise httpx2.ReadTimeout("fake timeout before the server acted")
+        if behaviour == "hold_timeout":
+            await self.release.wait()
+            raise httpx2.ReadTimeout("fake timeout after a held attempt")
         if behaviour == "hold":
             await self.release.wait()
             behaviour = "commit"

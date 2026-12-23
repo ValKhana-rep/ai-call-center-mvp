@@ -88,6 +88,7 @@ def make(
         ledger=KeyLedger(),
         ticket_id=TICKET,
         window=window,
+        say=lambda _text: None,  # stage 2d: a window needs a synchronous say
         may_collect=lambda: not verified,
         budget_s=budget_s,
         message_budget_s=message_budget_s,
@@ -375,7 +376,11 @@ async def test_two_confirms_and_a_propose_during_a_send_send_one_request_only() 
     during = parsed(await tools.propose_callback_details("Ada Lovelace", None))
     assert second["status"] == "refused" and during["status"] == "refused"
     site.release.set()
-    assert parsed(await first) == {"status": "saved", "instruction": cd.LINE_5}
+    # stage 2d, polish 9: a value said during the save is a correction, so line 9 comes with the
+    # saved result (line 5 alone would hide it); still one request only
+    saved = parsed(await first)
+    assert saved["status"] == "saved"
+    assert cd.LINE_5 in saved["instruction"] and cd.LINE_9 in saved["instruction"]
     attempts = site.methods(TRUSTED_PRINCIPAL, SET_METHOD)
     assert len(attempts) == 1
 
