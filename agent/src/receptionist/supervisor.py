@@ -556,10 +556,18 @@ class CallSupervisor:
             except Exception as exc:
                 logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
                 self._ports.audit("effect.failed")
-        if self._closed:
+        if self._closed or self._machine.ended:
             return
+        # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
+        # later stamp would move the machine past a timer that fell due meanwhile, which is then
+        # refused and dropped. It stays armed and runs right after this step.
         await self._dispatch(
-            self._event(cc.EVENT_STAFF_DISCONNECTED, sid=sid, reason=cc.REASON_CLIENT_INITIATED)
+            Event(
+                cc.EVENT_STAFF_DISCONNECTED,
+                at_ms=self._machine.ctx.now,
+                sid=sid,
+                reason=cc.REASON_CLIENT_INITIATED,
+            )
         )
 
     def _notify_transition(self, event: Event, result: Transition) -> None:

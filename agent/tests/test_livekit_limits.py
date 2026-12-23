@@ -4,9 +4,7 @@ socket that accepts and never answers, answers late, or fails once."""
 from __future__ import annotations
 
 import asyncio
-import socket
 import time
-from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,39 +18,10 @@ from receptionist.call_state import CallStateSettings
 from receptionist.floor import permission_for
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.supervisor import CallSupervisor
+from tests.grant_support import GUEST, SHORT, STAFF, server, short_limits
 from tests.livekit_socket import SocketRoom, SocketServer
 
-STAFF = "staff-1"
-GUEST = "guest-1"
-SHORT = 0.3
-_CONNECT = socket.socket.connect  # before the network guard patches it
-
-
-@pytest.fixture
-def short_limits(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in (
-        "REVOKE_LIMIT_S",
-        "GRANT_LIMIT_S",
-        "REMOVE_LIMIT_S",
-        "METADATA_LIMIT_S",
-        "UNPUBLISH_LIMIT_S",
-        "DELETE_LIMIT_S",
-    ):
-        monkeypatch.setattr(room_adapter, name, SHORT)
-
-
-@pytest.fixture
-async def server(monkeypatch: pytest.MonkeyPatch, _no_network: None) -> AsyncIterator[SocketServer]:
-    """The guard stays for every address but this test's own server on the loopback."""
-    async with SocketServer() as running:
-        guarded = socket.socket.connect
-
-        def connect(self: socket.socket, address: Any) -> None:
-            own = address == ("127.0.0.1", running.port)
-            (_CONNECT if own else guarded)(self, address)
-
-        monkeypatch.setattr(socket.socket, "connect", connect)
-        yield running
+__all__ = ["server", "short_limits"]
 
 
 async def _no_session() -> Any:
