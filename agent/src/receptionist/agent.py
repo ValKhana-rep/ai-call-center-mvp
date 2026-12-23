@@ -59,6 +59,7 @@ from receptionist.call_wiring import (
     build_effects,
     build_first_seed,
     close_wiring,
+    first_session_lost,
     make_callback_promise,
     route_joined,
     route_left,
@@ -1146,16 +1147,20 @@ async def receptionist_session(ctx: JobContext) -> None:
     for participant in list(ctx.room.remote_participants.values()):
         on_participant_connected(participant)
 
+    started = False
     try:
         first = await factory.start(build_first_seed(recovery.wren_block))
     except Exception as exc:
         logger.warning("ai session could not be started (%s)", type(exc).__name__)
-        await supervisor.submit(supervisor.event(cc.EVENT_SESSION_FAILED))
+        # T03 while connecting; with the caller already connected, row C15 (S1-4c F1).
+        trigger.request_session_failed(first_session_lost(supervisor))
     else:
+        started = True
         bind_guard(first)
         supervisor.attach_ai_session(first)
 
-    if first_agents:
+    # A call whose first start failed is ending: nothing is registered for it.
+    if started and first_agents:
         channel = first_agents[0].caller_channel(lambda: binding.guest_identity, notify=notify)
         if channel is not None:
             channel.register(ctx.room.local_participant)
@@ -1164,7 +1169,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     # listener and nothing below runs. The runtime validates a staff member's grant, admits only
     # that identity (through the supervisor) and completes the handoff once that human's audio is
     # live (docs/12 section 1.10).
-    if settings.handoff is not None and runtime.state == "active":
+    if started and settings.handoff is not None and runtime.state == "active":
 
         async def remove_participant(identity: str) -> None:
             await ports.remove_participant(identity, 0)

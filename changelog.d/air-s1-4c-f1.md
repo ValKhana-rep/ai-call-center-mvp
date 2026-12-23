@@ -23,6 +23,8 @@
 - A model session start that raises after the SDK began is cleaned up by the worker (the SDK
   closes nothing then), its usage is missing and charged once, and a retry starts only when it is
   silenced or gone (L-73).
+- A first session start that raises ends the call also when the caller is already connected
+  (`provider_error`); before, the caller heard silence until the call limit.
 - A charge past the ceiling during the staff part silences the AI sessions at once.
 - While staff have the call, no stop of an AI session ends it (spend ceiling, turn limit, missing
   usage, context breach): the AI is silenced at once and the stop is remembered. It ends the call

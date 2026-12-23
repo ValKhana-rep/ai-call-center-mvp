@@ -414,6 +414,17 @@ def provider_error_ends_call(state: str, current: object | None, closed: object)
     )
 
 
+def first_session_lost(supervisor: Any) -> Callable[[], bool]:
+    """The ``lost_when`` of a FIRST session start that raised (S1-4c F1): no session was ever
+    adopted, so it holds while none is attached and the state has row C15. Once any session is
+    attached it is false: that one is not the failed start's."""
+
+    def lost() -> bool:
+        return supervisor.ai_session is None and supervisor.machine.state in SESSION_LOST_STATES
+
+    return lost
+
+
 class CallEndTrigger:
     """Ends the call from the worker's side: the spend guard's stop (``spend.stop``) and a voice
     provider error with an open AI session (``session.lost``). Each goes to the state machine, which

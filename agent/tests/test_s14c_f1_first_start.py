@@ -9,7 +9,7 @@ the failed start is held in ``RoomIO.aclose`` for the cases that need something 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -20,6 +20,7 @@ from livekit.agents.voice.room_io import RoomIO
 
 from receptionist import agent, call_wiring
 from receptionist.call_wiring import first_session_lost
+from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.supervisor import CallSupervisor
 from tests.test_entrypoint_wiring import CALL_KEY, _Binder, _binding
 from tests.test_s14c_f1_round4 import _until
@@ -67,7 +68,7 @@ class _Room(Room):
     def __init__(self, present: bool) -> None:
         super().__init__()
         self.local_participant.track_publications = {}
-        self.guest = self.remote_participants.pop("guest-test")
+        self.guest = self.remote_participants.popitem()[1]
         self.guest.identity = self.guest.name = GUEST
         if present:
             self.remote_participants[GUEST] = self.guest
@@ -187,6 +188,15 @@ class Entry:
             await real_close(room_io)
 
         monkeypatch.setattr(RoomIO, "aclose", held_close)
+        # The adapter's clock is replaced, as in the stop lane: the state machine starts at 0 ms,
+        # and LiveKitSupervisorPorts.now_ms gives the host's monotonic time, so the connect timer
+        # would be due at the first input. That is not this change's subject.
+        began = time.monotonic()
+        monkeypatch.setattr(
+            LiveKitSupervisorPorts,
+            "now_ms",
+            lambda _ports: 1_000 + int((time.monotonic() - began) * 1000),
+        )
         for name, value in {
             "install_log_redaction": lambda: None,
             "keep_rpc_untraced": lambda room: None,

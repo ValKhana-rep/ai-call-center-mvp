@@ -671,7 +671,8 @@ class CallSupervisor:
         except Exception as exc:
             logger.warning("recovery session did not start (%s)", type(exc).__name__)
             self._ports.audit("recovery.start_failed")
-            # A publish that was in flight may have left a track behind.
+            # Takes down a track already on the room. A publish still in flight when the start
+            # raised can appear later, silent, and stay until the job ends (L-73).
             if self._ai is None and seq == self._recovery_seq:
                 try:
                     await self._ports.unpublish_ai_audio()
