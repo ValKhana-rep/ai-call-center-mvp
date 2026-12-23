@@ -38,7 +38,7 @@ FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
-# The pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
+# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
 # activity: a speech that does not stop on interruption is cancelled by the SDK after
 # INTERRUPTION_TIMEOUT (speech_handle.py, 5.0 s). Only then does it wait for the last user
 # transcript (session_close_transcript_timeout, 2.0 s, not overridden here), and it closes the
@@ -53,7 +53,7 @@ CLOCK_MAX_MS = 3_600_000
 # Not a live measurement.
 AI_SILENCE_AFTER_MS = 3_000
 AI_CLOSE_LIMIT_MS = 8_000
-# The staff's part of a call: a charge past the spend ceiling never ends it (S1-4c F1, round 4).
+# The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
 _START_SEQ: ContextVar[int] = ContextVar("acc_recovery_start_seq")
@@ -240,12 +240,12 @@ class CallSupervisor:
         )
 
     def may_stop_for_charge(self) -> bool:
-        """Whether a charge past the spend ceiling may end the call now: never a staff call."""
-        return (
-            not self._closed
-            and not self._machine.ended
-            and self._machine.state not in STAFF_CALL_STATES
-        )
+        """Whether a charge past the spend ceiling may end the call: not once it has ended."""
+        return not self._closed and not self._machine.ended
+
+    def staff_has_call(self) -> bool:
+        """Whether staff have the call: no stop of an AI session ends it then (the spend guard)."""
+        return self._machine.state in STAFF_CALL_STATES
 
     def _admitted_identity(self) -> str | None:
         """The staff identity the handoff returned for the current escalation, or None."""
@@ -686,7 +686,11 @@ class CallSupervisor:
 
     async def _start_skipped(self) -> None:
         """No session for this start. A standing block on a wanted start fails the recovery (the
-        retries, then the call's end); otherwise what made it unwanted ends or moves the call."""
+        retries, then the call's end); otherwise what made it unwanted ends or moves the call. A
+        stop remembered from the staff's part comes first: it ends the call here."""
+        if self.start_current() and self._spend_blocked is not None and self._spend_blocked():
+            self._ports.audit("recovery.start_skipped")
+            return
         if self._blocked and self.start_current():
             self._ports.audit("recovery.refused_unsilenced")
             await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))

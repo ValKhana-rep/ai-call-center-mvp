@@ -16,10 +16,13 @@
   raises is not a finished close: the session is silenced and its usage is missing for good. No
   second AI session starts while an old one could still speak.
 - A recovery session does not start, and is never adopted, once the call has ended or is stopping.
-  A start that was running then is silenced, closed and charged (L-71).
-- A worst-case charge past the spend ceiling stops the call when another AI session is open; it
-  never ends a staff call. No new session starts once the ceiling rule holds; the call then ends
-  through `spend.stop`.
+  A start that was running then is silenced and closed, and its usage is measured or charged
+  (L-71).
+- A worst-case charge past the spend ceiling stops the call when another AI session is open. No
+  new session starts once the ceiling rule holds; the call then ends through `spend.stop`.
+- While staff have the call, no stop of an AI session ends it (spend ceiling, turn limit, missing
+  usage, context breach): the AI is silenced at once and the stop is remembered. It ends the call
+  when the call would go back to an AI. The duration limit still ends a staff call (L-72).
 - A keyed final write (reset, unanswered mark, re-notify) is sent once per check: the client's own
   transport retry can no longer send after the finalize window or after the escalation closed.
 - Contract `acc-receptionist/1`: rows T06, C15 and C16 and vectors V42-V57 (86 rows, 57 vectors).

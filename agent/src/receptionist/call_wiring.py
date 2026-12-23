@@ -482,11 +482,31 @@ class CallEndTrigger:
         the caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always
         applies."""
         sup = self._supervisor()
+        held_back: list[bool] = []
         if name == cc.EVENT_SPEND_STOP:
             self._spend_requested = True
+            if when is not None:
+                when = self._held_back_when(when, held_back)
         else:
             self._lost_pending += 1
-        spawn_tracked(self._tasks, self._run(sup, name, when))
+        spawn_tracked(self._tasks, self._run(sup, name, when, held_back))
+
+    def _held_back_when(
+        self, applies: Callable[[], bool], held_back: list[bool]
+    ) -> Callable[[], bool]:
+        """A spend stop's ``when``: when it says no (staff have the call) the stop is held back, so
+        the call is no longer stopping. Done here, under the lock, before the next input."""
+
+        def when() -> bool:
+            if applies():
+                return True
+            if not held_back:
+                held_back.append(True)
+                self._spend_requested = False
+                self._audit("end.held_back")
+            return False
+
+        return when
 
     def request_session_failed(self, lost_when: Callable[[], bool]) -> None:
         """A model session failed (``session.failed``). It is T03 while the call is connecting.
@@ -511,7 +531,13 @@ class CallEndTrigger:
         self._lost_pending += 1
         await self._run(sup, cc.EVENT_SESSION_LOST, lost_when)
 
-    async def _run(self, sup: Any, name: str, when: Callable[[], bool] | None) -> None:
+    async def _run(
+        self,
+        sup: Any,
+        name: str,
+        when: Callable[[], bool] | None,
+        held_back: list[bool] | None = None,
+    ) -> None:
         submit = asyncio.ensure_future(sup.submit(sup.event(name), when=when or _always))
         # Waits at most the backstop window; it never cancels the submit (a running event finishes).
         await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
@@ -519,7 +545,9 @@ class CallEndTrigger:
             # Review round 2, P1: the window passed under a held lock. A provider error is checked
             # again first: when the staff have taken the call meanwhile, nothing is shut down (the
             # queued submit re-checks inside the lock and drops it too).
-            if name != cc.EVENT_SPEND_STOP and when is not None and not when():
+            if when is not None and not when():
+                if name == cc.EVENT_SPEND_STOP:
+                    return  # held back: no backstop
                 self._audit("end.ignored")
                 self._decided(name, applied=False)
                 return
@@ -527,6 +555,8 @@ class CallEndTrigger:
             self._decided(name, applied=False)
             self._backstop(sup)
             return
+        if held_back:
+            return  # held back: the start gate ends the call later
         if submit.cancelled() or submit.exception() is not None:
             logger.warning("call end not submitted")
             self._audit("end.submit_failed")

@@ -871,7 +871,10 @@ async def receptionist_session(ctx: JobContext) -> None:
         guard = CallSpendGuard(
             spend,
             ctx.room.name,
-            end_call=lambda _reason: trigger.request(cc.EVENT_SPEND_STOP),
+            end_call=lambda _reason: trigger.request(
+                cc.EVENT_SPEND_STOP, when=guard.stop_applies if guard is not None else None
+            ),
+            staff_call=lambda: supervisor_ref.staff_has_call(),
             charge_stops=lambda: supervisor_ref.may_stop_for_charge(),
         )
     usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
