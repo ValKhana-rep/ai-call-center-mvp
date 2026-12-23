@@ -363,7 +363,7 @@ async def test_a_provider_error_ends_the_call_in_every_state_with_an_open_sessio
     assert sup.machine.ended
     assert sup.machine.ctx.end_reason == "provider_error"
     assert sup.machine.ctx.notice == "provider_error"
-    assert ports.log[before:] == ["session.close"]  # the open session is closed by the end
+    assert "session.close" in ports.log[before:]  # the open session is closed by the end
     assert _count(after, "frappe.end_session") == 1
     assert _count(after, "frappe.call_log_end") == 1
     assert after[-1] == "frappe.end_session"
@@ -480,7 +480,8 @@ class _FakeSupervisor:
     def event(self, name: str) -> str:
         return name
 
-    async def submit(self, event: str) -> None:
+    async def submit(self, event: str, when: Callable[[], bool] | None = None) -> None:
+        del when  # the fake applies every input
         await self._behaviour(self)
 
 

@@ -861,8 +861,9 @@ async def receptionist_session(ctx: JobContext) -> None:
     # The worker's own cost guard (S2-7): one per logical call, so the cumulative cost, the ceiling
     # and the max-duration timer cover every model session the supervisor starts. It is attached
     # to each session before that session starts (attach_meters) and bound to each session's
-    # realtime model after it starts (bind_guard). It ends the call through ctx.shutdown; the
-    # usage ledger closes it once, after the last session is closed, before the final usage line.
+    # realtime model after it starts (bind_guard). Its stop is the spend.stop input of the state
+    # machine (S1-4c F1); ctx.shutdown is only the backstop. The usage ledger closes the guard once,
+    # after the last session is closed, before the final usage line.
     guard: CallSpendGuard | None = None
     if spend is not None:
         # S1-4c F1: a stop is the spend.stop input (T06 / C16, end reason max_duration, no goodbye);
@@ -970,21 +971,28 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
 
     def close_handler(event: CloseEvent, session: Any) -> None:
-        closing(event)
-        silence.stop()  # the session that was holding is closing
+        # A late close of an OLD session must not record its reason over the newer session's, nor
+        # stop the silence keepalive of the held session (S1-4c F1, review polish 6). Only the
+        # current session's close, or a close with no current session (the worker's own), counts.
+        current = supervisor_ref.ai_session
+        if current is None or agent_session_of(current) is session:
+            closing(event)
+            silence.stop()  # the session that was holding is closing
         if not log_voice_error(voice, event):
             return
+
+        def provider_error_applies() -> bool:
+            return provider_error_ends_call(
+                supervisor_ref.machine.state, supervisor_ref.ai_session, session
+            )
+
         if supervisor_ref.machine.state == cc.STATE_CONNECTING:
-            failed = supervisor_ref.event(cc.EVENT_SESSION_FAILED)
-            spawn_tracked(tasks, supervisor_ref.submit(failed))
+            trigger.request_session_failed(provider_error_applies)  # T03, or the same error later
             return
         # S1-4c F1 (row C15): only the call's CURRENT session, closed by the provider and not by the
-        # worker, ends the call. A late error of an old session, or of our own close, changes
-        # nothing.
-        if provider_error_ends_call(
-            supervisor_ref.machine.state, supervisor_ref.ai_session, session
-        ):
-            trigger.request(cc.EVENT_SESSION_LOST)
+        # worker, ends the call. The check is repeated inside the supervisor's lock (trigger).
+        if provider_error_applies():
+            trigger.request(cc.EVENT_SESSION_LOST, when=provider_error_applies)
         else:
             _audit_line("session.late_error_ignored")
 

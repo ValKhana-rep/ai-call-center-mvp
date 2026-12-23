@@ -136,6 +136,7 @@ async def test_a_provider_error_ends_the_call_once_in_every_open_session_state(s
     sup = _supervisor(ports)
     model = Model(LogSession(ports.log))
     await reach(sup, ports, state, model)
+    model = Model(LogSession(ports.log))  # the open session of the state (the transfer closed one)
     sup.attach_ai_session(model)  # type: ignore[arg-type]
     shutdowns: list[str] = []
     trigger = _trigger(sup, shutdowns, [])

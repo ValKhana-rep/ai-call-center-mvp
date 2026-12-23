@@ -416,14 +416,17 @@ def provider_error_ends_call(state: str, current: object | None, closed: object)
 
 class CallEndTrigger:
     """Ends the call from the worker's side: the spend guard's stop (``spend.stop``) and a voice
-    provider error with an open AI session (``session.lost``). The event goes to the state machine,
-    which runs the finalization (the same ``ended`` entry order as every other end). The job's
-    ``ctx.shutdown`` is only the backstop: when the submit raises, or the state is not ``ended``
-    within ``END_BACKSTOP_MS``. The backstop reads the state only, so a finalization that is running
-    (``ended``) is never cut off, and the job is shut down at most once.
+    provider error with an open AI session (``session.lost``). Each goes to the state machine, which
+    runs the finalization (the same ``ended`` entry order as every other end). The job's
+    ``ctx.shutdown`` is only the backstop: a refused stop, a submit that raises, or a submit that is
+    still queued after ``END_BACKSTOP_MS``, and only while the state is not ``ended`` (so a running
+    finalization is never cut off). The job is shut down at most once.
 
-    :attr:`stopping` is set at once, before the submit, so no model turn starts after a stop: the
-    queued status notes and lines check it.
+    The inputs are stamped inside the supervisor's lock (``when``), so a queued input never goes
+    back in time. A provider error is applied only if ``when`` still holds there (its session is the
+    current one and the state has its row); otherwise it is ignored, the pending flag is cleared, and
+    nothing is shut down. :attr:`stopping` is true from the request until its outcome is known, so
+    no model turn starts after a stop, and it stays true once a stop or an error has ended the call.
     """
 
     def __init__(
@@ -440,12 +443,14 @@ class CallEndTrigger:
         self._tasks = tasks
         self._audit = audit
         self._backstop_ms = backstop_ms
-        self._stopping = False
+        self._spend_requested = False
+        self._lost_pending = 0  # provider errors requested and not yet decided
+        self._lost_applied = False  # a provider error ended the call
         self._shut_down = False
 
     @property
     def stopping(self) -> bool:
-        return self._stopping
+        return self._spend_requested or self._lost_pending > 0 or self._lost_applied
 
     def gate_speech(
         self, speak: Callable[[str], Awaitable[None]]
@@ -453,7 +458,7 @@ class CallEndTrigger:
         """A line effect that speaks nothing once the call is stopping (a queued line)."""
 
         async def gated(name: str) -> None:
-            if self._stopping:
+            if self.stopping:
                 self._audit("speech.skipped_after_end")
                 return
             await speak(name)
@@ -464,34 +469,76 @@ class CallEndTrigger:
         """A status note (a generated reply), dropped once the call is stopping."""
 
         def gated(instructions: str) -> None:
-            if self._stopping:
+            if self.stopping:
                 self._audit("speech.skipped_after_end")
                 return
             status(instructions)
 
         return gated
 
-    def request(self, name: str) -> None:
-        """Submit ``name`` (``spend.stop`` or ``session.lost``) without blocking the caller."""
-        self._stopping = True
+    def request(self, name: str, when: Callable[[], bool] | None = None) -> None:
+        """Submit ``name`` (``spend.stop``, or ``session.lost`` with its ``when``) without blocking the
+        caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always applies."""
         sup = self._supervisor()
-        task = asyncio.ensure_future(sup.submit(sup.event(name)))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        spawn_tracked(self._tasks, self._watch(sup, task))
+        if name == cc.EVENT_SPEND_STOP:
+            self._spend_requested = True
+        else:
+            self._lost_pending += 1
+        spawn_tracked(self._tasks, self._run(sup, name, when))
 
-    async def _watch(self, sup: Any, task: asyncio.Task[Any]) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._backstop_ms / 1000
-        await asyncio.wait({task}, timeout=self._backstop_ms / 1000)  # never cancels the submit
-        if task.done() and not task.cancelled() and task.exception() is not None:
-            logger.warning("call end not submitted (%s)", type(task.exception()).__name__)
-            self._audit("end.submit_failed")
+    def request_session_failed(self, lost_when: Callable[[], bool]) -> None:
+        """A model session failed (``session.failed``). It is T03 while the call is connecting. Queued
+        behind the connect, the state has moved on: then the same failure is a provider error of the
+        session, applied only while ``lost_when`` holds (the session is still the current one)."""
+        sup = self._supervisor()
+        spawn_tracked(self._tasks, self._run_failed(sup, lost_when))
+
+    async def _run_failed(self, sup: Any, lost_when: Callable[[], bool]) -> None:
+        submit = asyncio.ensure_future(
+            sup.submit(
+                sup.event(cc.EVENT_SESSION_FAILED),
+                when=lambda: sup.machine.state == cc.STATE_CONNECTING,
+            )
+        )
+        await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
+        if submit.done() and not submit.cancelled() and submit.exception() is None:
+            if submit.result() is not None:
+                return  # applied (T03) or refused by the machine: nothing is left to do here
+        # Dropped (the state moved on) or not decided in time: a provider error, if it still holds.
+        self._lost_pending += 1
+        await self._run(sup, cc.EVENT_SESSION_LOST, lost_when)
+
+    async def _run(self, sup: Any, name: str, when: Callable[[], bool] | None) -> None:
+        submit = asyncio.ensure_future(sup.submit(sup.event(name), when=when or _always))
+        # Waits at most the backstop window; it never cancels the submit (a running event finishes).
+        await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
+        if not submit.done():
+            self._audit("end.backstop_queued")
+            self._decided(name, applied=False)
             self._backstop(sup)
             return
-        while not sup.machine.ended and loop.time() < deadline:
-            await asyncio.sleep(_END_POLL_S)
-        self._backstop(sup)
+        if submit.cancelled() or submit.exception() is not None:
+            logger.warning("call end not submitted")
+            self._audit("end.submit_failed")
+            self._decided(name, applied=False)
+            self._backstop(sup)
+            return
+        result = submit.result()
+        applied = isinstance(result, Transition) and result.row_id != "Z01"
+        self._decided(name, applied=applied)
+        if applied:
+            return
+        if name == cc.EVENT_SPEND_STOP:
+            self._backstop(sup)  # a refused stop is never lost silently
+        else:
+            self._audit("end.ignored")  # dropped or ignored: the call goes on, nothing is shut down
+
+    def _decided(self, name: str, *, applied: bool) -> None:
+        if name == cc.EVENT_SPEND_STOP:
+            return  # a stop, once requested, keeps the call stopping (its backstop decides the rest)
+        self._lost_pending = max(self._lost_pending - 1, 0)
+        if applied:
+            self._lost_applied = True
 
     def _backstop(self, sup: Any) -> None:
         if sup.machine.ended or self._shut_down:
@@ -499,6 +546,10 @@ class CallEndTrigger:
         self._shut_down = True
         self._audit("end.backstop")
         self._shutdown("call end not reached the state machine")
+
+
+def _always() -> bool:
+    return True
 
 
 @dataclass
