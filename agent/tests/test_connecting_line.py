@@ -33,7 +33,12 @@ from receptionist.agent import Receptionist, receptionist_session
 from receptionist.call_state import CallStateSettings
 from receptionist.call_wiring import EscalationMap, SupervisorEscalationGate
 from receptionist.handoff import ConversationHold
-from receptionist.say_lines import LINE_INSTRUCTIONS, LINE_NO_RECIPIENTS_TWIN, LineSpeaker
+from receptionist.say_lines import (
+    LINE_INSTRUCTIONS,
+    LINE_NO_RECIPIENTS_TWIN,
+    TOOL_LINE_TAIL,
+    LineSpeaker,
+)
 from receptionist.supervisor import CallSupervisor
 from receptionist.tools import HANDOFF_MESSAGES
 from tests.fake_io import FakeAudioOutput
@@ -474,9 +479,12 @@ class ReplyingSession(FakeAgentSession):
         assert event == "speech_created"
         self.listeners.remove(callback)
 
-    def give_result(self) -> None:
-        """The SDK sent the model the result of the escalate call."""
-        self.results.append(SimpleNamespace(type="function_call_output", name="escalate"))
+    def give_result(self, message: str = LINE_INSTRUCTIONS["transition"] + TOOL_LINE_TAIL) -> None:
+        """The SDK handed the plugin the result of an escalate call, by default this one's."""
+        output = json.dumps({"message": message})
+        self.results.append(
+            SimpleNamespace(type="function_call_output", name="escalate", output=output)
+        )
 
     def speech(self, *, asked: bool = False, words: bool = True) -> LineHandle:
         handle = LineHandle(words=words)
@@ -518,6 +526,31 @@ async def test_only_the_first_reply_the_model_starts_is_the_line(
     await finish(line)
     assert harness.submitted == 1
     assert "say.played:transition" in harness.audits
+
+
+async def test_the_result_of_another_escalation_is_not_this_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, session, speaker = replying(monkeypatch)
+    session.give_result()  # an earlier transfer in this call, with the same words
+    await speaker.in_tool(speaker("ai.say:transition"))
+    session.give_result(HANDOFF_MESSAGES["queued"])  # a callback asked for before, handed over now
+    await finish(session.speech())
+    assert harness.submitted == 0 and "say.reply_before_result" in harness.audits
+    session.give_result()
+    await finish(session.speech())
+    assert harness.submitted == 1
+
+
+async def test_a_line_that_cannot_be_followed_is_still_in_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, session, speaker = replying(monkeypatch)
+    del session.current_agent.realtime_llm_session.chat_ctx  # the model session is gone
+    _, text = await speaker.in_tool(speaker("ai.say:transition"))
+    assert text == LINE_INSTRUCTIONS["transition"] + TOOL_LINE_TAIL
+    assert session.listeners == [] and harness.submitted == 0  # the timer starts the hold
+    assert "say.not_followed" in harness.audits
 
 
 @pytest.mark.parametrize("why", ["cut", "another_line", "floor", "stopping", "other_session"])

@@ -110,13 +110,18 @@ def answers_tool_results(session: Any) -> bool:
         return False
 
 
-def escalate_results(session: Any) -> int:
-    """How many ``escalate`` results the session's realtime model has been given. The SDK adds a
-    tool result to that context in the step that sends it, and not before: it waits until no speech
-    is current or queued (livekit-agents 1.8.12, agent_activity.py:5044, update_chat_ctx)."""
+def escalate_results(session: Any, words: str) -> int:
+    """How many ``escalate`` results that carry ``words`` the SDK has handed to the session's model
+    plugin. The result of another escalation (a callback, a message) does not count. The SDK hands
+    a result over when no speech is current or queued (livekit-agents 1.8.12,
+    agent_activity.py:5044, update_chat_ctx); the plugin then queues it for Gemini."""
     items = session.current_agent.realtime_llm_session.chat_ctx.items
     return sum(
-        1 for item in items if item.type == "function_call_output" and item.name == ESCALATE_TOOL
+        1
+        for item in items
+        if item.type == "function_call_output"
+        and item.name == ESCALATE_TOOL
+        and words in item.output
     )
 
 
@@ -220,17 +225,25 @@ class LineSpeaker:
         if handle is not None:
             self._follow(line, handle)  # local audio: it needs neither the model nor the result
             return None
+        words = text + TOOL_LINE_TAIL
         if line == LINE_TRANSITION:
-            self._follow_next_reply(session)
+            self._follow_next_reply(session, words)
         self._audit(f"say.in_tool_result:{line}")
-        return text + TOOL_LINE_TAIL
+        return words
 
-    def _follow_next_reply(self, session: AgentSession[Any]) -> None:
-        """Take the first reply the model starts by itself AFTER it was sent the tool result as the
-        transition line. Armed before the tool returns. A reply that starts earlier (the caller
-        spoke while the tool call was open) is not the line and does not use up the listener; when
-        no later reply starts, the ``transition_line`` timer starts the hold."""
-        given = escalate_results(session)
+    def _follow_next_reply(self, session: AgentSession[Any], words: str) -> None:
+        """Take the first reply the model starts by itself AFTER the SDK handed the tool result with
+        ``words`` to the plugin as the transition line. Armed before the tool returns. A reply that
+        starts earlier (the caller spoke while the tool call was open) is not the line and does not
+        use up the listener; when no later reply starts, the ``transition_line`` timer starts the
+        hold. A reply that arrives between the hand-over and Gemini reading the result is taken as
+        the line (README L-83)."""
+        try:
+            given = escalate_results(session, words)
+        except Exception as exc:  # the escalation is committed: its tool result must not fail
+            logger.warning("line reply not followed (%s)", type(exc).__name__)
+            self._audit("say.not_followed")
+            return
 
         def on_speech(event: SpeechCreatedEvent) -> None:
             if event.user_initiated:
@@ -242,7 +255,7 @@ class LineSpeaker:
             ):
                 self._disarm()  # another session, a hold, an end or a stop: no longer wanted
                 return
-            if escalate_results(session) <= given:
+            if escalate_results(session, words) <= given:
                 self._audit("say.reply_before_result")
                 return
             self._disarm()
