@@ -572,6 +572,20 @@ async def test_a_charge_with_no_session_open_does_not_stop_but_starts_none(sdk: 
     assert call.ends == ["C16"]
 
 
+async def test_a_charge_in_a_recovery_with_no_session_open_waits_for_the_gate(sdk: Sdk) -> None:
+    call = Call(sdk, **_low())
+    call.revoke_gate.clear()
+    await call.reach("ai_recovery")
+    assert call.guard._open == []
+    call.guard.charge_unfinished(object())
+    await settle()
+    assert not call.stops and not call.sup.machine.ended
+    call.revoke_gate.set()
+    await settle()
+    assert len(sdk.started) == 1 and call.stops == ["spend-ceiling"]
+    assert call.ends == ["C16"]
+
+
 async def test_a_charge_below_the_ceiling_leaves_recovery_as_it_was(sdk: Sdk) -> None:
     call = Call(sdk)
     old = await call.reach("staff_admitting")
