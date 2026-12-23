@@ -6,7 +6,11 @@ library (see tests/test_wren_sidecar_deploy.py). Nothing here runs Docker or Com
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -214,7 +218,7 @@ def test_recreate_subsection_holds_the_only_backend_and_frontend_recreates() -> 
     recreated = [m.group(1) for m in RECREATE_RE.finditer(_section_16())]
     services = [tail for tail in recreated if re.search(r"\b(backend|frontend)\b", tail)]
     assert len(services) == 2, services
-    assert re.search(r"^ backend$", services[0]), services[0]
+    assert re.search(r"^ backend\b", services[0]), services[0]
     assert re.search(r"\bfrontend\b", services[1]) and "--wait" in services[1], services[1]
     blocks = _section_16_blocks()
     assert len(RECREATE_RE.findall(blocks[RECREATE_HEADING[4:]])) == 2
@@ -251,3 +255,124 @@ def test_hub_https_has_no_hold_mount_left() -> None:
 def test_hub_https_names_the_shared_handoff_mount() -> None:
     assert re.search(r"^WORKER_HANDOFF_PATH=/acc-worker$", _text(HUB_ENV_EXAMPLE), re.M)
     assert "WORKER_HANDOFF_PATH=/acc-worker" in _text(HUB_RUNBOOK)
+
+
+def _ops_block() -> str:
+    return _section_16_blocks()["Operator order"]
+
+
+def _turning_off_block() -> str:
+    return _section_16_blocks()["Turning off"]
+
+
+def _hdr_block() -> str:
+    """The pasteable header-overlay block, without the list indent and the fences."""
+    lines = _section_16().splitlines()
+    first = next(i for i, line in enumerate(lines) if line.strip().startswith('HDR_OVERLAY="'))
+    body: list[str] = []
+    for line in lines[first:]:
+        if line.strip() == "```":
+            break
+        body.append(line)
+    return "\n".join(line[3:] if line.startswith("   ") else line for line in body) + "\n"
+
+
+def test_both_recreates_pass_hdr_args() -> None:
+    body = _section_16_blocks()[RECREATE_HEADING[4:]]
+    assert '"${HDR_ARGS[@]}" up -d --no-deps --force-recreate backend' in body
+    assert '"${HDR_ARGS[@]}" up -d --no-deps --force-recreate --wait frontend' in body
+
+
+def test_hdr_block_sets_args_or_stops_in_all_three_cases() -> None:
+    # The block is run as written, with `<dc.sh>` replaced by a stub that records its arguments,
+    # HOME and SNAP_DIR in temporary directories, and no Docker. Three cases:
+    # overlay present (-f is passed), neither file (no -f), marker without overlay (stop).
+    block = _hdr_block().replace("<dc.sh>", "$DC_STUB")
+    block = block.replace("docker inspect", "$DC_STUB inspect")
+    assert "$DC_STUB" in block and "<dc.sh>" not in block and "docker " not in block
+    script = block + "\necho STILL_RUNNING\n"
+    bash = shutil.which("bash")
+    assert bash, "bash is needed for the header block test"
+    with tempfile.TemporaryDirectory() as tmp:
+        home, snap = os.path.join(tmp, "home"), os.path.join(tmp, "snap")
+        os.makedirs(os.path.join(home, "acc-hub-https"))
+        os.makedirs(snap)
+        stub = os.path.join(tmp, "dc-stub")
+        log = os.path.join(tmp, "calls.log")
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write('#!/bin/sh\necho "$@" >> "$DC_LOG"\n')
+        os.chmod(stub, 0o700)
+        overlay = os.path.join(home, "acc-hub-https", "compose.nginx-header.yaml")
+        marker = os.path.join(home, "acc-hub-https", "header-overlay.required")
+
+        def run() -> subprocess.CompletedProcess[str]:
+            if os.path.exists(log):
+                os.remove(log)
+            env = {
+                "HOME": home,
+                "SNAP_DIR": snap,
+                "DC_STUB": stub,
+                "DC_LOG": log,
+                "PATH": os.environ["PATH"],
+            }
+            return subprocess.run(  # noqa: S603 - fixed argv; the script is the README block
+                [bash, "-c", script], env=env, capture_output=True, text=True, check=False
+            )
+
+        def calls() -> list[str]:
+            return open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else []
+
+        # Case 1: overlay present: both recreates pass -f with the overlay path.
+        open(overlay, "w", encoding="utf-8").close()
+        result = run()
+        ups = [c for c in calls() if "force-recreate" in c]
+        assert result.returncode == 0 and "STILL_RUNNING" in result.stdout, result.stderr
+        assert len(ups) == 2, ups
+        assert all(c.startswith(f"-f {overlay} up -d") for c in ups), ups
+        assert "backend" in ups[0] and "--wait frontend" in ups[1], ups
+
+        # Case 2: neither file: both recreates run without -f.
+        os.remove(overlay)
+        result = run()
+        ups = [c for c in calls() if "force-recreate" in c]
+        assert result.returncode == 0 and "STILL_RUNNING" in result.stdout, result.stderr
+        assert len(ups) == 2 and all(c.startswith("up -d") for c in ups), ups
+
+        # Case 3: marker without overlay: nothing runs, the message is printed, the shell goes on.
+        open(marker, "w", encoding="utf-8").close()
+        result = run()
+        assert calls() == [], calls()
+        assert "stop:" in result.stderr and "STILL_RUNNING" in result.stdout, result.stderr
+
+
+def test_header_gate_names_the_same_file_as_the_capture() -> None:
+    body = _section_16_blocks()[RECREATE_HEADING[4:]]
+    assert "`NGINX_LIVE_CONF_FILE` in the env file must name the same file as the capture" in body
+    assert '"$SNAP_DIR/nginx-effective.conf"' in body
+    assert '`"proxy_locations"` at least 1' in body
+    assert 'grep -o \'"proxy_locations":[0-9]*' in body
+
+
+def test_mount_diff_sorts_both_sides() -> None:
+    body = _section_16_blocks()[RECREATE_HEADING[4:]]
+    assert 'diff <(sort "$SNAP_DIR/backend-mounts.before") <(docker inspect' in body
+    assert '"$(<dc.sh> ps -q backend)" | sort)' in body
+
+
+def test_step_5_warning_comes_first() -> None:
+    ops = _ops_block()
+    assert "5. **HTTPS mount.** Warning, read first:" in ops
+    assert ops.index("Solve this before you run this step.") < ops.index(
+        "Before adding the mount, check the HTTPS env file"
+    )
+
+
+def test_handoff_is_switched_off_on_rollout_stop_and_on_turning_off() -> None:
+    assert "set `HANDOFF_ENDPOINT_ENABLED` back to `false`" in _ops_block()
+    assert "`HANDOFF_ENDPOINT_ENABLED` to `false`" in _turning_off_block()
+    assert "section 12 keeps the endpoint on only for checks" in _turning_off_block()
+
+
+def test_restored_corrections_stay() -> None:
+    assert "because it does not read this flag" in _turning_off_block()
+    assert "next to its other entries" in _ops_block()

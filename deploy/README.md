@@ -591,23 +591,35 @@ docker run --rm --network none --user 10001:0 --entrypoint test \
 
 Used by operator step 3, Turning off step 3 and New key step 3. Run it only when no call is running. `$SNAP_DIR` is the runbook's snapshot directory; on a host without the HTTPS setup, set it to a new empty directory of mode 700.
 
-1. **Header overlay.** `<dc.sh>` does not add it. If `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, pass it before the subcommand in every call below, as `refresh.sh` does: `HDR_ARGS=(-f "$HOME/acc-hub-https/compose.nginx-header.yaml")`, otherwise `HDR_ARGS=()`. If the file is missing but `$HOME/acc-hub-https/header-overlay.required` exists, stop: the deployment requires it.
-2. **Mounts before.** Save the backend's mount destinations (paths only): `docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)" > "$SNAP_DIR/backend-mounts.before"`
-3. **Order.** `backend` first, then `frontend`. nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated:
-   `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate backend`
-   `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate --wait frontend`
-4. **Checks.**
-   a. The mounts differ from the saved list only by the key path (added in operator step 3, removed in Turning off step 3): `diff "$SNAP_DIR/backend-mounts.before" <(docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)")`
+1. **Header overlay, mounts before, recreate.** `<dc.sh>` does not add the header overlay, so paste this block as one piece. It sets `HDR_ARGS` as `refresh.sh` does, or stops before anything runs. The mount save and both recreates run only if the block succeeded:
+   ```bash
+   HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+   HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
+   if [ -f "$HDR_OVERLAY" ]; then
+     HDR_ARGS=(-f "$HDR_OVERLAY")
+   elif [ -e "$HDR_REQUIRED" ]; then
+     echo "stop: $HDR_OVERLAY is required by this deployment but is missing; nothing was changed" >&2
+     false
+   else
+     HDR_ARGS=()
+   fi &&
+   docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)" > "$SNAP_DIR/backend-mounts.before" &&
+   <dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate backend &&
+   <dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate --wait frontend
+   ```
+   `backend` comes first: nginx resolves `backend` only when it starts, so the Desk answers 502 until `frontend` is recreated. The mount list is saved before the recreate, so the checks below can compare it.
+2. **Checks.**
+   a. The mounts differ from the saved list only by the key path (added in operator step 3, removed in Turning off step 3): `diff <(sort "$SNAP_DIR/backend-mounts.before") <(docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$(<dc.sh> ps -q backend)" | sort)`
    b. `backend` starts without `--wait`, so repeat for up to 60 seconds. If `ACC_FRONTEND_URL` is not set in your shell, set it as `refresh.sh` does: `ACC_FRONTEND_URL="${ACC_FRONTEND_URL:-http://$(<dc.sh> port frontend 8080 | head -n 1 | sed 's/^0\.0\.0\.0/127.0.0.1/')}"`
    ```bash
    for i in $(seq 12); do login=$(curl -s -o /dev/null -w '%{http_code}' "$ACC_FRONTEND_URL/login"); ping=$(curl -s -o /dev/null -w '%{http_code}' "$ACC_FRONTEND_URL/api/method/ping"); [ "$login" = 200 ] && [ "$ping" = 200 ] && break; sleep 5; done; echo "login $login ping $ping"
    ```
    Both must read 200. Otherwise stop.
-   c. With the header overlay in use (`HDR_ARGS` is set), the running nginx must still blank the identity headers: the gate of runbook section 3a(d), on a fresh dump. Continue only if the capture prints `capture ok` and the grep shows `"proxy_locations_failing":0` and `"identity_headers_logged":false`. Only these values print, no header value or dump content:
+   c. With the header overlay in use (`HDR_ARGS` is set), the running nginx must still blank the identity headers: the gate of runbook section 3a(d), on a fresh dump. `NGINX_LIVE_CONF_FILE` in the env file must name the same file as the capture, `$SNAP_DIR/nginx-effective.conf`, because `check.sh` reads the file that variable names, not the one just captured. Continue only if the capture prints `capture ok` and the grep shows `"proxy_locations"` at least 1, `"proxy_locations_failing"` 0 and `"identity_headers_logged"` false. Only these values print, no header value or dump content:
    ```bash
    bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.conf" -- <dc.sh> "${HDR_ARGS[@]}" exec -T frontend nginx -T
    bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-header-gate.json"
-   grep -o '"proxy_locations_failing":[0-9]*\|"identity_headers_logged":[a-z]*' "$SNAP_DIR/check-header-gate.json"
+   grep -o '"proxy_locations":[0-9]*\|"proxy_locations_failing":[0-9]*\|"identity_headers_logged":[a-z]*' "$SNAP_DIR/check-header-gate.json"
    ```
 
 ### Operator order
@@ -620,7 +632,7 @@ Each step must pass before the next one starts. Run from the repository root. `<
    `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file /run/secrets/acc_call_action_key`
    Then run **Recreate backend and frontend** above.
 4. **Worker variables.** In the file given to the worker's `--env-file`, set `ACC_CALL_ACTION_KEY_FILE=/run/secrets/ACC_CALL_ACTION_KEY` and `ACC_CALL_ACTION_ORIGIN=<desk-origin>`. Then, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. Use `up -d`: a plain `restart` keeps the old environment. Set the variables in the `--env-file` file, not in `RECEPTIONIST_ENV_FILE`, which the `environment:` block overrides. `<desk-origin>` is the staff Desk's HTTPS origin (`https://<hub-name>:<acc-https-port>`, no path, no trailing slash), the `ACC_HTTPS_ORIGIN` of [`hub-https`](hub-https/RUNBOOK.md).
-5. **HTTPS mount.** Check the HTTPS env file first: it must have no `WORKER_HOLD_*` entry, since `check.sh` refuses unknown names. A hold path inside `SAME_ORIGIN_PATHS` is not refused by `check.sh`; it fails on its status. Remove any hold mount, or an earlier handoff mount at another path, with `acc_remove_mounts`. That helper removes every mount in its journal, the Desk at `/` included, and reads the journal in `$SNAP_DIR`: set `SNAP_DIR` to the directory of the run that added the mounts. With a new `SNAP_DIR` the journal is empty, nothing is removed, and the helper still succeeds. Section 4 of the runbook adds the mounts back. Then add the `/acc-worker` mount by following sections 3a to 4 of [`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md), with `WORKER_HANDOFF_PATH=/acc-worker`. One mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix. Section 4 also adds the website's call-token mount. That path does not work through Serve yet: Serve removes the prefix, and the worker answers only the full path. Its `SAME_ORIGIN_PATHS` entry would fail the after-check and stop the rollout. Solve this before you run this step.
+5. **HTTPS mount.** Warning, read first: section 4 of the runbook also adds the website's call-token mount (`WORKER_TOKEN_PATH`). That path does not work through Serve yet: Serve removes the prefix, and the worker answers only the full path. Its `SAME_ORIGIN_PATHS` entry would fail the after-check and stop the rollout. Solve this before you run this step. Before adding the mount, check the HTTPS env file: it must have no `WORKER_HOLD_*` entry, since `check.sh` refuses unknown names. A hold path inside `SAME_ORIGIN_PATHS` is not refused by `check.sh`; it fails on its status. Remove any hold mount, or an earlier handoff mount at another path, with `acc_remove_mounts`. That helper removes every mount in its journal, the Desk at `/` included, and reads the journal in `$SNAP_DIR`: set `SNAP_DIR` to the directory of the run that added the mounts. With a new `SNAP_DIR` the journal is empty, nothing is removed, and the helper still succeeds. Section 4 of the runbook adds the mounts back. Then add the `/acc-worker` mount by following sections 3a to 4 of [`hub-https/RUNBOOK.md`](hub-https/RUNBOOK.md), with `WORKER_HANDOFF_PATH=/acc-worker`. One mount serves `/acc-worker/handoff/room-token` and `/acc-worker/handoff/call-action`, because Serve strips the mount prefix.
 6. **Checks.** The handoff listener must be running (`HANDOFF_ENDPOINT_ENABLED=true`, section 12). Two POSTs to the loopback port: with a Desk origin and an invalid token, `401`; with a foreign origin, `403`:
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: <desk-origin>' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://foreign.invalid' -H 'Content-Type: application/json' --data '{"capability":"not-a-token"}' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/call-action`
@@ -629,13 +641,13 @@ Each step must pass before the next one starts. Run from the repository root. `<
    `<dc.sh> exec -T backend grep -q '"ai_call_center_call_action_key_file"' sites/<site>/site_config.json && echo set`
    `SAME_ORIGIN_PATHS` in the HTTPS env file must list both external paths with status `405`, next to its other entries:
    `<WORKER_HANDOFF_PATH>/handoff/room-token|405,<WORKER_HANDOFF_PATH>/handoff/call-action|405`
-   `check.sh` sends a GET. The worker answers 405 to a GET on both: room-token accepts only POST and OPTIONS, and call-action answers 405 to every method but POST. Run the after-check (runbook section 6). Any other result stops the rollout.
+   `check.sh` sends a GET. The worker answers 405 to a GET on both: room-token accepts only POST and OPTIONS, and call-action answers 405 to every method but POST. Run the after-check (runbook section 6). Any other result stops the rollout. If a check in this step fails, set `HANDOFF_ENDPOINT_ENABLED` back to `false` in the worker's `--env-file` and run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
 7. **Last: the switch.** In the Desk, open AI Settings and set the Check field `call_hold_recovery_enabled` to 1, then save. Nothing before this step may enable it.
 
 ### Turning off
 
 1. Set `call_hold_recovery_enabled` to 0 in AI Settings. No restart is needed. A signed request is valid for up to 60 seconds, and the panel still shows the buttons on a live call, because it does not read this flag; a press then answers with an error.
-2. Wait 60 seconds. Then set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values in the worker's `--env-file`, and, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
+2. Wait 60 seconds. Then set `ACC_CALL_ACTION_KEY_FILE` and `ACC_CALL_ACTION_ORIGIN` to empty values and `HANDOFF_ENDPOINT_ENABLED` to `false` in the worker's `--env-file` (section 12 keeps the endpoint on only for checks), and, with no call running, run `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`. The route then answers 503.
 3. Remove the site config key (`None` deletes it): `<dc.sh> exec backend bench --site <site> set-config ai_call_center_call_action_key_file None`. Remove `-f <repo>/deploy/compose/compose.call-action.yaml` from `<dc.sh>`, then run **Recreate backend and frontend** above.
 4. Delete both files with a container, the same way they were made:
    `docker run --rm --network none --user 0 --entrypoint rm --mount type=bind,source="<RECEPTIONIST_SECRETS_DIR>",target=/worker --mount type=bind,source="<FRAPPE_KEY_DIR>",target=/frappe <RECEPTIONIST_IMAGE> -f /worker/ACC_CALL_ACTION_KEY /frappe/acc_call_action_key`
