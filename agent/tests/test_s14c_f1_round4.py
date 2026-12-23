@@ -28,7 +28,7 @@ from receptionist.spend import CallSpendGuard
 from receptionist.supervisor import CallSupervisor
 from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from tests.test_s14c_f1_endings import Ports, reach
-from tests.test_spend_guard import Timers, spend_settings
+from tests.test_spend_guard import FakeRealtime, Timers, spend_settings
 from tests.test_supervisor import CALL_KEY, GUEST, SECOND, STAFF, settle
 from tests.test_usage_aggregate import VOICE, _llm
 
@@ -72,6 +72,8 @@ class FakeAgent:
         self.close_error = False
         self.usage_error = False
         self.closed = False
+        self.realtime = FakeRealtime()
+        self.current_agent = SimpleNamespace(realtime_llm_session=self.realtime)
         self.handlers: dict[str, list[Callable[[Any], None]]] = {}
         sdk.sessions.append(self)
 
@@ -135,28 +137,31 @@ class Call:
             audit=self.ports.audit,
         )
         self.stops: list[str] = []
+        self.timers = Timers()
+        self.voice_error = False
 
         def end_call(reason: str) -> None:
             self.stops.append(reason)
-            self.trigger.request(cc.EVENT_SPEND_STOP)
+            self.trigger.request(cc.EVENT_SPEND_STOP, when=self.guard.stop_applies)
 
         self.guard = CallSpendGuard(
             spend_settings(**spend),
             "room-1",
             end_call=end_call,
             clock=lambda: 0.0,
-            schedule=Timers(),
+            schedule=self.timers,
             charge_stops=lambda: self.sup.may_stop_for_charge(),
+            staff_call=lambda: self.sup.staff_has_call(),
         )
         self.ledger = CallUsageLedger(
             CallUsage(VOICE, clock=lambda: 0.0, room="room-1", guard=self.guard)
         )
         self.ref = SimpleNamespace(machine=None, ai_session=None)
-        wiring = close_wiring(
+        self.wiring = wiring = close_wiring(
             supervisor_ref=self.ref,
             closing=lambda _event: None,
             silence_stop=lambda: None,
-            voice_error=lambda _event: False,
+            voice_error=lambda _event: self.voice_error,
             trigger=self.trigger,
             audit=self.ports.audit,
             guard=self.guard,
@@ -230,6 +235,7 @@ class Call:
     async def reach(self, state: str) -> FakeAgent:
         """Drive the call to ``state``; the first session is a real one. Returns its fake."""
         self.first = await self.factory.start()
+        self.guard.bind_current()  # as the entrypoint's bind_guard does
         self.ref.ai_session = self.first
         await reach(self.sup, self.ports, state, self.first)  # type: ignore[arg-type]
         await settle()

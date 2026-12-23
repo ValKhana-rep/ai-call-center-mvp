@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from receptionist import agent, call_wiring
+from receptionist import call_contract as cc
 from receptionist.call_binding import CallBinding
 from receptionist.call_log import COMPLETED_REASONS, CallLogWriter
 from receptionist.call_wiring import close_wiring
@@ -145,6 +146,9 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         def start_current(self) -> bool:
             return bool(self.kwargs["probe_answers"].pop("start_current"))
+
+        def staff_has_call(self) -> bool:
+            return bool(self.kwargs["probe_answers"].pop("staff_has_call"))
 
         def may_stop_for_charge(self) -> bool:
             return bool(self.kwargs["probe_answers"].pop("may_stop_for_charge"))
@@ -487,7 +491,15 @@ async def test_the_close_hooks_and_the_hold_are_the_ones_built_for_this_call(
     (starter,) = starters
     assert starter["ledger"] is kwargs["ledger"] and starter["guard"] is guard
     answers = {"start_allowed": False, "start_current": False, "may_stop_for_charge": False}
+    answers["staff_has_call"] = False
     supervisor.kwargs["probe_answers"] = answers
     assert starter["may_start"]() is False and starter["still_current"]() is False
     assert guard._charge_stops is not None and guard._charge_stops() is False
+    assert guard._staff_call is not None and guard._staff_call() is False
+    # The guard's own stop asks its stop_applies under the lock (round 5).
+    requested: list[Any] = []
+    trigger.request = lambda name, when=None: requested.append((name, when))
+    guard._staff_call = None
+    guard._end_call("spend-ceiling")
+    assert requested == [(cc.EVENT_SPEND_STOP, guard.stop_applies)]
     assert not answers  # each question went to this call's supervisor
