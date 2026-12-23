@@ -370,6 +370,22 @@ async def test_the_backstop_never_fires_for_a_held_back_stop(sdk: Sdk) -> None:
     await _ends_once_for_the_budget(call)
 
 
+async def test_usage_is_counted_while_a_queued_stop_is_not_yet_taken(sdk: Sdk) -> None:
+    call = Call(sdk, **_low())
+    old = await call.reach("staff_admitting")
+    old.close_gate.clear()
+    call.guard.stop("spend-ceiling")
+    events = call.guard.summary()["events"]
+    admit = asyncio.ensure_future(call.transfer())
+    await asyncio.sleep(0.05)  # the T41 close holds the lock: the stop is still queued
+    assert call.sup.machine.state == "transferred" and call.trigger.stopping
+    _usage(call)
+    assert call.guard.summary()["events"] == events + 1
+    await admit
+    await settle()
+    _goes_on_after_the_request(call)
+
+
 async def test_staff_leaving_right_behind_a_held_back_stop_ends_the_call(sdk: Sdk) -> None:
     call = Call(sdk, **_low())
     await call.reach("staff_admitting")
