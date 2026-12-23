@@ -105,7 +105,7 @@ async def test_a_line_waiting_for_the_callback_record_is_not_spoken_once_the_cal
         promise=promise,
         stopping=lambda: stopping["value"],  # type: ignore[call-arg]
     )
-    await speaker(LINE_RECOVERY)  # the line waits for the callback record
+    await speaker(f"ai.say:{LINE_RECOVERY}")  # the line waits for the callback record
     stopping["value"] = True  # the call stops while the line waits
     release.set()
     await settle()

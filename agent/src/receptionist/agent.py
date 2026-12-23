@@ -969,6 +969,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         floor_is_ai=lambda: supervisor_ref.machine.ctx.floor == cc.FLOOR_AI,
         audit=_audit_line,
         promise=make_callback_promise(escalations, lambda: frappe.session.ever_verified),
+        stopping=lambda: trigger.stopping,
     )
 
     def close_handler(event: CloseEvent, session: Any) -> None:

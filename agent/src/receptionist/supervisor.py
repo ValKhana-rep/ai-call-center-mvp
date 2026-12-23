@@ -36,14 +36,17 @@ logger = logging.getLogger(__name__)
 FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
-# P-309 (S1-4c F1): the time limit of one AI session close. The pinned livekit-agents 1.8.12 close
-# (agent_session.py _teardown_activity) waits at most the session_close_transcript_timeout for the
-# last user transcript (2.0 s by default, not overridden here), then drains the activity, waits
-# any uninterruptible speech and closes the realtime model (a network round trip, not measured
-# against the live provider: no live call ran for this change). 5 s covers the 2.0 s transcript
-# wait with margin for the drain and the model close, so a normal close never reaches it; past it
-# the session is silenced and the close goes on in a tracked task. Not a live measurement.
-AI_CLOSE_LIMIT_MS = 5_000
+# P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
+# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the activity:
+# a speech that does not stop on interruption is cancelled by the SDK after INTERRUPTION_TIMEOUT
+# (speech_handle.py, 5.0 s). Only then does it wait for the last user transcript
+# (session_close_transcript_timeout, 2.0 s, not overridden here) and close the realtime model (a
+# network round trip, not measured: no live call ran for this change). A normal close with a stuck
+# interruption therefore takes about 7 s. The limit is 8 s: that normal case stays inside it, with
+# about one second for the model close. The close runs under the supervisor's lock, and a spend stop
+# waits for that lock within END_BACKSTOP_MS (10 s), so the limit stays below the backstop. Past the
+# limit the session is silenced and its close goes on in a tracked task. Not a live measurement.
+AI_CLOSE_LIMIT_MS = 8_000
 
 
 class AISession(Protocol):
@@ -542,10 +545,7 @@ class CallSupervisor:
             # A start that finished after its timeout (T66), a refusal or the call's end: it never
             # speaks.
             self._ports.audit("recovery.late_session_closed")
-            try:
-                await session.aclose()
-            except Exception as exc:
-                logger.warning("late recovery session close failed (%s)", type(exc).__name__)
+            await self._close_bounded(session)  # the same limit as any close (review P1)
             # Unpublish only when no newer AI can own the track on the room: no session is adopted,
             # and either this is the newest start or the state is not a recovery state (STAFF holds
             # the call, or it ended). In a recovery state a newer start may be pending: leave it.

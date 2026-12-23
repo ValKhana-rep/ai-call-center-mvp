@@ -59,9 +59,16 @@ class ModelSession:
 
     def silence(self) -> None:
         """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
-        only when its close went past the limit; the close itself goes on."""
-        self._session.input.set_audio_enabled(False)
-        self._session.output.set_audio_enabled(False)
+        only when its close went past the limit; the close itself goes on. Both are switched off
+        even if one fails; the first error is raised after both (review P5)."""
+        first: BaseException | None = None
+        for side in (self._session.input, self._session.output):
+            try:
+                side.set_audio_enabled(False)
+            except Exception as exc:
+                first = first or exc
+        if first is not None:
+            raise first
 
     async def aclose(self) -> None:
         if self._closed:

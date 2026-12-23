@@ -465,10 +465,20 @@ class CallSpendGuard:
             "call spend stop: room=%s reason=%s cum_usd=%.6f", self._room, reason, self._cum
         )
         if self._session is not None:
+            # Forced: an uninterruptible line does not keep the model talking (S1-4c F1, review P3).
             try:
-                self._session.interrupt()
+                self._session.interrupt(force=True)
             except Exception as exc:  # best effort: the call ends either way
-                logger.warning("call spend interrupt not sent (%s)", type(exc).__name__)
+                logger.warning(
+                    "call spend interrupt not sent: room=%s (%s)", self._room, type(exc).__name__
+                )
+            # The caller's input is off: no new turn opens while the lock is busy with the close.
+            try:
+                self._session.input.set_audio_enabled(False)
+            except Exception as exc:
+                logger.warning(
+                    "call spend input not switched off: room=%s (%s)", self._room, type(exc).__name__
+                )
         try:
             self._end_call(reason)
         except Exception as exc:
