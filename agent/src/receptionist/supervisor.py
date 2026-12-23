@@ -696,7 +696,7 @@ class CallSupervisor:
             committed = self._machine.state in STAFF_CALL_STATES
         # A person who was never granted anything has nothing to be shown silent about.
         if confirmed:
-            self._granted.discard(identity)
+            self._shown_silent(identity)
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
             self._doubtful.add(identity)
@@ -1400,13 +1400,16 @@ class CallSupervisor:
         await self._ports.sleep_ms(ROOM_AWAY_LIMIT_MS)
         await self.room_lost()
 
-    async def late_commit(self) -> bool:
-        """The server committed a handoff this call does not take: back to the hold if need be
-        (T43), and from there to the AI (T34). True when T34 took it."""
+    async def late_commit(self, escalation: int) -> bool:
+        """The server committed a handoff of ``escalation`` that this call does not take: back
+        to the hold if need be (T43), and from there to the AI (T34). True when T34 took it."""
+        arrived = self._ports.now_ms()
         async with self._lock:
             if self._closed:
                 return False
-            await self._advance_timers(self._ports.now_ms())
+            await self._advance_timers(arrived)
+            if escalation != self._machine.ctx.escalations:
+                return False
             if self._machine.state == cc.STATE_STAFF_ADMITTING:
                 await self._dispatch(self._event(cc.EVENT_ADMISSION_REFUSED))
             taken = self._machine.state == cc.STATE_INITIAL_HOLD

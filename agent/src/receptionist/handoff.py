@@ -414,7 +414,8 @@ class HandoffRuntime:
         clock: Clock = utc_now,
         admit: Callable[[str], Awaitable[bool]] | None = None,
         may_complete: Callable[[], bool] = lambda: True,
-        on_late_commit: Callable[[], Awaitable[bool]] | None = None,
+        on_late_commit: Callable[[int], Awaitable[bool]] | None = None,
+        escalation: Callable[[], int] = lambda: 0,
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
@@ -426,6 +427,7 @@ class HandoffRuntime:
         self._may_complete = may_complete
         # A commit this call does not take (diverged): the supervisor's row for it.
         self._on_late_commit = on_late_commit
+        self._escalation = escalation
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -965,6 +967,7 @@ class HandoffRuntime:
         if not self._may_complete():
             logger.info("handoff completion deferred: the floor is not the staff member's")
             return
+        escalation = self._escalation()  # the commit, however late, is of this one
         self._completing = True
         self._interrupted.clear()
         # A status from the round before is replaced by this round's (B2).
@@ -1013,7 +1016,8 @@ class HandoffRuntime:
         # P-357: a person about to be removed is removed first; the release below waits for it.
         if verdict in ("diverged", "refused") or (current and undecided and expired):
             self._dropping.add(admission.staff_user)
-        if verdict == "diverged" and self._on_late_commit and await self._on_late_commit():
+        late = self._on_late_commit if verdict == "diverged" else None
+        if late is not None and await late(escalation):
             # The table has taken the call to the AI: its rows release the hold (T61).
             self._held = self._release_owed = self._ai_held = False
             self._withdraw(admission)

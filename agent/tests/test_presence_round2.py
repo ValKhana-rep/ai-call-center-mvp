@@ -146,7 +146,6 @@ async def test_the_runtime_is_free_for_the_next_handoff_after_a_late_commit(
     async with _wired(call, site, credential, trusted_credential) as h:
         holds: list[bool] = []
         h.handoff._on_hold = holds.append
-        h.handoff._escalation = lambda: call.sup.machine.ctx.escalations
         slow = _SlowReply(h.handoff._trusted)
         h.handoff._trusted = slow  # type: ignore[assignment]
         h.room.join(STAFF_USER, live_mic())

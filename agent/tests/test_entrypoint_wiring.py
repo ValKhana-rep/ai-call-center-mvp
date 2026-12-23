@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from livekit import rtc
 
 from receptionist import agent, call_wiring
 from receptionist import call_contract as cc
@@ -23,6 +24,7 @@ from receptionist.recovery import RecoveryStarter
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
 from receptionist.usage import CallUsageLedger, UsageAggregate
+from receptionist.presence import RoomPresence
 from tests.test_spend_guard import spend_settings
 
 CALL_KEY = "acc-call-" + "0" * 26
@@ -146,6 +148,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class FakeSupervisor:
         def __init__(self, ports: Any, **kwargs: Any) -> None:
+            self.ports = ports
             self.kwargs = kwargs
             built.supervisors.append(self)
             self.done = asyncio.Event()
@@ -573,7 +576,7 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
             built.append(self)
 
         def attach(self, room: Any) -> None:
-            return None
+            self.attached = room
 
         def grant_confirmed(self) -> None:
             return None
@@ -594,7 +597,12 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     monkeypatch.setattr(
         fake, "watch_grants", lambda self, **kwargs: watched.update(kwargs), raising=False
     )
+    monkeypatch.setattr(
+        fake, "takes_part", lambda self, identity: identity == "guest-1", raising=False
+    )
     ctx = _Ctx(CALL_KEY, probe.events)
+    heard: dict[str, Any] = {}
+    ctx.room.on = lambda event, handler: heard.setdefault(event, handler)  # type: ignore[method-assign]
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     (handoff,) = built
     (supervisor,) = probe.supervisors
@@ -603,3 +611,21 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     assert handoff.kwargs["may_publish"] == supervisor.may_publish
     assert handoff.kwargs["on_late_commit"] == supervisor.late_commit
     assert watched["committed"]() is True
+    # P-363: the adapter, the handoff and ``caller_present`` read the presence, never the room.
+    presence = handoff.attached
+    assert isinstance(presence, RoomPresence)
+    assert supervisor.ports._room is presence and supervisor.ports.floor._room is presence
+    assert not handoff.kwargs["caller_present"]()
+    stranger = SimpleNamespace(identity="stranger", sid="x1", disconnect_reason=None)
+    ctx.room.remote_participants["stranger"] = stranger
+    heard["participant_connected"](stranger)
+    del ctx.room.remote_participants["stranger"]
+    heard["participant_disconnected"](stranger)  # nobody the call counts: nothing is unproven
+    assert presence.connection_state == rtc.ConnectionState.CONN_CONNECTED
+    guest = SimpleNamespace(identity="guest-1", sid="s1", disconnect_reason=None)
+    ctx.room.remote_participants["guest-1"] = guest
+    heard["participant_connected"](guest)
+    del ctx.room.remote_participants["guest-1"]
+    heard["participant_disconnected"](guest)  # no reason: it waits, the guest still listed
+    assert handoff.kwargs["caller_present"]()
+    assert presence.connection_state != rtc.ConnectionState.CONN_CONNECTED
