@@ -14,3 +14,8 @@
   (P-329).
 - Spend guard: a generation opened after a held-back stop is interrupted again; the input and output switches are
   independent (P-330 a, b).
+- A recovery session is pending until the state machine accepts its `recovery.ready`; only then does it become the
+  call's AI. A timeout, an end or a shutdown that comes first silences, closes and counts it, so two AI sessions can
+  never be live. A first session whose start returns after the end is closed too.
+- The cleanup of a start that raised no longer cancels a slow RoomIO close; the track is unpublished without waiting
+  for it (P-332).

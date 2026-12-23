@@ -725,11 +725,14 @@ Stated limitations of this wiring (L-n):
   (`get_my_appointments`) and checks availability again before it proposes anything. The seed says so.
 - **L-76** (S1-4c F2) After a recovery the caller's screen can show their "yes" as accepted (the server recorded it) when
   the answer arrives only after the close. The new AI is not told, holds no such proposal, and the caller may expect a
-  booking it does not know about until the AI looks it up.
+  booking it does not know about until the AI looks it up. A second identical "yes" that was waiting on the answer lock
+  gets "confirmed" from the old session's store: no server call and no second effect.
 - **L-78** (S1-4c F2, round 1) A "verified" from a code entered in the earlier session, answered after that session has
   closed but before the recovered session is adopted, is told to no session: it reaches the call (the server holds the
   verification) but not the new AI, which then reads verification from its own tools. The recovery seed's verification
-  sentence was read before that. The new AI must call `check_verification`.
+  sentence was read before that. The new AI must call `check_verification`. If the code is accepted while the
+  recovery's own "not verified" answer from the server is still on its way, that answer clears the new verification
+  and the guest may have to verify a second time.
 - **L-79** (S1-4c F2, round 1, found in the harness) The supervisor's connect deadline is an absolute value (130 s) on the
   state machine's own clock, which starts at zero, while the room adapter's clock is monotonic uptime
   (`LiveKitSupervisorPorts.now_ms`). On a worker that has been up for more than 130 s, the first event of a call
@@ -738,5 +741,9 @@ Stated limitations of this wiring (L-n):
   timers).
 - **L-77** (S1-4c F2) No server rule refuses a second overlapping booking of the same customer (read from the contract
   fake and the API; families book two). A recovered AI that proposes again without looking up an unsettled action can
-  book twice. A server-side refusal would be a new business rule, not in F2.
+  book twice. A server-side refusal would be a new business rule, not in F2. The tests prove the words of the seed,
+  not that the AI looks a booking up.
+- **L-80** (S1-4c F2) A code typed for one AI session and sent after the next session has started its own challenge is
+  checked against that new challenge. It costs at most one attempt and gives no way in. A real fix needs a challenge
+  reference in the state answer and in the website's request.
 - **L-60** (S1-4c PR B, handoff ON, website calls included): while Frappe is unreachable at the T31 recovery, the reset is not committed. A staff member who already holds a grant issued before T31 is still valid on the server, but the worker refuses the join: `HandoffRuntime.present` validates the token, then `supervisor.admit_staff` refuses it because the call's admissions are closed (`CallSupervisor.admitting()` is false from T31). The staff page then gets `403 {"result":"refused"}` from `HandoffEndpoint` (`agent/src/receptionist/handoff_endpoint.py`, `_refuse`, every refusal). If Frappe is down for the validation as well, the same refusal comes from the failed validation. No room token is minted, and the caller's recovery to the AI goes on. The reset keeps the key `reset-<call_key>-<n>` and commits when Frappe returns. While the call is live the reset is retried until it commits. At the end the finalizer settles it immediately before `end_session`, after the other final writes, with the whole remaining finalize window. The reset is lost only if Frappe stays unreachable for the whole window (audited `reset.unconfirmed`), or if the job is killed without finalization while it is still in flight. Since S1-4c F1 a spend-guard stop and a mid-call voice provider error end the call through the state machine, whose finalization settles the in-flight reset before `end_session` (P-306 closed for these two paths, tests in `tests/test_s14c_f1_endings.py`); the backstop shuts the job down only when the state machine did not end the call within 10 s, and then the finalization has not started, so a reset still in flight at that moment is lost. A request already in flight when the 10-minute window ends cannot be recalled, so the staff callback record can also be lost when Frappe answers only at the very end of the window; the caller got no promise in that case. If only the worker cannot reach Frappe, staff can also be given a new grant in this window; the worker refuses that join in the same way. Until the reset commits, the grant stays valid on the server until its own expiry (5 minutes), and the worker gives no room token for it. Tests: `tests/test_s14c_pr_b_fake_round1.py` (window cases) and the reset tests in `tests/test_s14c_pr_b_round1.py`.
