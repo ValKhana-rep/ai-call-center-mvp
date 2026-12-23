@@ -15,15 +15,15 @@ from receptionist.call_state import Event
 from receptionist.guest_ledger import MeasuredUsage
 from receptionist.model_session import ModelSession
 from tests.test_s14c_f1_endings import LogSession, Model, Ports, _supervisor, reach
-from tests.test_usage_aggregate import _ledger, _llm
 from tests.test_supervisor import GUEST, settle
+from tests.test_usage_aggregate import _ledger, _llm
 
 
 def _measured(aggregate) -> bool:  # type: ignore[no-untyped-def]
     return MeasuredUsage.from_fields(aggregate.fields, aggregate.model_sessions) is not None
 
 
-async def test_a_session_whose_close_is_missing_makes_the_aggregate_unmeasured_until_it_arrives() -> None:
+async def test_a_missing_close_keeps_the_aggregate_unmeasured_until_it_arrives() -> None:
     ledger = _ledger()
     closing = object()
     ledger.expect(closing)  # its close went past the limit: its snapshot is not here yet
@@ -63,7 +63,9 @@ async def test_a_model_session_that_closes_late_is_counted_once_through_the_wrap
     assert aggregate.fields["llm_in"] == "600"  # 100 + 500, the late one once
 
 
-async def test_a_shutdown_that_cancels_a_close_waiting_at_the_limit_still_records_the_session() -> None:
+async def test_a_shutdown_that_cancels_a_close_waiting_at_the_limit_still_records_the_session() -> (
+    None
+):
     ports = Ports()
     hang = asyncio.Event()
     charged: list[object] = []
@@ -72,7 +74,9 @@ async def test_a_shutdown_that_cancels_a_close_waiting_at_the_limit_still_record
     await reach(sup, ports, "ai_active", model)
     submit = asyncio.ensure_future(
         sup.submit(
-            Event(cc.EVENT_GUEST_DISCONNECTED, ports.now, sid="g1", reason=cc.REASON_CLIENT_INITIATED)
+            Event(
+                cc.EVENT_GUEST_DISCONNECTED, ports.now, sid="g1", reason=cc.REASON_CLIENT_INITIATED
+            )
         )
     )
     await settle()  # the close is waiting in the bounded close, inside the lock

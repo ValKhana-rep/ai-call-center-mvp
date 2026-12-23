@@ -747,8 +747,9 @@ def test_a_stop_is_a_completed_call_and_a_provider_error_a_failed_one() -> None:
     assert "provider_error" not in COMPLETED_REASONS
 
 
-def test_the_close_limit_covers_a_stuck_interruption_and_the_transcript_wait_under_the_backstop() -> None:
-    assert AI_CLOSE_LIMIT_MS == 8_000  # review round 1: the 5 s limit was reasoned from one SDK value
+def test_the_close_limit_covers_a_stuck_interruption_and_the_transcript_wait() -> None:
+    # review round 1: the 5 s limit was reasoned from one SDK value
+    assert AI_CLOSE_LIMIT_MS == 8_000
     interruption, transcript_wait = 5_000, 2_000  # speech_handle INTERRUPTION_TIMEOUT, SDK default
-    assert AI_CLOSE_LIMIT_MS >= interruption + transcript_wait  # a normal close is inside the limit
+    assert interruption + transcript_wait <= AI_CLOSE_LIMIT_MS  # a normal close is inside the limit
     assert AI_CLOSE_LIMIT_MS < END_BACKSTOP_MS  # the limit fires before a spend stop's backstop

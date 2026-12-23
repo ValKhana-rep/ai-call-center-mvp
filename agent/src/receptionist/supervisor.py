@@ -37,7 +37,8 @@ FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
-# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the activity:
+# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
+# activity:
 # a speech that does not stop on interruption is cancelled by the SDK after INTERRUPTION_TIMEOUT
 # (speech_handle.py, 5.0 s). Only then does it wait for the last user transcript
 # (session_close_transcript_timeout, 2.0 s, not overridden here) and close the realtime model (a

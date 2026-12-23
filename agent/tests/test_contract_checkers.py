@@ -21,7 +21,7 @@ def test_the_contract_checker_passes(checker: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed here; CI runs the contract checkers")
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - a fixed node binary and a repo checker
         [node, str(TOOLS / checker)],
         capture_output=True,
         text=True,

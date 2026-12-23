@@ -424,9 +424,10 @@ class CallEndTrigger:
 
     The inputs are stamped inside the supervisor's lock (``when``), so a queued input never goes
     back in time. A provider error is applied only if ``when`` still holds there (its session is the
-    current one and the state has its row); otherwise it is ignored, the pending flag is cleared, and
-    nothing is shut down. :attr:`stopping` is true from the request until its outcome is known, so
-    no model turn starts after a stop, and it stays true once a stop or an error has ended the call.
+    current one and the state has its row); otherwise it is ignored, the pending flag is cleared,
+    and nothing is shut down. :attr:`stopping` is true from the request until its outcome is
+    known, so no model turn starts after a stop, and it stays true once a stop or an error has
+    ended the call.
     """
 
     def __init__(
@@ -477,8 +478,9 @@ class CallEndTrigger:
         return gated
 
     def request(self, name: str, when: Callable[[], bool] | None = None) -> None:
-        """Submit ``name`` (``spend.stop``, or ``session.lost`` with its ``when``) without blocking the
-        caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always applies."""
+        """Submit ``name`` (``spend.stop``, or ``session.lost`` with its ``when``) without blocking
+        the caller. ``when`` is read inside the supervisor's lock; a spend stop has none and always
+        applies."""
         sup = self._supervisor()
         if name == cc.EVENT_SPEND_STOP:
             self._spend_requested = True
@@ -487,7 +489,8 @@ class CallEndTrigger:
         spawn_tracked(self._tasks, self._run(sup, name, when))
 
     def request_session_failed(self, lost_when: Callable[[], bool]) -> None:
-        """A model session failed (``session.failed``). It is T03 while the call is connecting. Queued
+        """A model session failed (``session.failed``). It is T03 while the call is connecting.
+        Queued
         behind the connect, the state has moved on: then the same failure is a provider error of the
         session, applied only while ``lost_when`` holds (the session is still the current one)."""
         sup = self._supervisor()
@@ -501,9 +504,9 @@ class CallEndTrigger:
             )
         )
         await asyncio.wait({submit}, timeout=self._backstop_ms / 1000)
-        if submit.done() and not submit.cancelled() and submit.exception() is None:
-            if submit.result() is not None:
-                return  # applied (T03) or refused by the machine: nothing is left to do here
+        decided = submit.done() and not submit.cancelled() and submit.exception() is None
+        if decided and submit.result() is not None:
+            return  # applied (T03) or refused by the machine: nothing is left to do here
         # Dropped (the state moved on) or not decided in time: a provider error, if it still holds.
         self._lost_pending += 1
         await self._run(sup, cc.EVENT_SESSION_LOST, lost_when)
@@ -535,7 +538,8 @@ class CallEndTrigger:
 
     def _decided(self, name: str, *, applied: bool) -> None:
         if name == cc.EVENT_SPEND_STOP:
-            return  # a stop, once requested, keeps the call stopping (its backstop decides the rest)
+            # a stop, once requested, keeps the call stopping (its backstop decides the rest)
+            return
         self._lost_pending = max(self._lost_pending - 1, 0)
         if applied:
             self._lost_applied = True
@@ -553,7 +557,8 @@ def _always() -> bool:
 
 
 def close_timed_out(session: Any, guard: Any, ledger: Any) -> None:
-    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing, so the
+    """A model session whose close went past the limit (P-309, S1-4c F1): its usage is missing,
+    so the
     call's aggregate is not measured until its snapshot arrives (the reservation settles at its full
     value), and the guard charges it at its worst case, once."""
     ledger.expect(session)

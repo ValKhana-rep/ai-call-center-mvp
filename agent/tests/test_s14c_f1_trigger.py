@@ -14,8 +14,8 @@ import asyncio
 import pytest
 
 from receptionist import call_contract as cc
-from receptionist.call_wiring import CallEndTrigger, provider_error_ends_call
 from receptionist.call_state import Event
+from receptionist.call_wiring import CallEndTrigger, provider_error_ends_call
 from tests.test_s14c_f1_endings import (
     NO_SESSION_STATES,
     OPEN_SESSION_STATES,
@@ -48,8 +48,7 @@ async def _quiet(seconds: float = 0.2) -> None:
     await asyncio.sleep(seconds)  # longer than the backstop window of these tests
 
 
-async def test_a_provider_error_queued_behind_the_transfer_is_ignored_and_the_staff_call_goes_on(
-) -> None:
+async def test_a_provider_error_queued_behind_the_transfer_is_ignored() -> None:
     ports = Ports()
     sup = _supervisor(ports)
     model = Model(LogSession(ports.log))

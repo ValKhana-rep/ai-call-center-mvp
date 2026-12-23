@@ -237,8 +237,8 @@ class CallUsageLedger:
         return len(self._usages)
 
     def expect(self, token: object) -> None:
-        """A session whose close went past the limit: its snapshot is missing until it arrives. Until
-        then the aggregate is not measured, so the reservation settles at its full value."""
+        """A session whose close went past the limit: its snapshot is missing until it arrives.
+        Until then the aggregate is not measured, so the reservation settles at its full value."""
         if not any(item is token for item in self._expected):
             self._expected.append(token)
 
@@ -254,7 +254,8 @@ class CallUsageLedger:
 
     def aggregate(self) -> UsageAggregate:
         if self._expected:
-            # A session's usage is missing: not measured (no fields), so the full reservation settles.
+            # A session's usage is missing: not measured (no fields), so the full reservation
+            # settles.
             return UsageAggregate(fields={}, model_sessions=len(self._usages))
         return UsageAggregate(
             fields=self._collector.fields(list(self._usages)),

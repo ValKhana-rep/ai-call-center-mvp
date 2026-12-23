@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from receptionist import call_contract as cc
+from receptionist.call_state import Event
 from receptionist.model_session import ModelSession
 from receptionist.say_lines import LINE_RECOVERY, LineSpeaker
 from receptionist.spend import CallSpendGuard
@@ -30,7 +31,6 @@ from tests.test_s14c_f1_endings import (
     reach,
 )
 from tests.test_spend_guard import spend_settings
-from receptionist.call_state import Event
 from tests.test_supervisor import SECOND, settle
 
 
@@ -74,7 +74,9 @@ def test_a_stop_interrupts_with_force_and_switches_the_caller_input_off() -> Non
     guard.attach(session)
     guard.stop("max-turns")
     assert "interrupt:True" in log  # forced: a speech that is not interruptible still stops
-    assert "input:False" in log  # the caller's input is off: no new turn opens while the lock is busy
+    assert (
+        "input:False" in log
+    )  # the caller's input is off: no new turn opens while the lock is busy
     assert log.index("interrupt:True") < log.index("input:False")
 
 
@@ -114,7 +116,9 @@ async def test_a_line_waiting_for_the_callback_record_is_not_spoken_once_the_cal
     assert "say.no_session" not in audits  # nothing was started
 
 
-async def test_a_session_failed_queued_behind_the_connect_is_a_provider_error_of_the_session() -> None:
+async def test_a_session_failed_queued_behind_the_connect_is_a_provider_error_of_the_session() -> (
+    None
+):
     from receptionist.call_wiring import CallEndTrigger, provider_error_ends_call
 
     ports = Ports()
@@ -200,7 +204,7 @@ async def test_a_stop_in_escalation_requested_and_in_returned_to_ai_ends_each_on
         from receptionist.call_wiring import CallEndTrigger
 
         CallEndTrigger(
-            supervisor=lambda: sup,
+            supervisor=lambda sup=sup: sup,
             shutdown=lambda _reason: None,
             tasks=set(),
             audit=lambda _name: None,

@@ -477,7 +477,9 @@ class CallSpendGuard:
                 self._session.input.set_audio_enabled(False)
             except Exception as exc:
                 logger.warning(
-                    "call spend input not switched off: room=%s (%s)", self._room, type(exc).__name__
+                    "call spend input not switched off: room=%s (%s)",
+                    self._room,
+                    type(exc).__name__,
                 )
         try:
             self._end_call(reason)
