@@ -1383,8 +1383,10 @@ class CallShutdown:
         silence: SilenceKeepalive,
         transcript: Any,
         call_log: Any,
+        ports: Any = None,
     ) -> None:
         self._supervisor = supervisor
+        self._ports = ports
         self._transcript = transcript
         self._call_log = call_log
         self._silence = silence
@@ -1438,6 +1440,8 @@ class CallShutdown:
         endpoint = self._endpoint()
         if endpoint is not None:
             await self._step("endpoint", endpoint.aclose())
+        if self._ports is not None:  # after the writes: the tries still running outside the lock
+            await self._step("room_calls", self._ports.settle_late_tries())
         await self._step("trusted", self._trusted.aclose())
         await self._step("frappe", self._frappe.aclose())
 

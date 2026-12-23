@@ -17,7 +17,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Final
+from typing import Any, Final
 
 from livekit import api, rtc
 from livekit.api.twirp_client import ServerError, ServerErrorCode
@@ -42,6 +42,37 @@ _TRACK_SOURCES: Final[Mapping[str, TrackSource]] = {
 }
 
 EffectHandler = Callable[[str], Awaitable[None]]
+
+# The time limit of each kind of LiveKit call. The job's shared HTTP session allows 300 s, so
+# without these one stalled request holds the supervisor's lock, and with it the whole call. A
+# call that reaches its limit is cancelled, never left running. The SDK replays a request only
+# inside the limit (api/_failover.py), so a stalled request gets one attempt per try made here.
+#
+# Revoke and mute, under the lock: the silence check decides afterwards (fail closed).
+REVOKE_LIMIT_S: Final = 2.0
+# Grant, under the lock: staff who cannot be heard must not leave the guest in silence.
+GRANT_LIMIT_S: Final = 2.0
+GRANT_TRIES: Final = 2
+# Remove, under the lock: one try. The same request revokes the token, so it is tried again, but
+# outside the lock.
+REMOVE_LIMIT_S: Final = 2.0
+REMOVE_LATE_TRIES: Final = 3
+# Room metadata, in its own task; no retry here.
+METADATA_LIMIT_S: Final = 3.0
+# Unpublishing our own track has no limit in the SDK (rtc/participant.py). Output is off already.
+UNPUBLISH_LIMIT_S: Final = 2.0
+# Delete the room: one try in the step, the further tries outside the lock. The server's own empty
+# timeout is the last line.
+DELETE_LIMIT_S: Final = 5.0
+DELETE_TRIES: Final = 3
+# How long the shutdown waits for the tries still running outside the lock.
+LATE_TRIES_SETTLE_S: Final = 8.0
+
+
+async def _within(limit_s: float, call: Awaitable[Any]) -> Any:
+    """Await ``call`` for at most ``limit_s``; past it the call is cancelled (TimeoutError)."""
+    async with asyncio.timeout(limit_s):
+        return await call
 
 
 def proto_permission(permission: Permission) -> ParticipantPermission:
@@ -81,23 +112,54 @@ class LiveKitFloorPorts:
         # The last permission sent per identity. An identical update is skipped: a no-op
         # update can revoke the participant's token without reissuing it (livekit#4919).
         self._sent: dict[str, Permission] = {}
+        # The number of the newest step about each identity, and the late tries still running for
+        # it. A newer step cancels them: a late try never undoes what came after it.
+        self._steps: dict[str, int] = {}
+        self._late: dict[str, asyncio.Task[None]] = {}
 
     def forget(self, identity: str) -> None:
         """Drop the cached permission for an identity that has left. A rejoining participant
         starts from the server's default permission, so the next update must be sent."""
         self._sent.pop(identity, None)
 
+    def supersede(self, identity: str) -> int:
+        """A newer step about ``identity`` begins: older late tries are cancelled. Returns the
+        new step's number."""
+        late = self._late.pop(identity, None)
+        if late is not None:
+            late.cancel()
+        step = self._steps.get(identity, 0) + 1
+        self._steps[identity] = step
+        return step
+
+    def is_current(self, identity: str, step: int) -> bool:
+        return self._steps.get(identity) == step
+
     async def set_permission(self, identity: str, permission: Permission) -> None:
         if self._sent.get(identity) == permission:
             return
-        await self._api.room.update_participant(
-            UpdateParticipantRequest(
-                room=self._room_name,
-                identity=identity,
-                permission=proto_permission(permission),
-            )
+        request = UpdateParticipantRequest(
+            room=self._room_name,
+            identity=identity,
+            permission=proto_permission(permission),
         )
-        self._sent[identity] = permission
+        step = self.supersede(identity)
+        # Unknown until confirmed: a request that was cut off may still have been applied, so the
+        # next update is sent even when it equals the last confirmed one.
+        self._sent.pop(identity, None)
+        grant = permission.can_publish
+        limit, tries = (GRANT_LIMIT_S, GRANT_TRIES) if grant else (REVOKE_LIMIT_S, 1)
+        for attempt in range(1, tries + 1):
+            try:
+                await _within(limit, self._api.room.update_participant(request))
+                break
+            except Exception as exc:
+                # No second try once a newer step (a removal) has started.
+                if attempt == tries or not self.is_current(identity, step):
+                    raise
+                logger.warning("permission update not confirmed (%s)", type(exc).__name__)
+        if self.is_current(identity, step):
+            self._sent[identity] = permission
 
     async def mute(self, identity: str) -> None:
         """Advisory only: the room enforces the floor through the permission. A failed mute is
@@ -111,15 +173,18 @@ class LiveKitFloorPorts:
             if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
                 continue
             try:
-                await self._api.room.mute_published_track(
-                    MuteRoomTrackRequest(
-                        room=self._room_name,
-                        identity=identity,
-                        track_sid=pub.sid,
-                        muted=True,
-                    )
+                await _within(
+                    REVOKE_LIMIT_S,
+                    self._api.room.mute_published_track(
+                        MuteRoomTrackRequest(
+                            room=self._room_name,
+                            identity=identity,
+                            track_sid=pub.sid,
+                            muted=True,
+                        )
+                    ),
                 )
-            except ServerError as exc:
+            except (ServerError, TimeoutError) as exc:
                 logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
     def staff_silent(self, identity: str) -> bool:
@@ -166,6 +231,9 @@ class LiveKitSupervisorPorts:
         # The call clock's zero: the state machine arms its timers as times on this clock.
         self._clock_zero = time.monotonic()
         self.floor = LiveKitFloorPorts(api_client, room_name, room)
+        self._room_deleted = False
+        self._delete_late: asyncio.Task[None] | None = None
+        self._late_closed = False
 
     # -- the gate's read side --------------------------------------------------------------
 
@@ -194,7 +262,11 @@ class LiveKitSupervisorPorts:
         local = self._room.local_participant
         for pub in list(local.track_publications.values()):
             if pub.kind == rtc.TrackKind.KIND_AUDIO:
-                await local.unpublish_track(pub.sid)
+                try:
+                    await _within(UNPUBLISH_LIMIT_S, local.unpublish_track(pub.sid))
+                except TimeoutError:
+                    logger.warning("ai audio not unpublished in time")
+                    self.audit("lk.unpublish_timeout")
 
     async def revoke_pending_grants(self) -> None:
         if self._revoke_grants is not None:
@@ -204,7 +276,9 @@ class LiveKitSupervisorPorts:
 
     async def remove_participant(self, identity: str, revoke_token_ts_ms: int) -> None:
         """Remove and revoke the identity's token. LiveKit takes wall-clock seconds, which must
-        be within 60 s of server time, so the supervisor's monotonic value is not used."""
+        be within 60 s of server time, so the supervisor's monotonic value is not used. One try
+        here; a failed one raises, and further tries run outside the lock until a newer step
+        about this identity begins."""
         del revoke_token_ts_ms
         request = RoomParticipantIdentity(
             room=self._room_name,
@@ -212,25 +286,94 @@ class LiveKitSupervisorPorts:
             revoke_token_ts=int(time.time()),
         )
         self.floor.forget(identity)
+        step = self.floor.supersede(identity)
         try:
-            await self._api.room.remove_participant(request)
+            await self._remove_once(request)
+        except Exception:
+            # The late tries keep the first revoke time: a token minted later stays valid.
+            if not self._late_closed and self.floor.is_current(identity, step):
+                self.floor._late[identity] = asyncio.ensure_future(self._remove_late(request, step))
+            raise
+
+    async def _remove_once(self, request: RoomParticipantIdentity) -> None:
+        try:
+            await _within(REMOVE_LIMIT_S, self._api.room.remove_participant(request))
         except ServerError as exc:
             if not _is_not_found(exc):
                 raise
+
+    async def _remove_late(self, request: RoomParticipantIdentity, step: int) -> None:
+        for _ in range(REMOVE_LATE_TRIES):
+            if not self.floor.is_current(request.identity, step):
+                return
+            try:
+                await self._remove_once(request)
+                return
+            except Exception as exc:
+                logger.warning("participant not removed (%s)", type(exc).__name__)
+                await asyncio.sleep(REMOVE_LIMIT_S / 4)
+        self.audit("lk.remove_failed")
+
+    def supersede(self, identity: str) -> None:
+        """``identity`` is admitted again: no late removal may reach it."""
+        self.floor.supersede(identity)
 
     async def delete_room(self) -> None:
+        """One try; a failed one raises, and further tries run outside the lock. A room that is
+        not found is deleted."""
+        if self._room_deleted:
+            return
         try:
-            await self._api.room.delete_room(DeleteRoomRequest(room=self._room_name))
+            await self._delete_once()
+        except Exception:
+            if not self._late_closed and self._delete_late is None:
+                self._delete_late = asyncio.ensure_future(self._delete_again())
+            raise
+
+    async def _delete_once(self) -> None:
+        try:
+            await _within(
+                DELETE_LIMIT_S,
+                self._api.room.delete_room(DeleteRoomRequest(room=self._room_name)),
+            )
         except ServerError as exc:
             if not _is_not_found(exc):
                 raise
+        self._room_deleted = True
+
+    async def _delete_again(self) -> None:
+        for _ in range(DELETE_TRIES - 1):
+            if self._room_deleted:
+                return
+            try:
+                await self._delete_once()
+                return
+            except Exception as exc:
+                logger.warning("room not deleted (%s)", type(exc).__name__)
+        self.audit("lk.delete_failed")
+
+    async def settle_late_tries(self, timeout_s: float = LATE_TRIES_SETTLE_S) -> None:
+        """The shutdown's last wait for the tries outside the lock; what is still running after
+        it is cancelled, and no further one starts."""
+        self._late_closed = True
+        tasks = [task for task in (self._delete_late, *self.floor._late.values()) if task]
+        if not tasks:
+            return
+        _, running = await asyncio.wait(tasks, timeout=timeout_s)
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.wait(running)
 
     async def write_metadata(self, payload: bytes) -> None:
-        await self._api.room.update_room_metadata(
-            UpdateRoomMetadataRequest(
-                room=self._room_name,
-                metadata=payload.decode("utf-8"),
-            )
+        await _within(
+            METADATA_LIMIT_S,
+            self._api.room.update_room_metadata(
+                UpdateRoomMetadataRequest(
+                    room=self._room_name,
+                    metadata=payload.decode("utf-8"),
+                )
+            ),
         )
 
     async def sleep_ms(self, ms: int) -> None:

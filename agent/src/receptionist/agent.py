@@ -1129,6 +1129,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         silence=silence,
         transcript=transcript_writer,
         call_log=call_log,
+        ports=ports,
     )
     ctx.add_shutdown_callback(shutdown)
     if not await runtime.start():
