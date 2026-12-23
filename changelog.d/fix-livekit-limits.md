@@ -1,5 +1,7 @@
 ## Unreleased: limits on LiveKit calls (R2b)
 
+- A call whose job shuts down before the final writes now still sends the unanswered mark and the
+  live-call clear for an open escalation.
 - Every LiveKit API call of the call worker now has a time limit, so a stalled request can no
   longer freeze a call for minutes: revoke and mute 2 s, microphone grant 2 s with one retry,
   removal 2 s with three more tries outside the call's lock, room metadata 3 s, unpublishing the

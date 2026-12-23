@@ -1361,6 +1361,10 @@ class ConnectedOnce:
             logger.warning("call connection not recorded (%s)", type(exc).__name__)
 
 
+# Each of the shutdown's two escalation writes, and its wait for one still in flight, is bounded.
+SHUTDOWN_WRITE_LIMIT_S = 3.0
+
+
 class CallShutdown:
     """The call's shutdown, registered once with ``add_shutdown_callback``. Idempotent; each step
     runs on its own, and a failure is logged by class name only. ``closing`` is read by the
@@ -1384,9 +1388,11 @@ class CallShutdown:
         transcript: Any,
         call_log: Any,
         ports: Any = None,
+        escalations: EscalationMap | None = None,
     ) -> None:
         self._supervisor = supervisor
         self._ports = ports
+        self._escalations = escalations
         self._transcript = transcript
         self._call_log = call_log
         self._silence = silence
@@ -1408,6 +1414,24 @@ class CallShutdown:
             await work
         except Exception as exc:
             logger.warning("shutdown step %s failed (%s)", label, type(exc).__name__)
+
+    async def _escalation_writes(self) -> None:
+        """What the finalizer would have written about an escalation (it does not run past the
+        shutdown): the unanswered mark and the live-call clear, by the same handlers and so with
+        the same keys. Each handler sends nothing when no escalation needs it or its write is
+        already confirmed."""
+        if self._ports is None or self._escalations is None:
+            return
+        await self._step(
+            "settle_marks",
+            settle_escalations(self._escalations, int(SHUTDOWN_WRITE_LIMIT_S * 1000)),
+        )
+        for effect in ("frappe.mark_unanswered_if_pending", "frappe.call_live_clear"):
+            await self._step(effect, self._bounded(self._ports.effect(effect)))
+
+    async def _bounded(self, work: Awaitable[Any]) -> None:
+        async with asyncio.timeout(SHUTDOWN_WRITE_LIMIT_S):
+            await work
 
     async def __call__(self) -> None:
         if self._ran:
@@ -1432,6 +1456,7 @@ class CallShutdown:
             "settle", self._usage_ledger.settle(self._binder, self._binding.reservation_id)
         )
         await self._step("flush", self._lifecycle.flush())
+        await self._escalation_writes()
         await self._step(
             "end_session",
             self._runtime.close(disconnected=self._closing_watch.disconnected),
