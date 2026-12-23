@@ -554,7 +554,8 @@
       "V16a",
       "V16b",
       "V24",
-      "V42"],
+      "V42"
+    ],
     "end_reasons": [
       "guest_hangup",
       "no_show",

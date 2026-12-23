@@ -490,9 +490,9 @@ class CallEndTrigger:
 
     def request_session_failed(self, lost_when: Callable[[], bool]) -> None:
         """A model session failed (``session.failed``). It is T03 while the call is connecting.
-        Queued
-        behind the connect, the state has moved on: then the same failure is a provider error of the
-        session, applied only while ``lost_when`` holds (the session is still the current one)."""
+        Queued behind the connect, the state has moved on: then the same failure is a provider
+        error of the session, applied only while ``lost_when`` holds (the session is still the
+        current one)."""
         sup = self._supervisor()
         spawn_tracked(self._tasks, self._run_failed(sup, lost_when))
 
