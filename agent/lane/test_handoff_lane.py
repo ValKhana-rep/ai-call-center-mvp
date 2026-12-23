@@ -353,8 +353,11 @@ async def _run(
         await inner.aclose()
 
 
-async def test_handoff_lane_ask_live_claim_complete_over_the_real_frappe_site() -> None:
+async def test_handoff_lane_ask_live_claim_complete_over_the_real_frappe_site(
+    lane_record: Callable[[Any], None],
+) -> None:
     ledger = HandoffLedger()
+    lane_record(ledger.results)
     try:
         env = _lane_env()
         creds = _load_credentials(env.creds_file)

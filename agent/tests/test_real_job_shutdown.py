@@ -129,12 +129,15 @@ class Call:
         self.guest.disconnect_reason = rtc.DisconnectReason.CLIENT_INITIATED
         self.job.room.emit("participant_disconnected", self.guest)
 
-    def assert_shut_down_once(self) -> None:
-        assert self.job.errors == []
+    def assert_shut_down_once(
+        self, *, entry_error: str | None = None, call_log_started: bool = True
+    ) -> None:
+        errors = [str(error) for error in self.job.errors]
+        assert errors == ([] if entry_error is None else [entry_error])
         assert self.steps == STEPS  # our shutdown ran, once, every step
         assert [rid for rid, _ in self.binder.settled] == ["res-1"]
         assert self.count(START) == 1
-        assert self.count(END_LOG) == 1
+        assert self.count(END_LOG) == (1 if call_log_started else 0)
         assert self.count(END) == 1
 
 
@@ -178,3 +181,20 @@ async def test_a_lost_room_runs_our_shutdown_once_and_it_makes_the_end_writes(
     await call.job.finished()
     assert call.job.proc._shutdown_fut.result().reason == "room disconnected"
     call.assert_shut_down_once()
+
+
+async def test_an_entrypoint_that_raises_after_the_shutdown_registration_runs_it_once(
+    call: Call, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The entrypoint fails after ``add_shutdown_callback`` and before the call runs. The SDK still
+    # runs the registered callback, once, and our shutdown does its cleanup.
+    def fail_after_registration(room: rtc.Room) -> None:
+        raise RuntimeError("synthetic failure after the registration")
+
+    monkeypatch.setattr(agent, "keep_rpc_untraced", fail_after_registration)
+    call.job.start()
+    await call.job.finished()
+    # the call log starts only once the call is up, which the failure comes before
+    call.assert_shut_down_once(
+        entry_error="synthetic failure after the registration", call_log_started=False
+    )

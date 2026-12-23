@@ -5,8 +5,9 @@ that job built and served. It lives outside agent/tests/ so the hermetic network
 tests/conftest.py keeps blocking the network for every hermetic test.
 
 The test never skips. A missing environment variable, an unreadable credential or a failed check
-is a FAIL. The verdict file is written from a finally block whenever its path is set. It holds no
-timestamps, record names or credentials, so the same outcome gives the same bytes.
+is a FAIL. It registers its ledger with the lane_record fixture, and lane/conftest.py writes the
+verdict file (verdict.py) at session finish. The file holds no timestamps, record names or
+credentials, so the same outcome gives the same bytes.
 
 The verification code is read from the simulated test inbox (BL-01) by the person the job creates
 for it, and typed on the code entry. The code is never written to the verdict or the output.
@@ -19,7 +20,7 @@ import logging
 import os
 import stat
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -42,14 +43,10 @@ from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.secrets import Secret
 from receptionist.session_runtime import SessionRuntime
 
-SCHEMA = "acc-lane-verdict/1"
-SCENARIO = "AH-04-lane"
-# Reserved exit map for the future full ah-check (PR 2): 0 is PASS, the rest FAIL.
-EXIT_MAP = {"0": "PASS", "1": "FAIL", "4": "FAIL", "5": "FAIL", "6": "FAIL"}
+from .verdict import EXIT_MAP, SCENARIO, SCHEMA
 
 ENV_FRAPPE_URL = "ACC_LANE_FRAPPE_URL"
 ENV_CREDS_FILE = "ACC_LANE_CREDS_FILE"
-ENV_VERDICT_PATH = "ACC_LANE_VERDICT_PATH"
 
 BUSINESS_TZ = "America/Jamaica"
 CONTACT_EMAIL = "alex.rivera@example.test"
@@ -146,12 +143,6 @@ class Ledger:
             "checks": sorted(self.checks, key=lambda c: str(c["id"])),
             "exit_map": EXIT_MAP,
         }
-
-
-def write_verdict(path: Path, ledger: Ledger) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(ledger.document(), indent=2, sort_keys=True) + "\n"
-    path.write_text(text, encoding="utf-8")
 
 
 def _required_env(name: str) -> str:
@@ -765,9 +756,11 @@ async def _run(ledger: Ledger, env: LaneEnv, creds: dict[str, ApiCredential]) ->
         await inner.aclose()
 
 
-async def test_ah04_lane_books_over_the_real_frappe_site() -> None:
-    verdict_raw = os.environ.get(ENV_VERDICT_PATH, "").strip()
+async def test_ah04_lane_books_over_the_real_frappe_site(
+    lane_record: Callable[[Any], None],
+) -> None:
     ledger = Ledger()
+    lane_record(ledger.document)
     try:
         env = _lane_env()
         creds = _load_credentials(env.creds_file)
@@ -776,9 +769,6 @@ async def test_ah04_lane_books_over_the_real_frappe_site() -> None:
         ledger.fail("env", str(exc))
     except Exception as exc:
         ledger.fail("scenario", type(exc).__name__)
-    finally:
-        if verdict_raw:
-            write_verdict(Path(verdict_raw), ledger)
     if ledger.verdict != "PASS":
         failure = ledger.document()["first_failure"]
         raise AssertionError(f"ACC lane verdict FAIL (first failure: {failure})")

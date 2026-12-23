@@ -277,8 +277,11 @@ async def _run_stop(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, An
         await inner.aclose()
 
 
-async def test_a_guard_stop_with_a_pending_escalation_ends_in_row_order() -> None:
+async def test_a_guard_stop_with_a_pending_escalation_ends_in_row_order(
+    lane_record: Callable[[Any], None],
+) -> None:
     ledger = RecoveryLedger()
+    lane_record(ledger.results)
     try:
         env = _lane_env()
         creds = _load_credentials(env.creds_file)
