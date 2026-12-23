@@ -671,7 +671,7 @@ The entrypoint (`receptionist_session`) binds the room to a claimed reservation 
 
 | Effect head | Handler |
 |---|---|
-| `ai.hold`, `ai.release_hold` | the conversation hold (a release of T31 or T61 then raises `recovery.ready`, or closes the held session and raises `recovery.failed` when the release fails, so that two AI sessions are never in the room); the silence keep-alive runs on the realtime session while held (`Agent.realtime_llm_session.push_audio`), stopped on release, on session close and at shutdown |
+| `ai.hold`, `ai.release_hold` | the conversation hold (a release of T31 or T61 then raises `recovery.ready`, or closes the held session and raises `recovery.failed` when the release fails, so that two AI sessions are never in the room); the silence keep-alive runs on the realtime session while held (`Agent.realtime_llm_session.push_audio`): one 50 ms frame every 20 s, which is one full chunk of the Google plugin, so every push reaches the Live API; the cost is 0.15 s of input audio per minute of hold. It is stopped on release, on session close and at shutdown |
 | `ai.say*` | the recovery line speaker (S1-5) |
 | `ai.interrupt_if_live` | interrupt the current model session |
 | `ledger.settle` | flush the metadata, emit one usage line, settle the reservation once |
