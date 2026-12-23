@@ -364,7 +364,14 @@ async def test_a_provider_error_ends_the_call_in_every_state_with_an_open_sessio
     assert sup.machine.ended
     assert sup.machine.ctx.end_reason == "provider_error"
     assert sup.machine.ctx.notice == "provider_error"
-    assert "session.close" in ports.log[before:]  # the open session is closed by the end
+    # The open session is closed by the end, and nothing else closes it: the only entry after the
+    # forced interrupt of the stop (which precedes the close, polish 3) is the one close. In a
+    # recovery state the recovery start (revoke, then start) opens a second session, which the end
+    # closes too: that session is the one this check cannot otherwise account for.
+    expected = ["session.close"]
+    if state in cc.RECOVERY_STATES:
+        expected = ["revoke", "start", "session.close", "session.close"]
+    assert [e for e in ports.log[before:] if e != "interrupt"] == expected
     assert _count(after, "frappe.end_session") == 1
     assert _count(after, "frappe.call_log_end") == 1
     assert after[-1] == "frappe.end_session"
