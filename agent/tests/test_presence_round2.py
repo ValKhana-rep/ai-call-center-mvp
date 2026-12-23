@@ -80,7 +80,8 @@ async def test_a_listed_live_person_is_not_silent_on_an_answer_while_connected(
 ) -> None:
     real = RealRoom()
     real.join(STAFF, "s1")
-    presence = RoomPresence(real.room)
+    # Somebody who does not count (a replaced person): the connection stays proven for them.
+    presence = RoomPresence(real.room, counts=lambda _: False)
     _listening(presence)
     ports = LiveKitFloorPorts(server.api, "room-1", presence)  # type: ignore[arg-type]
     await ports.set_permission(STAFF, _revoked())
@@ -150,8 +151,10 @@ async def test_the_runtime_is_free_for_the_next_handoff_after_a_late_commit(
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
         await asyncio.wait_for(slow.sent.wait(), 5)
-        h.room.leave(STAFF_USER)
-        await call.sup.staff_left(STAFF_USER, "s1", "CLIENT_INITIATED")
+        # Still listed, muted: the hold is not released before the reply.
+        h.room.participants[STAFF_USER].track_publications["TR_0"].muted = True
+        h.room.touch("track_muted")
+        assert h.handoff._held
         slow.answer.set()
         await until(lambda: call.state in cc.RECOVERY_STATES or call.state == "ai_active")
         await until(lambda: h.handoff._on_hold is not None and not h.handoff._completing)
