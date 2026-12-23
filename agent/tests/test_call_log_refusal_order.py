@@ -62,6 +62,8 @@ async def call_with(
     credential: ApiCredential,
     trusted_credential: ApiCredential,
     spy: EndTransport,
+    *,
+    staff: str | None = STAFF,
 ) -> AsyncIterator[tuple[Call, CallLogWriter]]:
     context = SessionContext()
     async with (
@@ -78,7 +80,7 @@ async def call_with(
             clock=lambda: site.now,
             audit=audits.append,
             end_reason=lambda: "guest_hangup",
-            staff_user=lambda: STAFF,
+            staff_user=lambda: staff,
         )
         writer.start()
         for _ in range(5):
@@ -121,11 +123,11 @@ async def test_a_refusal_that_clears_with_the_ticket_dropped_stops_there(
 ) -> None:
     audits.clear()
     spy = EndTransport(site, lambda body: "ticket_id" in body, "policy_refused")
-    async with call_with(site, credential, trusted_credential, spy) as (_call, writer):
+    async with call_with(site, credential, trusted_credential, spy, staff=None) as (_call, writer):
         await writer.end(disconnected=False)
     bodies = _bodies(spy)
-    assert len(bodies) == 2
-    assert not _has(bodies[1], "ticket_id") and _has(bodies[1], "staff_user")
+    assert len(bodies) == 2  # no receiver on this call: the body without the ticket is the last
+    assert not _has(bodies[1], "ticket_id")
     assert writer.state == "ended"
     assert audits.count("call_log.ticket_dropped") == 1
     assert audits.count("call_log.staff_dropped") == 0
@@ -139,8 +141,11 @@ async def test_a_refusal_that_clears_only_without_the_receiver_is_reached_in_ord
     async with call_with(site, credential, trusted_credential, spy) as (_call, writer):
         await writer.end(disconnected=False)
     bodies = _bodies(spy)
-    assert len(bodies) == 3  # full (refused), without ticket (refused), ticket without receiver
+    # The fake site also refuses the receiver (no consumed grant) and the ticket (not this
+    # session's): the order runs to the last body, which the site accepts.
+    assert len(bodies) == 4
     assert _has(bodies[2], "ticket_id") and not _has(bodies[2], "staff_user")
+    assert not _has(bodies[3], "ticket_id", "staff_user")
     assert writer.state == "ended"
     assert audits.count("call_log.ticket_dropped") == 1
     assert audits.count("call_log.staff_dropped") == 1
