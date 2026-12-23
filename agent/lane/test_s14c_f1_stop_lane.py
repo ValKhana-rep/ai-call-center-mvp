@@ -14,6 +14,7 @@ call key is printed. It cannot run on a laptop: it needs the lane environment.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -21,8 +22,9 @@ import httpx2
 
 from receptionist import call_contract as cc
 from receptionist import tools
-from receptionist.call_state import CallStateMachine, Event, Refused
+from receptionist.call_state import Refused
 from receptionist.call_wiring import EscalationMap
+from receptionist.supervisor import CallSupervisor
 
 from .test_ah04_lane import (
     RECEPTIONIST,
@@ -70,6 +72,70 @@ class _FlushOnly:
         return None
 
 
+class _Floor:
+    """Floor ports that record nothing: this scenario's staff floor is not under test."""
+
+    async def set_permission(self, identity: str, permission: Any) -> None:
+        return None
+
+    async def mute(self, identity: str) -> None:
+        return None
+
+    def staff_silent(self, identity: str) -> bool:
+        return True
+
+    def ai_silent(self) -> bool:
+        return True
+
+
+class _StopPorts:
+    """The supervisor's ports: the frappe effects go to the real handlers (the worker's adapter
+    routes them the same way), the rest is a no-op. ``run`` keeps the effect names in the order
+    the supervisor ran them."""
+
+    def __init__(self, handlers: dict[str, Any], clock: list[int]) -> None:
+        self._handlers = handlers
+        self._clock = clock
+        self.run: list[str] = []
+        self._floor = _Floor()
+
+    @property
+    def floor(self) -> _Floor:
+        return self._floor
+
+    def now_ms(self) -> int:
+        return self._clock[0]
+
+    def audit(self, name: str) -> None:
+        return None
+
+    async def start_ai_session(self) -> Any:
+        raise AssertionError("the stop path starts no AI session")
+
+    async def unpublish_ai_audio(self) -> None:
+        return None
+
+    async def revoke_pending_grants(self) -> None:
+        return None
+
+    async def remove_participant(self, identity: str, revoke_token_ts_ms: int) -> None:
+        return None
+
+    async def delete_room(self) -> None:
+        return None
+
+    async def write_metadata(self, payload: bytes) -> None:
+        return None
+
+    async def effect(self, name: str) -> None:
+        self.run.append(name)
+        if name in self._handlers:
+            await self._handlers[name](name)
+
+    async def sleep_ms(self, ms: int) -> None:
+        return None
+
+
 async def _run_stop(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, Any]) -> None:
     ref = f"lane-stop-{uuid.uuid4().hex[:12]}"
     inner = httpx2.AsyncHTTPTransport()
@@ -114,39 +180,50 @@ async def _run_stop(ledger: RecoveryLedger, frappe_url: str, creds: dict[str, An
             entry = escalations.current()
             ledger.check("stop.live_activated", entry is not None and entry.live_on is True)
 
-            # The state machine: the call connects, asks for a person (nobody joins), and the
-            # spend guard stops it. The row's ordered effects are read from the contract.
-            machine = CallStateMachine()
-            machine.step(Event(cc.EVENT_CALL_CONNECTED, 1_000, sid="g1"))
-            machine.step(Event(cc.EVENT_AI_ESCALATE, 10_000, live=True, recipients=2))
-            stop = machine.step(Event(cc.EVENT_SPEND_STOP, 20_000))
+            # The real supervisor drives the state machine: the call connects, asks for a person
+            # (nobody joins), and the spend guard stops it. Its own finalization runs the writes.
+            clock = [1_000]
+            ports = _StopPorts(handlers, clock)
+            transitions: list[Any] = []
+            supervisor = CallSupervisor(
+                ports,
+                call_key=ref,
+                guest_identity="lane-guest",
+                on_transition=lambda _event, result: transitions.append(result),
+            )
+            await supervisor.submit(supervisor.event(cc.EVENT_CALL_CONNECTED, sid="g1"))
+            clock[0] = 10_000
+            await supervisor.submit(supervisor.event(cc.EVENT_AI_ESCALATE, live=True, recipients=2))
+            clock[0] = 20_000
+            stop = await supervisor.submit(supervisor.event(cc.EVENT_SPEND_STOP))
+            await asyncio.wait_for(supervisor.done.wait(), timeout=60)
+            await _settle(tasks)
+
+            machine = supervisor.machine
+            ended_row = transitions[-1] if transitions else None
             ledger.check(
                 "stop.row",
                 not isinstance(stop, Refused)
-                and stop.row_id == "C16"
+                and ended_row is not None
+                and ended_row.row_id == "C16"
                 and machine.ctx.end_reason == "max_duration"
                 and machine.ended,
             )
-            if isinstance(stop, Refused):
+            if ended_row is None or isinstance(stop, Refused):
                 return
-            row_order = tuple(name for name in stop.effects if name in STOP_ORDER)
+            row_order = tuple(name for name in ended_row.effects if name in STOP_ORDER)
             ledger.check("stop.order_in_row", row_order == STOP_ORDER)
 
-            # The lane runs the writes in that order and records what ran (names only).
-            run: list[str] = []
-            for name in row_order:
-                try:
-                    await handlers[name](name)
-                except Exception:
-                    run.append(f"{name}:failed")
-                    break
-                run.append(name)
-            await _settle(tasks)
-            ledger.check("stop.order_run", tuple(run) == STOP_ORDER)
+            # The order the supervisor ran the frappe writes in, read from the ports (names only).
+            run = tuple(name for name in ports.run if name in STOP_ORDER)
+            ledger.check("stop.order_run", run == STOP_ORDER)
             entry = escalations.current()
             ledger.check("stop.mark_committed", entry is not None and entry.marked is True)
             ledger.check("stop.live_cleared", entry is not None and entry.live_off is True)
-            ledger.check("stop.call_log_end_ran", "frappe.call_log_end" in run)
+            ledger.check(
+                "stop.call_log_end_ran",
+                "frappe.call_log_end" in run and call.writer.state == "ended",
+            )
             ledger.check("stop.session_ended", call.runtime.state == "ended")
     finally:
         await inner.aclose()
