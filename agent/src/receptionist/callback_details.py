@@ -81,7 +81,9 @@ LINE_1B: Final = (
 )
 LINE_2: Final = "Thank you. And the phone number, please?"
 # Line 3 is spoken with the values (:func:`read_back_line`); the braces are its two slots.
-LINE_3: Final = "I have {name}, and the number {digits}. Is that right?"
+LINE_3: Final = (
+    "I have {name}, and the number {digits}. Is that right? I can't change it once it's noted."
+)
 LINE_4: Final = "Of course. What should it be?"
 LINE_5: Final = "Thank you, that is noted. The front desk team will call you back."
 LINE_6: Final = (
@@ -94,6 +96,17 @@ LINE_7: Final = (
 LINE_8: Final = (
     "I'm sorry, I couldn't save the name and number. Your request is still with the team, but I "
     "can't promise a call back."
+)
+# Line 9: the caller corrects a value after a committed save. Once per call; never line 8.
+LINE_9: Final = (
+    "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
+    "needs correcting, but then I can't promise a call back. Shall I do that?"
+)
+# The message lines (agreed in the build; the wording is new and goes to the owner with line 9).
+LINE_10: Final = "Thank you. I have left the team a message that the details need correcting."
+LINE_11: Final = (
+    "I'm sorry, I couldn't leave that message. Your request is still with the team, but I can't "
+    "promise a call back."
 )
 # Condition a: every result other than committed carries this instruction, never line 5.
 NO_PROMISE: Final = (
@@ -171,6 +184,7 @@ class Reply:
     ask_again: bool = False
     retry: bool = False
     refused: str | None = None
+    which: str | None = None  # "name" or "number": the value that is not usable (never the value)
 
 
 class CallbackCollection:
@@ -194,6 +208,9 @@ class CallbackCollection:
         # session)
         self._seen_names: list[Secret] = []
         self._seen_numbers: list[Secret] = []
+        # after a committed save: "none", "offered" (line 9 asked), "sending" (the message), "done"
+        self._post = "none"
+        self._offer_turn = -1
 
     def __repr__(self) -> str:
         return f"CallbackCollection(state={self._state.name}, result={self._result.name})"
@@ -258,7 +275,9 @@ class CallbackCollection:
         """Check the shape of a value and hold it. A value that is not a name or a number counts as
         wrong; the second wrong one gives line 7. Both held: the read-back is due (line 3, no line
         returned here: the runtime speaks it with :func:`read_back_line`)."""
-        if self._sent or self._result in (Result.SAVED, Result.NOT_SAVED):
+        if self._result is Result.SAVED:
+            return self._after_save()
+        if self._sent or self._result is Result.NOT_SAVED:
             return Reply(refused="sent")
         if self._closed():
             return Reply(refused="closed")
@@ -271,14 +290,14 @@ class CallbackCollection:
             checked = check_name(name)
             if checked is None:
                 self._wrong += 1
-                return self._wrong_value()
+                return self._wrong_value("name")
             new_name = Secret(checked)
             self._seen_names.append(new_name)
         if number is not None:
             checked_number = check_number(number)
             if checked_number is None:
                 self._wrong += 1
-                return self._wrong_value()
+                return self._wrong_value("number")
             new_number = Secret(checked_number)
             self._seen_numbers.append(new_number)
         self._name, self._number = new_name, new_number
@@ -294,10 +313,18 @@ class CallbackCollection:
         self._state = State.READ_BACK
         return Reply()
 
-    def _wrong_value(self) -> Reply:
+    def _wrong_value(self, which: str) -> Reply:
         if self._wrong >= MAX_WRONG:
             return self._give_up()
-        return Reply(ask_again=True, refused="shape")
+        return Reply(ask_again=True, refused="shape", which=which)
+
+    def _after_save(self) -> Reply:
+        """A correction after a committed save: line 9, once. No value is held or saved."""
+        if self._post == "none":
+            self._post = "offered"
+            self._offer_turn = self._turns
+            return Reply(line=LINE_9)
+        return Reply(refused="sent")
 
     def caller_turn_ended(self) -> None:
         self._turns += 1
@@ -306,6 +333,8 @@ class CallbackCollection:
         """The caller changed something after the read-back (line 4). The new value is then read
         back again. After the request left, a correction gets line 8 (or nothing once a result is
         set)."""
+        if self._result is Result.SAVED:
+            return self._after_save()
         if self._sent:
             if self._state is State.SENDING:
                 return Reply(line=LINE_8, refused="sent")
@@ -318,9 +347,8 @@ class CallbackCollection:
         return Reply(refused="no_readback")
 
     def confirm(self) -> Reply:
-        """The caller said yes to the read-back. Allowed only in a NEW caller turn since the read-
-        back,
-        and never with values that were not read back."""
+        """The caller said yes to the read-back. Allowed only in a NEW caller turn since the
+        read-back, and never with values that were not read back."""
         if self._sent or self._result in (Result.SAVED, Result.NOT_SAVED):
             return Reply(refused="sent")
         if self._closed():
@@ -378,6 +406,26 @@ class CallbackCollection:
         self._result = Result.NOT_SAVED
         self._state = State.CLOSED
         return Reply(line=LINE_8)
+
+    def confirm_message(self) -> Reply:
+        """The caller said yes to line 9 in a NEW caller turn: the one message may be sent now."""
+        if self._result is not Result.SAVED:
+            return Reply(refused="closed")
+        if self._post == "none":
+            return Reply(refused="no_offer")
+        if self._post != "offered":
+            return Reply(refused="message_done")
+        if self._turns == self._offer_turn:
+            return Reply(refused="same_turn")
+        self._post = "sending"
+        return Reply()
+
+    def message_done(self, *, left: bool) -> Reply:
+        """The message's answer: line 10 when it was left (committed), line 11 otherwise. Once."""
+        if self._post != "sending":
+            raise CollectionError()
+        self._post = "done"
+        return Reply(line=LINE_10 if left else LINE_11)
 
     def stop(self) -> Reply:
         """An emergency, a transfer, a hold or the end of the call (ends 4, 5, 8): nothing is saved

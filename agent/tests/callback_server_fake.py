@@ -1,19 +1,19 @@
 """In-process fake of the G1 server rows the worker uses in S1-4c G2 (desk-methods.md section 4a).
 
-``ticket.set_callback_details`` (trusted runtime only, keyed, one save per ticket) and ``ticket.escalate``
-for the one message (receptionist principal). An ``httpx2.MockTransport`` handler. Each request is
-recorded as an :class:`Attempt` (principal, method, key, body), so a test can prove the exact key and
-body of every attempt.
+``ticket.set_callback_details`` (trusted runtime only, keyed, one save per ticket) and
+``ticket.escalate`` for the one message (receptionist principal). An ``httpx2.MockTransport``
+handler. Each request is recorded as an :class:`Attempt` (principal, method, key, body), so a test
+can prove the exact key and body of every attempt.
 
 The next answers of the set-details method come from ``plan``, one entry per request, consumed in
 order; once the plan is empty the answer is ``commit``. The entries:
 
-- ``commit``: stored once per ticket; the same key with the same body replays; the same key with other
-  values is 409 ``idempotency_conflict``; a second save of the ticket under another key is 403
-  ``policy_refused``.
+- ``commit``: stored once per ticket; the same key with the same body replays; the same key with
+  other values is 409 ``idempotency_conflict``; a second save of the ticket under another key is
+  403 ``policy_refused``.
 - ``commit_then_timeout``: the save is stored, then the transport times out (a lost answer).
 - ``timeout_before``: the transport times out; nothing is stored.
-- ``hold``: waits until :attr:`CallbackSite.release` is set, then commits (for stop and cancel tests).
+- ``hold``: waits until :attr:`CallbackSite.release` is set, then commits (stop and cancel tests).
 - ``in_progress``: 409 ``operation_in_progress`` (retryable); nothing stored.
 - ``refuse``: 403 ``policy_refused``. ``invalid``: 400 ``invalid_request``. ``conflict``: 409
   ``idempotency_conflict``. ``error``: 500 ``internal_error``.
@@ -57,7 +57,9 @@ def trusted_credential() -> ApiCredential:
 
 def receptionist_credential() -> ApiCredential:
     return ApiCredential(
-        RECEPTIONIST_PRINCIPAL, Secret("MARKER-receptionist-key"), Secret("MARKER-receptionist-secret")
+        RECEPTIONIST_PRINCIPAL,
+        Secret("MARKER-receptionist-key"),
+        Secret("MARKER-receptionist-secret"),
     )
 
 

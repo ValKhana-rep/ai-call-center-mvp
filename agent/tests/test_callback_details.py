@@ -98,10 +98,12 @@ def test_line_9_and_the_message_lines_are_pinned() -> None:
         "I'm sorry, I can't change what I've already noted. I can leave the team a message that it "
         "needs correcting, but then I can't promise a call back. Shall I do that?"
     )
-    assert cd.LINE_10 == "Thank you. I have left the team a message that the details need correcting."
+    assert (
+        cd.LINE_10 == "Thank you. I have left the team a message that the details need correcting."
+    )
     assert cd.LINE_11 == (
-        "I'm sorry, I couldn't leave that message. Your request is still with the team, but I can't "
-        "promise a call back."
+        "I'm sorry, I couldn't leave that message. Your request is still with the team, but I "
+        "can't promise a call back."
     )
 
 
@@ -371,8 +373,10 @@ def test_the_message_is_sent_once_per_call_and_its_result_gives_line_10_or_11() 
     c.correction()
     c.caller_turn_ended()
     assert c.confirm_message().refused is None
-    assert c.message_done(left=True).line == cd.LINE_10
-    assert c.message_done(left=True).promise is False
+    done = c.message_done(left=True)
+    assert done.line == cd.LINE_10 and done.promise is False
+    with pytest.raises(cd.CollectionError):
+        c.message_done(left=True)  # a second answer for the one message is refused
     assert c.confirm_message().refused == "message_done"
     assert c.propose(name="Ada Lovelace").refused == "sent"
 
@@ -400,9 +404,12 @@ def test_message_done_needs_a_message_that_is_sending() -> None:
 def test_a_refused_shape_says_which_value_is_not_usable() -> None:
     c = cd.CallbackCollection()
     c.offer(unanswered=False)
-    assert c.propose(name="1234").which == "name"
-    c.propose(name=NAME)
-    assert c.propose(number="123").which == "number"
+    assert c.propose(name="1234").which == "name"  # the first wrong value says which
+    d = cd.CallbackCollection()
+    d.offer(unanswered=False)
+    d.propose(name=NAME)
+    assert d.propose(number="123").which == "number"
+    assert d.propose(number="+44 abc").line == cd.LINE_7  # the second wrong value gives line 7
 
 
 def test_begin_send_needs_a_confirmed_collection() -> None:
