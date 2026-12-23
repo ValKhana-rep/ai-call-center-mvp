@@ -122,7 +122,7 @@ async def held(tools: ct.CallbackTools) -> None:
 
 async def confirmed(tools: ct.CallbackTools) -> None:
     await held(tools)
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
 
 
 def no_canary(text: str) -> None:
@@ -212,10 +212,12 @@ async def test_a_second_wrong_value_gives_line_7_and_closes() -> None:
     assert site.attempts == []
 
 
-async def test_a_number_given_as_a_whole_number_is_accepted_and_held() -> None:
+async def test_a_whole_number_is_refused_because_it_would_lose_its_leading_zero() -> None:
     tools = make(CallbackSite())
     await offered(tools)
-    assert parsed(await tools.propose_callback_details(NAME, 447700900777))["status"] == "held_both"
+    text = await tools.propose_callback_details(NAME, 447700900777)  # type: ignore[arg-type]
+    assert parsed(text)["status"] == "invalid_arguments"
+    no_canary(text)
 
 
 async def test_a_value_of_the_wrong_type_gives_a_fixed_code_and_no_value() -> None:
@@ -433,7 +435,7 @@ async def test_the_message_is_left_after_line_9_and_a_new_caller_turn() -> None:
     tools = await _saved(site)
     await tools.propose_callback_details("Ada Lovelace", None)
     assert parsed(await tools.confirm_callback_details())["status"] == "refused"  # same turn
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     reply = parsed(await tools.confirm_callback_details())
     assert reply["instruction"].startswith(cd.LINE_10)
     assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_10))
@@ -457,7 +459,7 @@ async def test_the_fixed_message_text_is_the_spec_text_and_names_no_value() -> N
     site = CallbackSite()
     tools = await _saved(site)
     await tools.propose_callback_details(NAME, NUMBER)
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     await tools.confirm_callback_details()
     message = site.methods(RECEPTIONIST_PRINCIPAL, ESCALATE_METHOD)[0].body["summary"]
     assert message == ct.MESSAGE_TEXT + f" Callback ticket: {TICKET}"
@@ -472,7 +474,7 @@ async def test_a_long_ticket_id_leaves_the_id_out_of_the_message() -> None:
     await confirmed(tools)
     await tools.confirm_callback_details()
     await tools.propose_callback_details("Ada Lovelace", None)
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     await tools.confirm_callback_details()
     body = site.methods(RECEPTIONIST_PRINCIPAL, ESCALATE_METHOD)[0].body
     assert body["summary"] == ct.MESSAGE_TEXT
@@ -485,7 +487,7 @@ async def test_a_message_past_its_bound_gives_line_11_and_no_second_message() ->
     await confirmed(tools)
     assert parsed(await tools.confirm_callback_details())["status"] == "saved"
     await tools.propose_callback_details("Ada Lovelace", None)
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     reply = parsed(await tools.confirm_callback_details())
     assert reply["instruction"] == cd.instruction_for(cd.Reply(line=cd.LINE_11))
     assert parsed(await tools.confirm_callback_details())["status"] == "refused"
@@ -496,7 +498,7 @@ async def test_a_message_that_is_not_committed_gives_line_11_and_no_second_messa
     site.escalate_plan = ["error"]
     tools = await _saved(site)
     await tools.propose_callback_details("Ada Lovelace", None)
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     reply = parsed(await tools.confirm_callback_details())
     assert reply["instruction"].startswith(cd.LINE_11)
     assert parsed(await tools.confirm_callback_details())["status"] == "refused"
@@ -526,10 +528,10 @@ async def test_the_canary_is_in_no_result_no_log_record_and_no_repr(
     results.append(await tools.propose_callback_details(NAME, NUMBER))
     results.append(await tools.propose_callback_details("ayla@example.com", None))
     results.append(await tools.propose_callback_details(NAME, NUMBER))
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     results.append(await tools.confirm_callback_details())
     results.append(await tools.propose_callback_details(NAME, None))
-    tools.caller_turn_ended()
+    tools.caller_turn_started()
     results.append(await tools.confirm_callback_details())
     for text in results:
         no_canary(text)
