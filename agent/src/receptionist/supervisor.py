@@ -1437,22 +1437,23 @@ class CallSupervisor:
             self._meta_task = self._spawn(self._write_metadata())
 
     async def _write_metadata(self) -> None:
-        failed = 0
+        failed = tried = 0  # the failures of epoch ``tried``: each epoch has its own tries
         while self._meta_latest is not None and self._meta_latest[0] > self._meta_written:
             epoch, payload = self._meta_latest  # always the newest: never an older one over it
+            if epoch != tried:
+                tried, failed = epoch, 0
             try:
                 await self._ports.write_metadata(payload)
             except Exception as exc:
                 logger.warning("room metadata not written (%s)", type(exc).__name__)
                 self._ports.audit("metadata.write_failed")
                 failed += 1
-                if failed >= METADATA_TRIES:
-                    return  # the next epoch writes again
+                if failed >= METADATA_TRIES and self._meta_latest[0] == epoch:
+                    return  # given up on the newest epoch: the next one writes again
                 await asyncio.sleep(METADATA_RETRY_PAUSE_S)
                 if self._closed:
                     return
                 continue
-            failed = 0
             self._meta_written = epoch
             moved, self._meta_moved = self._meta_moved, asyncio.Event()
             moved.set()

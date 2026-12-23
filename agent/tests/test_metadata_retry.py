@@ -102,5 +102,6 @@ async def test_the_transfer_goes_live_after_one_failed_write() -> None:
 
 def test_the_activation_waits_as_long_as_the_tries_can_take() -> None:
     tries = supervisor_module.METADATA_TRIES
-    longest = tries * room_adapter.METADATA_LIMIT_S + (tries - 1) * 0.5
+    # One older try in flight and its pause, then every try of the newest epoch.
+    longest = (tries + 1) * room_adapter.METADATA_LIMIT_S + tries * 0.5
     assert longest * 1000 <= call_wiring.METADATA_CONFIRM_MS
