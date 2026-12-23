@@ -37,16 +37,20 @@ FINALIZE_RETRY_FIRST_MS = 1_000
 FINALIZE_RETRY_MAX_MS = 30_000
 CLOCK_MAX_MS = 3_600_000
 # P-309 (S1-4c F1): the time limit of one AI session close, measured from the close's start. The
-# pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
-# activity:
-# a speech that does not stop on interruption is cancelled by the SDK after INTERRUPTION_TIMEOUT
-# (speech_handle.py, 5.0 s). Only then does it wait for the last user transcript
-# (session_close_transcript_timeout, 2.0 s, not overridden here) and close the realtime model (a
-# network round trip, not measured: no live call ran for this change). A normal close with a stuck
-# interruption therefore takes about 7 s. The limit is 8 s: that normal case stays inside it, with
-# about one second for the model close. The close runs under the supervisor's lock, and a spend stop
-# waits for that lock within END_BACKSTOP_MS (10 s), so the limit stays below the backstop. Past the
-# limit the session is silenced and its close goes on in a tracked task. Not a live measurement.
+# The pinned livekit-agents 1.8.12 close (agent_session.py _teardown_activity) first drains the
+# activity: a speech that does not stop on interruption is cancelled by the SDK after
+# INTERRUPTION_TIMEOUT (speech_handle.py, 5.0 s). Only then does it wait for the last user
+# transcript (session_close_transcript_timeout, 2.0 s, not overridden here), and it closes the
+# realtime model (a network round trip, not measured: no live call ran for this change).
+#
+# S1-4c F1 review round 2 (P4): the close runs under the supervisor's lock, so a guest hang-up, a
+# transfer and the timers wait for it. The state machine waits at most AI_SILENCE_AFTER_MS (3 s,
+# which covers the 2 s transcript wait; the output stays on until then, because the C14 goodbye is
+# still playing when the close starts, L-66); past that
+# the input and output are silenced and the state machine goes on while the close runs in its
+# tracked task. Only a close still open after AI_CLOSE_LIMIT_MS (8 s in total) counts as missing.
+# Not a live measurement.
+AI_SILENCE_AFTER_MS = 3_000
 AI_CLOSE_LIMIT_MS = 8_000
 
 
@@ -54,8 +58,8 @@ class AISession(Protocol):
     async def aclose(self) -> None: ...
 
     def silence(self) -> None:
-        """Input and output of this session off (no audio in or out). Called only at the close
-        limit (P-309), before the state machine goes on. May raise: nothing is then proven
+        """Input and output of this session off (no audio in or out). Called at the silence
+        window (S1-4c F1, P4), before the state machine goes on. May raise: nothing is then proven
         silent."""
         ...
 
@@ -105,6 +109,7 @@ class CallSupervisor:
         before_finalize: Callable[[int], Awaitable[None]] | None = None,
         on_close_timeout: Callable[[AISession], None] | None = None,
         close_limit_ms: int = AI_CLOSE_LIMIT_MS,
+        silence_after_ms: int | None = None,
     ) -> None:
         self._ports = ports
         # S1-4c PR B: settles the in-flight reset and unanswered mark before end_session (bounded).
@@ -112,6 +117,11 @@ class CallSupervisor:
         # S1-4c F1 (P-309): the worker charges a session that did not close in time (worst case).
         self._on_close_timeout = on_close_timeout
         self._close_limit_ms = close_limit_ms
+        # Never after the limit: a silence window longer than the limit is the limit.
+        silence_after = AI_SILENCE_AFTER_MS if silence_after_ms is None else silence_after_ms
+        self._silence_after_ms = min(silence_after, close_limit_ms)
+        # Sessions already recorded as missing (a close is counted once).
+        self._missing: set[int] = set()
         # Closes that went past the limit and are still running (tracked; see _close_bounded).
         self._closing: set[asyncio.Task[None]] = set()
         # Sessions past the limit that could not be silenced: no second AI session may start
@@ -440,24 +450,40 @@ class CallSupervisor:
             self._ports.audit("ai.close_failed")
 
     async def _close_bounded(self, session: AISession) -> None:
-        """Close one AI session within the limit (P-309). A normal close finishes inside it. Past
-        the limit the session is silenced (input and output off) BEFORE the state machine goes on;
-        the close itself goes on in a tracked task, and its usage is charged once by the worker's
-        hook. If the silencing fails too, no second AI session may start (see _start_recovery)."""
+        """Close one AI session within the windows (P-309, S1-4c F1, P4). A normal close finishes
+        inside the silence window, with its output on: a line still playing (the C14 goodbye, L-66)
+        is heard there. Past the window the session is silenced
+        (input and output off; a failed silencing keeps its rule: no second AI session may start
+        while it is open) and the state machine goes on; the close runs on in a tracked task. A
+        close still open at the limit counts as missing (its usage is charged once by the worker's
+        hook). A close that ends between the two is measured normally."""
         closing = asyncio.ensure_future(self._aclose_one(session))
         try:
-            await asyncio.wait({closing}, timeout=self._close_limit_ms / 1000)
+            await asyncio.wait({closing}, timeout=self._silence_after_ms / 1000)
         except asyncio.CancelledError:
-            # A shutdown cancels the input that waits here. The close goes on in its task, and the
-            # session is recorded as one past the limit, so its usage is never lost unrecorded.
-            self._past_the_limit(session, closing)
+            # A shutdown cancels the wait. The close goes on in its task, recorded as missing.
+            self._silence(session, closing)
+            self._missing_close(session, closing)
             raise
         if closing.done():
             return
-        self._past_the_limit(session, closing)
+        self._silence(session, closing)
+        self._spawn(self._watch_close(session, closing))
 
-    def _past_the_limit(self, session: AISession, closing: asyncio.Task[None]) -> None:
-        self._ports.audit("ai.close_timeout")
+    async def _watch_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        """The rest of the limit after the silence window: a close still open then is missing."""
+        try:
+            await asyncio.wait(
+                {closing}, timeout=(self._close_limit_ms - self._silence_after_ms) / 1000
+            )
+        except asyncio.CancelledError:
+            self._missing_close(session, closing)
+            raise
+        if not closing.done():
+            self._missing_close(session, closing)
+
+    def _silence(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        self._ports.audit("ai.close_silenced")
         self._closing.add(closing)
         closing.add_done_callback(self._closing.discard)
         try:
@@ -468,6 +494,14 @@ class CallSupervisor:
             self._unsilenced += 1
             # Cleared only when the close really finishes: the session is then gone.
             closing.add_done_callback(lambda _task: self._clear_unsilenced())
+
+    def _missing_close(self, session: AISession, closing: asyncio.Task[None]) -> None:
+        if id(session) in self._missing:
+            return
+        self._missing.add(id(session))
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        self._ports.audit("ai.close_timeout")
         if self._on_close_timeout is not None:
             try:
                 self._on_close_timeout(session)

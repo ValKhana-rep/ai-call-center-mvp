@@ -668,6 +668,7 @@ async def test_a_close_past_the_limit_is_silenced_before_the_machine_goes_on() -
     # The machine went on past the close: the session is silent, and the end's writes ran.
     assert sup.machine.ended
     assert "silence" in ports.log and "session.close" not in ports.log  # still closing
+    await settle()  # the limit (here the silence window itself) is counted by the watcher
     assert "ai.close_timeout" in ports.audits
     assert charged == [model]  # charged by the worker's hook, once
     assert ports.unpublished >= 1  # the audio track is unpublished
