@@ -93,9 +93,9 @@ async def test_a_spend_stop_is_stamped_when_it_gets_the_lock_and_is_applied() ->
     shutdowns: list[str] = []
     audits: list[str] = []
     trigger = _trigger(sup, shutdowns, audits)
-    trigger.request(cc.EVENT_SPEND_STOP)
-    await settle()
+    trigger.request(cc.EVENT_SPEND_STOP)  # stamped at five seconds, while queued behind the holder
     ports.now = 10 * SECOND
+    await settle()  # the holder runs first, stamped at ten seconds, and holds the lock
     ports.hang.set()  # the holder finishes: the spend stop gets the lock at ten seconds
     await holder
     await settle()
