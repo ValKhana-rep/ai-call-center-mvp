@@ -139,6 +139,7 @@ class CallSpendGuard:
         self._reason: str | None = None  # the reason of the stop now in effect
         self._held_back: str | None = None  # a stop remembered while staff have the call
         self._duration_over = False
+        self._duration_armed = False
         self._logged: set[str] = set()
         # Sessions attached whose close has not finished: a held-back stop silences each of them.
         self._live: list[Any] = []
@@ -198,7 +199,8 @@ class CallSpendGuard:
 
         A logical call can run several AgentSessions (S1-4b: the first, and one per recovery);
         the guard is one per call and is attached to each of them before it starts. The first
-        attach logs the budget line and starts the max-duration timer; a later one only
+        attach logs the budget line (the max-duration timer starts at :meth:`call_connected`);
+        a later one only
         subscribes to the new session and makes it the one the guard interrupts and binds (until
         it closes: see session_closed). The cumulative cost, the outstanding generations and the
         ceiling carry over.
@@ -228,7 +230,15 @@ class CallSpendGuard:
             s.max_model_turns,
             s.max_call_seconds,
         )
-        self._set_timer(float(s.max_call_seconds), lambda: self.stop("max-duration"))
+
+    def call_connected(self) -> None:
+        """The guest is in the call (``call.connected``): the max-duration timer counts from
+        here, once. Before that the connect timeout ends a call nobody joins."""
+        if self._duration_armed or self._closed:
+            return
+        self._duration_armed = True
+        limit = float(self._settings.max_call_seconds)
+        self._set_timer(limit, lambda: self.stop("max-duration"))
 
     def _set_timer(self, delay: float, fn: Callable[[], None]) -> None:
         handle = (self._schedule_fn or _call_later)(delay, fn)

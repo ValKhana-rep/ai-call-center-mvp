@@ -77,6 +77,20 @@ async def test_the_disconnect_of_our_own_deletion_changes_nothing(
     assert call.ends == ["C10"] and call.reason == "guest_hangup"
 
 
+@pytest.mark.parametrize("present", [True, False])
+async def test_the_guard_counts_its_duration_from_the_connected_call(
+    monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    """Item 19, through the real entrypoint: armed by ``call.connected`` only."""
+    call = Entry(monkeypatch, "started", present=present)
+    task = call.start()
+    await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None, timeout=5)
+    assert call.guard._duration_armed is present
+    await call.shut_down()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_a_shutdown_with_no_end_deletes_the_room(monkeypatch: pytest.MonkeyPatch) -> None:
     call = Entry(monkeypatch, "started", present=True)
     task = call.start()
