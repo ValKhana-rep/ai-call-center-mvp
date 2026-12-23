@@ -11,10 +11,12 @@ expects a dining ticket as part of the AH-04 records.
 
 ## Gotcha: the lane doesn't drive this yet
 
-The current lane does not exercise `request_table` or the full `ah-check`. The lane in
-`agent/lane/test_ah04_lane.py` does not create, read or assert a dining request ticket.
-Its checks are limited to the spa booking records listed in `spa-booking.md`. A green lane run says
-nothing about dining.
+The current lane does not exercise `request_table` or the full `ah-check`. No module in `agent/lane/`
+creates, reads or asserts a dining request ticket. The HD Ticket rows the lane touches are the
+warm-transfer handoff tickets (`staff-handoff.md`, `recovery-after-escalation.md`, and the guard stop in
+`guard-stop-pending-escalation.md`, which also escalates) and the unknown name
+`HD-LANE-UNKNOWN`, which the AH-04 checks use to test a refusal. Those are not dining requests. A green
+lane run says nothing about dining.
 
 The ticket comes in a later lane PR, together with the full `ah-check`. Until then, do not cite a lane
 PASS as dining evidence.

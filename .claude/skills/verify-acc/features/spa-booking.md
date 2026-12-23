@@ -17,14 +17,19 @@ One call from a caller to the spa, with the real HTTP transport to the Frappe si
 4. `propose_booking` with action `book` for the first slot returned. The proposal must be `committed`.
 5. The harness directly approves the pending confirmation. Browser UI is outside this check.
 6. `book` for the same slot. The booking must be `committed`.
-7. The call is closed. The records are read back as Administrator.
+7. The call ends. The end is replayed with the same key and body, and must add no second comment. A
+   `log_call` after the start is refused as `policy_refused`.
+8. The records are read back as Administrator.
+9. A second, fresh call checks the ticket path: an end with an unknown ticket is refused (nothing is
+   written), then the same key without the ticket commits.
 
 The first `book` response is dropped once by `FaultOnceTransport`. The client's single retry must
 resend the same `Idempotency-Key`.
 
 ## What is checked
 
-These are the verdict check ids, as the test asserts them.
+The ids below are the verdict check ids, as the test asserts them. The complete list is
+`REQUIRED_CHECKS` in `test_ah04_lane.py`; a recorded check that is not ok also fails the run.
 
 | Check id | Asserts |
 | --- | --- |
@@ -45,16 +50,26 @@ These are the verdict check ids, as the test asserts them.
 | `event.duration` | The linked Event's length in minutes equals the slot's `ends_at` minus `starts_at`. |
 | `session.count` | Exactly one AI Session has this run's `external_session_ref`. |
 | `call_log.count` | Exactly one TP Call Log named `AI-CALL-<AI Session name>` exists. |
+| `call_log.status` | That TP Call Log is `Completed`. |
+| `call_log.ended` | The writer's end reached `ended` with the end parameters recorded. |
+| `call_log.replay_no_second_comment` | The replayed end adds no second comment to the TP Call Log. |
+| `call_log.log_call_refused` | A `log_call` after the start answers `rejected` with `policy_refused`. |
+| `call_log.ticket_refused` | An end with an unknown ticket answers `rejected` with `policy_refused` (second call). |
+| `call_log.end_replay` | The replayed end answers committed. Recorded, but not in `REQUIRED_CHECKS`; a not-ok value still fails the run. |
+| `call_log.ticket_retry_committed` | The same end key without the ticket commits, and the TP Call Log is `Completed`. |
+| `crm_call_log.count` | Exactly one CRM Call Log named `AI-CRM-CALL-<AI Session name>` exists. |
+| `crm_call_log.placeholders` | Its `from` and `to` are both `0` (no real number). |
 
 A count of 2 on `appointment.count` is how a retry that committed twice would show up.
 
 ## Verdict
 
-PASS needs all 17 checks above present and `ok`. The first failed check ID is kept as
-`first_failure`. `incomplete` appears only when checks are missing and no failure was recorded. See `SKILL.md` for the verdict format.
+PASS needs every id in `REQUIRED_CHECKS` present and `ok`, and no failed check. The first failed check
+ID is kept as `first_failure`. `incomplete` appears only when checks are missing and no failure was
+recorded. See `SKILL.md` for the verdict format.
 
 ## Not covered here
 
-- The full `ah-check` (lifecycle events, CRM Call Log, transcript). Not wired in this lane yet.
+- The full `ah-check` (lifecycle events and the transcript). Not wired in this lane yet.
 - The dining request ticket. See `dining-request-ticket.md`.
 - Other slot services and other caller identities.

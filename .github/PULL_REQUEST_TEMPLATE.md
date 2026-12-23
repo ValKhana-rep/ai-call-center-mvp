@@ -1,44 +1,35 @@
-## Purpose and scope
+## Summary
 
-- Related issue/slice ID:
+- Related issue or slice:
+- Acceptance criteria, and edge paths covered (test names):
 - What this PR changes:
-- What is explicitly **out of scope**:
-- Does it alter any deployed service, VM setting, GitHub hook/ruleset or workflow file? If yes, state authorization:
+- Explicitly out of scope:
+- [ ] No secrets, credentials or real data; synthetic data only.
+- [ ] Authorization (when a workflow, ruleset or deployed service changes; else "not applicable"):
 
-## Contract and security impact
+## Limitations
 
-- Affected API/event/entity contracts:
-- Source-of-truth impact (CRM/booking/outbox):
-- New tool capabilities or permission changes:
-- Secrets, sensitive data, or external data egress changes:
-- Idempotency/failure behavior:
+- Accepted limitations (L-n) or new security limitations, each with the requirement it affects:
 
-## Evidence
+## Validation
 
-- Final head SHA:
-- Local validation commands + results:
-- GitHub CI required checks + result URLs:
-- Independent Opus exact-head review: verdict / SHA / verdict comment link:
-- Findings remediated and retested (re-review after new commit):
-- Screenshots/demonstration (only if UI affected):
+- Pre-PR command and result (PASS or FAIL, per AGENTS.md):
+- Tests seen failing first (names, and the commit that showed the failure):
+- Preview and Demo evidence, if the change deploys (command output or screenshots):
+- What was NOT run live:
 
-## Checklist
+## Self-review
 
-- [ ] Single coherent PR; no unrelated features or workflow drift
-- [ ] Existing native T3/TStack skills unchanged
-- [ ] Fakes/synthetic data for unit tests; no host HOME credential leakage
-- [ ] Format/lint/typecheck/test + required integration checks pass
-- [ ] Permission, negative-path and retry tests included when applicable
-- [ ] API/docs/ADR changed where behavior changed
-- [ ] No new secrets or unauthorized workflow-file permissions
-- [ ] The independent review and CI address exact final head SHA
-- [ ] Merge option follows current native full-send/full-stop policy
+- Checked by the implementer against the full diff (not by the reviewer):
+- Findings found and fixed, with the commit:
 
-## v1.1 traceability and gate readiness
-- Requirement/test IDs (document 11):
-- Dependency slices and upstream pin/license evidence:
-- GATE-00 evidence reference:
-- Author/implementer identity; the reviewer did not author changes:
-- Protected action / direct CRM bypass / uncertain outcome tests (if affected):
-- [ ] All required checks and a valid independent verdict on exact final SHA; stale/missing/malformed verdict blocks merge
-- [ ] No unapproved scope deviation; current acceptance evidence status recorded
+## Review
+
+- Verdict (PASS, FAIL, INCOMPLETE or STALE):
+- Full head SHA reviewed:
+- Round (N):
+
+## Clearances needed
+
+- SOL CLEAR #<n> at <full sha>, when the change touches a sensitive area or a security file:
+- FULL STOP OK #<n> at <full sha>, when the project profile names a Full Stop path:
