@@ -795,3 +795,45 @@ async def test_aclose_closes_the_live_session_once() -> None:
     await sup.aclose()
     await sup.aclose()
     assert ports.log.count("session.close") == 1
+
+
+class TwoGatedPorts(FakePorts):
+    """Each recovery start waits on its own gate (S1-4c F2, P-327): the first one finishes after
+    its timeout, and the retry that the timeout starts waits on the second."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gates = [asyncio.Event(), asyncio.Event()]
+        self.starts: list[FakeSession] = []
+
+    async def start_ai_session(self) -> FakeSession:
+        self.log.append("start")
+        session = FakeSession(self.log)
+        self.starts.append(session)
+        if len(self.starts) <= len(self.gates):
+            await self.gates[len(self.starts) - 1].wait()
+        return session
+
+
+async def test_a_start_returning_after_its_timeout_never_leaves_the_call_without_an_ai() -> None:
+    ports = TwoGatedPorts()
+    sup = _supervisor(ports)
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await settle()  # the first start waits on its gate
+    async with sup._lock:  # the serial queue is busy: the timeout's input is taken first
+        ports.gates[0].set()
+        await settle()  # the start returns and is adopted; its recovery.ready waits for the lock
+        ports.now = 30 * SECOND + 10 * SECOND + 1
+        await sup._dispatch(Event(cc.TIMER_EVENT_PREFIX + cc.TIMER_RECOVERY_START, ports.now))
+    await settle()
+    # T66 closed the session just adopted; the late recovery.ready must not move the call on.
+    assert sup.machine.state == "ai_recovery"
+    assert "ai.recovered" not in ports.audits
+    assert sup.ai_session is None
+    ports.gates[1].set()
+    await settle()
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert sup.ai_session is ports.starts[1]
+    assert ports.log.count("session.close") == 1

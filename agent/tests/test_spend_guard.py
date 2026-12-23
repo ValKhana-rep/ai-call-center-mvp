@@ -989,3 +989,53 @@ def test_a_realtime_model_bound_after_the_late_close_is_owned_by_the_live_sessio
     loop.advance(200.0)
     assert stops == []
     assert late.interrupts == 0
+
+
+class Side:
+    """One audio side of a session (input or output): records each switch, can fail it (P-330)."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.switches: list[bool] = []
+
+    def set_audio_enabled(self, enabled: bool) -> None:
+        self.switches.append(enabled)
+        if self.fail:
+            raise RuntimeError("MARKER-switch")
+
+
+def _guard_with_staff() -> tuple[CallSpendGuard, FakeSession, list[str]]:
+    stops: list[str] = []
+    guard = CallSpendGuard(
+        spend_settings(),
+        "room-1",
+        end_call=stops.append,
+        clock=lambda: 0.0,
+        schedule=Timers(),
+        staff_call=lambda: True,
+    )
+    session = FakeSession()
+    guard.attach(session)
+    guard.bind_current()
+    return guard, session, stops
+
+
+def test_a_generation_opened_after_a_held_back_stop_is_interrupted_again() -> None:
+    # P-330 (a): the stop is held back while staff have the call; a generation the model opens
+    # afterwards is counted, and the session is interrupted again like at the hold-back.
+    guard, session, stops = _guard_with_staff()
+    guard.stop("spend-ceiling")
+    assert session.interrupts == 1 and stops == []
+    start_generation(session)
+    assert session.interrupts == 2
+    assert stops == []
+
+
+def test_a_failed_input_switch_does_not_leave_the_output_on() -> None:
+    # P-330 (b): the input and output switches are separate; one failing does not skip the other.
+    guard, session, stops = _guard_with_staff()
+    session.input = Side(fail=True)  # type: ignore[attr-defined]
+    session.output = Side()  # type: ignore[attr-defined]
+    guard.stop("spend-ceiling")
+    assert session.output.switches == [False]  # type: ignore[attr-defined]
+    assert stops == []
