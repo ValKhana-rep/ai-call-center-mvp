@@ -9,9 +9,11 @@
   end reason and notice `provider_error`, logged `Failed`, the same final writes as a guest
   hang-up. Only the call's current session, not closed by the worker, counts; a late error of an
   old session never ends a call in the staff's part (transfer, staff hold).
-- The AI session close has a 5 s limit (P-309). Past it the session is silenced before the call
-  goes on, its close continues in a tracked task, its usage is charged once at the guard's worst
-  case, and no second AI session starts while an old one could still speak.
+- The AI session close has two windows (P-309, review round 2 P4). A close still open after 3 s is
+  silenced (input and output off) and the call goes on while the close continues in a tracked task;
+  a close still open after 8 s in total counts as missing, and its usage is charged once at the
+  guard's worst case. A close that ends between 3 s and 8 s is measured normally. No second AI
+  session starts while an old one could still speak.
 - A keyed final write (reset, unanswered mark, re-notify) is sent once per check: the client's own
   transport retry can no longer send after the finalize window or after the escalation closed.
 - Contract `acc-receptionist/1`: rows T06, C15 and C16 and vectors V42-V57 (86 rows, 57 vectors).
@@ -19,5 +21,6 @@
   server accepts `provider_error` only with its own line (apps/, separate PR); the worker's
   `call.ended` with that reason is refused until it is merged.
 - Stated limitations (agent/README.md): no goodbye after a budget stop or a provider error (L-65);
-  the C14 goodbye is probably cut (L-66); the 5 s close limit is reasoned from the pinned SDK and not
-  measured against the live provider (L-67). L-4 and L-58 and L-60 are updated.
+  the C14 goodbye is probably cut (L-66); the 3 s silence window and the 8 s close limit are reasoned
+  from the pinned SDK and not measured against the live provider (L-67). L-4 and L-58 and L-60 are
+  updated.
