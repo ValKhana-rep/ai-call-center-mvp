@@ -358,3 +358,13 @@ def test_a_refused_offer_opens_no_window() -> None:
     assert text["status"] == "refused"
     assert tools.window is not None and not tools.window.is_open
     assert tools.window.intervals == []
+
+
+async def test_b5_a_bound_that_passes_before_the_first_send_is_8a() -> None:
+    site = CallbackSite()
+    tools = tools_for(site)
+    tools._budget_s = 0.0
+    await _read_back(tools)
+    text = parsed(await tools.confirm_callback_details())
+    assert text == {"status": "not_saved", "instruction": _said(cd.LINE_8A)}
+    assert site.attempts == []
