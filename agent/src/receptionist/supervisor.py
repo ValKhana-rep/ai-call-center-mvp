@@ -302,6 +302,8 @@ class CallSupervisor:
         # Staff whose failed grant was never undone for certain (neither the revoke nor the
         # removal got its answer): no AI audio until each is shown to be silent.
         self._unshown: set[str] = set()
+        # The person whose failed grant was answered: the row that follows does not remove again.
+        self._answered_out: str | None = None
         # Staff whose microphone was granted, or may have been, and not taken back for certain:
         # for them a mute is no silence.
         self._granted: set[str] = set()
@@ -697,7 +699,8 @@ class CallSupervisor:
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
         # later stamp would move the machine past a timer that fell due meanwhile, which is then
         # refused and dropped. It stays armed and runs right after this step.
-        await self._dispatch(
+        self._answered_out = identity if confirmed else None  # a second try would use up the
+        await self._dispatch(  # silence window of the row that follows
             Event(
                 cc.EVENT_STAFF_DISCONNECTED,
                 at_ms=self._machine.ctx.now,
@@ -706,6 +709,7 @@ class CallSupervisor:
                 locked_out=True,
             )
         )
+        self._answered_out = None
         self._grant_open = False  # settled: the person is out, whatever the grant did
 
     async def _staff_shown_silent(self, but: str | None = None) -> bool:
@@ -863,7 +867,7 @@ class CallSupervisor:
             self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
-            if identity is not None:
+            if identity is not None and identity != self._answered_out:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
                 self._shown_silent(identity)
         elif head == "lk.remove_participants" and arg == "non_agent":
