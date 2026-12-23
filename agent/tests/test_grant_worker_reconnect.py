@@ -441,3 +441,21 @@ async def test_a_server_answer_shows_silence_while_the_worker_reconnects(
     await call.ports.remove_participant(STAFF, 0)
     assert call.ports.floor.staff_silent(STAFF)
     await call.close()
+
+
+async def test_in_the_initial_hold_the_hold_limit_releases_while_the_worker_stays_away(
+    server: SocketServer,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+) -> None:
+    """Row T31: the person was never claimed, so never granted a microphone."""
+    async with _held_call(
+        server, site, credential, trusted_credential, initial_hold_max_ms=2_000
+    ) as (call, h, hold, _):
+        h.handoff._hold = 30
+        h.room.join(STAFF_USER, live_mic())  # the runtime holds; no join notice for the machine
+        await until(lambda: hold.held)
+        _worker(call, h, DOWN)
+        call.sup.arm_timers()
+        await until(lambda: call.state == cc.STATE_AI_ACTIVE and not hold.held, 10)
