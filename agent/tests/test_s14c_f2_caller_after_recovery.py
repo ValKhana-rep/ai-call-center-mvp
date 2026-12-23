@@ -17,7 +17,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from livekit.agents import Agent, llm
+from livekit.agents import Agent, AgentSession, llm
+from livekit.agents.llm import FunctionToolCall
 
 from receptionist import recovery
 from receptionist.agent import Receptionist
@@ -32,6 +33,7 @@ from receptionist.model_session import ModelSession
 from receptionist.recovery import RecoveryContext, RecoveryStarter, build_call_block
 from tests.booking_support import CONFIRM, OWN_APPOINTMENT, OWN_VERSION, seed_booking
 from tests.contract_fake import FakeSite
+from tests.fake_llm import FakeLLM, FakeLLMResponse
 from tests.session_support import CALLER_EMAIL, COMPLETE, Call, open_call, seed_contacts
 from tests.test_caller_channel import CALLER, OTHER, SLOT_1400, SLOT_1500, FakeParticipant, wrong
 
@@ -512,11 +514,10 @@ async def test_a_booking_committed_while_a_real_agent_session_closes_gets_the_ma
     trusted_credential: ApiCredential,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 1, B2: the SDK waits for a running tool, it does not cancel it. A real AgentSession
-    closes while the booking this session sent is still held, and the booking commits afterwards.
-    The seed must say that a booking was made, never that nothing was."""
-    from livekit.agents import AgentSession
-
+    """Round 1, B2: the SDK waits for a running tool, it does not cancel it. A real, started
+    AgentSession whose model calls ``book`` is closed while the server still holds the booking:
+    the close does not end before the tool does, the booking commits, and the seed says that a
+    booking was made, never that nothing was."""
     async with rig(site, credential, trusted_credential) as r:
         agent = r.recover()
         await verify(r, agent)
@@ -532,13 +533,30 @@ async def test_a_booking_committed_while_a_real_agent_session_closes_gets_the_ma
             return await real(method, params, **kwargs)
 
         r.call.client.call = held  # type: ignore[method-assign]
-        booking = asyncio.ensure_future(agent._booking.tools.book(SLOT_1400))
-        await sent.wait()
-        ms = ModelSession(AgentSession(), lambda usage, token=None: None, agent=agent)
-        await ms.aclose()  # the real session closes while the booking is still sent
-        assert ms.booking_record() == "unsettled"  # the outcome is open when the close ends
-        release.set()  # the server commits the booking after the close
-        await booking
+        script = FakeLLMResponse(
+            input="book it",
+            content="",
+            ttft=0,
+            duration=0,
+            tool_calls=[
+                FunctionToolCall(
+                    name="book", arguments=json.dumps({"slot_id": SLOT_1400}), call_id="call-1"
+                )
+            ],
+        )
+        session: AgentSession[None] = AgentSession(llm=FakeLLM(fake_responses=[script]))
+        await session.start(agent)
+        run = session.run(user_input="book it")  # the model calls the tool
+        await asyncio.wait_for(sent.wait(), 5)
+        ms = ModelSession(session, lambda usage, token=None: None, agent=agent)
+        closing = asyncio.ensure_future(ms.aclose())
+        done, _ = await asyncio.wait({closing}, timeout=0.2)
+        assert not done  # the SDK waits for the running tool
+        assert ms.booking_record() == "unsettled"
+        release.set()  # the server commits the booking while the session closes
+        await asyncio.wait_for(closing, 5)
+        with suppress(Exception):
+            await run
         r.call.client.call = real  # type: ignore[method-assign]
         assert ms.booking_record() == "made"
         seed = await seed_of(monkeypatch, booking=record_of(agent))
