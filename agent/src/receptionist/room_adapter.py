@@ -49,6 +49,8 @@ _TRACK_SOURCES: Final[Mapping[str, TrackSource]] = {
 }
 
 EffectHandler = Callable[[str], Awaitable[None]]
+# Whether the held AI is silent, given every local audio publication.
+HeldSilent = Callable[[list[Any]], bool]
 
 # The time limit of each kind of LiveKit call. The job's shared HTTP session allows 300 s, so
 # without these one stalled request holds the supervisor's lock, and with it the whole call. A
@@ -114,7 +116,14 @@ def _is_not_found(exc: ServerError) -> bool:
 class LiveKitFloorPorts:
     """:class:`receptionist.floor.FloorPorts` over the room server and the worker's room."""
 
-    def __init__(self, api_client: api.LiveKitAPI, room_name: str, room: rtc.Room) -> None:
+    def __init__(
+        self,
+        api_client: api.LiveKitAPI,
+        room_name: str,
+        room: rtc.Room,
+        held_silent: HeldSilent | None = None,
+    ) -> None:
+        self._held_silent = held_silent
         self._api = api_client
         self._room_name = room_name
         self._room = room
@@ -227,11 +236,14 @@ class LiveKitFloorPorts:
         return down and sent is not None and not sent.can_publish
 
     def ai_silent(self) -> bool:
-        """True when the agent has no local audio publication left."""
-        return not any(
-            pub.kind == rtc.TrackKind.KIND_AUDIO
+        """True when the agent has no local audio publication left, or ``held_silent`` shows that
+        the held AI is silent on the ones it has."""
+        published = [
+            pub
             for pub in self._room.local_participant.track_publications.values()
-        )
+            if pub.kind == rtc.TrackKind.KIND_AUDIO
+        ]
+        return not published or (self._held_silent is not None and self._held_silent(published))
 
 
 class LiveKitSupervisorPorts:
@@ -241,6 +253,8 @@ class LiveKitSupervisorPorts:
     reused). ``effects`` maps an effect head to a handler that receives the full effect name;
     the ``ai.say*`` family shares the ``ai.say`` key. ``revoke_grants`` is the handoff grant
     revocation run before any recovery session. ``audit`` receives event names only.
+    ``held_silent`` answers for a held AI whose track is still published; without it such an AI
+    is never silent.
     """
 
     def __init__(
@@ -253,6 +267,7 @@ class LiveKitSupervisorPorts:
         effects: Mapping[str, EffectHandler] | None = None,
         revoke_grants: Callable[[], Awaitable[None]] | None = None,
         audit: Callable[[str], None] | None = None,
+        held_silent: HeldSilent | None = None,
     ) -> None:
         self._api = api_client
         self._room_name = room_name
@@ -264,7 +279,7 @@ class LiveKitSupervisorPorts:
         self._tool_refusals: set[str] = set()
         # The call clock's zero: the state machine arms its timers as times on this clock.
         self._clock_zero = time.monotonic()
-        self.floor = LiveKitFloorPorts(api_client, room_name, room)
+        self.floor = LiveKitFloorPorts(api_client, room_name, room, held_silent)
         self._room_deleted = False
         self._delete_late: asyncio.Task[None] | None = None
         self._late_closed = False

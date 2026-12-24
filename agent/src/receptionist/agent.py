@@ -113,7 +113,7 @@ from receptionist.handoff_endpoint import (
 from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
-from receptionist.model_session import ModelSessionFactory, worst_booking_record
+from receptionist.model_session import ModelSessionFactory, held_ai_silent, worst_booking_record
 from receptionist.presence import RoomPresence
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
@@ -1195,6 +1195,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         ),
         revoke_grants=revoke_grants,
         audit=_audit_line,
+        held_silent=lambda published: held_ai_silent(hold, current_agent_session(), published),
     )
 
     connected_once = ConnectedOnce(

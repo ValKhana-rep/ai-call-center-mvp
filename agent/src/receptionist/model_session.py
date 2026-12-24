@@ -57,11 +57,12 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
     (:meth:`ModelSessionFactory.discard`, closed by the SDK's own ``aclose``). True when all of it
     is gone.
 
-    The one place that reads private names of the pinned livekit-agents 1.8.12 (a test fails when
-    they change). ``AgentSession.start`` starts RoomIO, then the activity in its own task; when
-    either raises it closes neither, and ``aclose()`` returns at once because ``_started`` is
-    false (agent_session.py:1346). So the RoomIO (room listeners, stream handlers, tasks), our
-    published track and the activity (the realtime model session, its tasks) are closed here."""
+    With :func:`held_ai_silent` the one place that reads private names of the pinned
+    livekit-agents 1.8.12 (a test fails when they change). ``AgentSession.start`` starts RoomIO,
+    then the activity in its own task; when either raises it closes neither, and ``aclose()``
+    returns at once because ``_started`` is false (agent_session.py:1346). So the RoomIO (room
+    listeners, stream handlers, tasks), our published track and the activity (the realtime model
+    session, its tasks) are closed here."""
     try:
         room_io: Any = session._room_io
         activities = [a for a in (session._activity, session._next_activity) if a is not None]
@@ -119,6 +120,37 @@ async def close_failed_start(session: AgentSession[Any]) -> bool:
         logger.warning("failed start still closing at the limit")
         return False
     return task.result()
+
+
+def held_ai_silent(hold: Any, session: Any, published: Iterable[Any]) -> bool:
+    """Whether the held AI, whose track stays published for T31, is silent (floor-control.md
+    section 3). ``published`` is every local audio publication. All of it is read at one moment,
+    with no await; whatever is missing, raises or is unknown is not silent.
+
+    Output off is not enough: a generation takes its audio output when it starts
+    (agent_activity.py:4534), so one from before the hold could still send frames. For the same
+    reason a good answer stays good while the output is off: no later one has a way to the
+    track."""
+    try:
+        output = session._room_io._audio_output  # voice/room_io/_output.py
+        speech, flushing = session.current_speech, output._flush_task
+        return (
+            hold.settled is True
+            and session.output.audio_enabled is False
+            and all(pub.sid == output._publication.sid for pub in published)
+            and (speech is None or speech.done() is True)
+            # The playout: no open segment, no frame waiting, in hand or half filled, and an
+            # empty source (clear_buffer alone does not empty it).
+            and output._pushed_duration == 0
+            and output._audio_buf.empty() is True
+            and output._audio_bstream.buffered_duration == 0
+            and output._forwarding_idle.is_set() is True
+            and (flushing is None or flushing.done() is True)
+            and output._audio_source.queued_duration == 0
+        )
+    except Exception as exc:
+        logger.debug("held ai not shown silent (%s)", type(exc).__name__)
+        return False
 
 
 class UsageSink(Protocol):

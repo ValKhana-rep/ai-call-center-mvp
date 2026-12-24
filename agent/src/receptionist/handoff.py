@@ -1287,6 +1287,11 @@ class ConversationHold:
     def held(self) -> bool:
         return self._on
 
+    @property
+    def settled(self) -> bool:
+        """Held, and no interrupt of this hold still runs."""
+        return self._on and all(task.done() for task in self._tasks)
+
     def __call__(self, held: bool) -> None:
         if held:
             self.hold()

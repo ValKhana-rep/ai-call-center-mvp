@@ -902,6 +902,12 @@ class CallSupervisor:
             if not shown:
                 self._grant_failed = self._grant_unsent = True
                 raise FloorError("another staff member is not shown to be silent")
+            # The hold can be released between the good check and here (a release owed since an
+            # earlier staff member left): asked again, with no wait before the request. From here
+            # to the answer such a release waits (``_granting``). After T41 no AI is open.
+            if self._machine.state not in STAFF_CALL_STATES and not self._floor.silent(cc.FLOOR_AI):
+                self._grant_failed = self._grant_unsent = True
+                raise FloorError("the AI is not silent any more")
             if identity is not None:
                 self._granted.add(identity)  # from the send: an unanswered grant may work
             try:
