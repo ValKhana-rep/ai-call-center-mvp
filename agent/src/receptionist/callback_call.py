@@ -47,7 +47,7 @@ from receptionist.guest_context import PLACEHOLDER
 from receptionist.recovery import RECOVERY_PREAMBLE
 from receptionist.secrets import Secret
 from receptionist.tools import KeyLedger
-from receptionist.transcript import IssuedCodes
+from receptionist.transcript import IssuedCodes, redact_text
 from receptionist.verification import COMPLETE_METHOD
 
 logger = logging.getLogger("receptionist.callback_call")
@@ -79,6 +79,8 @@ CALLBACK_INSTRUCTIONS: Final = (
     "- Call confirm_callback_details only after the caller said yes in a later reply. When it "
     "answers same_turn, ask once more whether it is right and wait for the answer.\n"
     "- When the caller says no, call decline_callback_details.\n"
+    "- When the caller asks to hear the details again, call propose_callback_details again with "
+    "both values, then read them back.\n"
     "- A refused, stopped, recovered or failed result says nothing about a save: claim nothing.\n"
     "- A status saved is not a promise of a call. Promise a call back only when the result of the "
     "save holds in its instruction the exact sentence that promises it, and say that sentence.\n"
@@ -153,8 +155,8 @@ class CallbackCall:
         self._session_starts: list[float] = [clock()]
         self._armed = False  # the question was spoken: a caller turn from now on can answer it
         self._speaking = False  # the AI began to speak after the last tool result
-        self._texts: dict[str, str] = {}  # the latest transcription of each of the caller's turns
-        self._at_arm: dict[str, str] = {}
+        self._ids: set[str] = set()  # the caller's turns that had words (the provider's item ids)
+        self._ids_at_arm: frozenset[str] = frozenset()
         # test doubles of the client may have no observers
         observe = getattr(trusted, "add_observer", None)
         if observe is not None:
@@ -193,6 +195,8 @@ class CallbackCall:
                 may_collect=self._may_collect,
                 say=self._say,
             )
+        elif self.tools.ticket_id != ticket_id:
+            return None  # the collection belongs to the first ticket and saves to it only
         result = json.loads(self.tools.offer(callback_committed=True, unanswered=unanswered))
         if result.get("status") != "offered":
             return None
@@ -201,6 +205,8 @@ class CallbackCall:
     # --- the ends ---------------------------------------------------------------------------------
 
     def stop(self, end: End) -> None:
+        # Before the first offer there is nothing to stop: an earlier emergency does not prevent a
+        # later offer, when the caller asks for a callback and the ticket is saved (wanted).
         if self.tools is not None:
             self.tools.stop(end)
 
@@ -261,18 +267,18 @@ class CallbackCall:
             self._speaking = True
         elif old == "speaking" and self._speaking and not self._armed:
             self._armed = True
-            self._at_arm = dict(self._texts)
+            self._ids_at_arm = frozenset(self._ids)
 
     def transcribed(self, item_id: str | None, text: str) -> None:
-        """The caller's words, as the speech provider transcribed them (interim or final). After
-        the question was spoken, new words are the caller's turn: only then can a confirm count.
-        A repeat of what was already there (the final of an earlier turn) is not new."""
-        words = text.strip()
-        if not any(char.isalnum() for char in _TAG.sub("", words)):
+        """The caller's words, as the speech provider transcribed them (interim or final). They
+        count as an answer only under an item id that had no words when the question ended: the
+        Google plugin gives each model turn a new id, so more words under an old id are the rest
+        of what was said before or during the question."""
+        if not any(char.isalnum() for char in _TAG.sub("", text)):
             return  # "...", "<noise>": no words
-        key = item_id or ""
-        new = item_id is None or self._at_arm.get(key) != words
-        self._texts[key] = words
+        new = item_id is None or item_id not in self._ids_at_arm
+        if item_id is not None:
+            self._ids.add(item_id)
         if self._armed and new and self.tools is not None:
             self.tools.collection.caller_turn_started()
 
@@ -388,6 +394,14 @@ class CallbackCall:
             return mask_text(text, HeldValues(names=names, numbers=numbers))
         except MaskError:
             return _MASKED
+
+    def mask_written(self, text: str) -> str:
+        """A text the model wrote for the server. While the window is open and nothing has been
+        proposed, no value is known: the transcript's general rules apply meanwhile."""
+        masked = self.mask(text)
+        if self.window.is_open and not any(self.masking_values()):
+            masked = redact_text(masked, IssuedCodes())[0]
+        return masked
 
     def filter_history(self, history: llm.ChatContext) -> llm.ChatContext:
         """The caller's and the AI's turns of one session, for the transcript and the recovery:

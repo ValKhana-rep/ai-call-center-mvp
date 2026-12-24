@@ -604,7 +604,7 @@ class Receptionist(Agent):
         """A model-written text without the values the caller gave for the callback."""
         if self._callback is None or not isinstance(text, str):
             return text
-        return self._callback.mask(text)
+        return self._callback.mask_written(text)
 
     def _escalating(self, request_type: str) -> None:
         if self._callback is not None:  # before anything is sent
