@@ -116,3 +116,26 @@ async def test_the_sdks_own_disconnect_is_no_lost_room(
     await call.shut_down()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_stalled_deletion_of_a_lost_room_costs_the_writes_no_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2: C17 deletes before its final writes; a lost room's deletion is not waited for."""
+    call = Entry(monkeypatch, "started", present=True)
+    stalled = True
+
+    async def delete(*_args: object, **_kwargs: object) -> None:
+        if stalled:
+            await asyncio.Event().wait()
+
+    call.api.room.delete_room.side_effect = delete
+    task = call.start()
+    await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None, timeout=5)
+    await _lose_the_room(call)
+    await _until(lambda: "frappe.call_log_end" in call.effects, timeout=2)
+    stalled = False
+    await call.finished(task)
+    await call.shut_down()
+    assert call.ends == ["C17"] and call.runtime.ends == 1
+    assert call.api.room.delete_room.await_count >= 2  # the shutdown confirms the deletion
