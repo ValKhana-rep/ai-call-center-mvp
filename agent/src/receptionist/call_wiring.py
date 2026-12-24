@@ -96,6 +96,7 @@ HOLD_END_HOW: Final[dict[str, str]] = {
     "T71": "return_to_ai",
     "T72": "hang_up",
     "T74": "limit",
+    "T34": "staff_left",
     "T75": "staff_left",
     "T78": "staff_left",
 }
@@ -1466,6 +1467,10 @@ class CallShutdown:
             "end_session",
             self._runtime.close(disconnected=caller_left(self._supervisor)),
         )
+        # Nobody stays in the room, but only once every record is written: a deletion that
+        # stalls holds up none of them. A no-op once a step has deleted it.
+        if self._ports is not None:
+            await self._step("room", self._ports.delete_room())
         handoff = self._handoff()
         if handoff is not None:
             await self._step("handoff", handoff.aclose())

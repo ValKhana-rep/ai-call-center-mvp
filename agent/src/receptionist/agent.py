@@ -25,9 +25,10 @@ import textwrap
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from dotenv import load_dotenv
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -109,6 +110,7 @@ from receptionist.hold_capability import load_call_action_key
 from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
 from receptionist.model_session import ModelSessionFactory, worst_booking_record
+from receptionist.presence import RoomPresence
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
@@ -829,6 +831,13 @@ server = AgentServer()
 call_binder: CallBinder = GuestLedgerBinder()
 
 
+# What the SDK's job runner disconnects with when it shuts the job down (job_proc_lazy_main).
+OWN_DISCONNECTS: Final = (
+    rtc.DisconnectReason.CLIENT_INITIATED,
+    rtc.DisconnectReason.AGENT_ERROR,
+)
+
+
 def _audit_line(name: str) -> None:
     logger.info("call audit %s", name)
 
@@ -937,7 +946,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         runtime,
         call_key=external_ref(binding.call_key),
         audit=_audit_line,
-        end_reason=lambda: supervisor_ref.machine.ctx.end_reason,
+        end_reason=lambda: supervisor_ref.end_reason,
         staff_user=lambda: handoff.completed_staff_user if handoff is not None else None,
         # The transcript's instant of the transition into ended: the same end time as its own.
         ended_at=lambda: transcript.ended_at,
@@ -1052,10 +1061,12 @@ async def receptionist_session(ctx: JobContext) -> None:
         if handoff is not None:
             await handoff.withdraw_pending()
 
+    # P-363: everything that reads who is in the room reads this, never the room itself.
+    room = cast(rtc.Room, RoomPresence(ctx.room, counts=lambda i: supervisor_ref.takes_part(i)))
     ports = LiveKitSupervisorPorts(
         ctx.api,
         ctx.room.name,
-        ctx.room,
+        room,
         start_session=starter.start,
         effects=build_effects(
             hold=hold,
@@ -1152,10 +1163,23 @@ async def receptionist_session(ctx: JobContext) -> None:
             route_left(supervisor, ports, binding.guest_identity, participant),
         )
 
-    ctx.room.on("participant_connected", on_participant_connected)
-    ctx.room.on("participant_disconnected", on_participant_disconnected)
+    def on_connection_state_changed(state: int) -> None:
+        supervisor.room_away(state != rtc.ConnectionState.CONN_CONNECTED)
+
+    room.on("participant_connected", on_participant_connected)
+    room.on("participant_disconnected", on_participant_disconnected)
+    room.on("connection_state_changed", on_connection_state_changed)
+
+    # The SDK has tried to reconnect before it sends this, and it ends the job in any case.
+    def on_room_disconnected(reason: Any = None) -> None:
+        if reason in OWN_DISCONNECTS:  # the SDK's own, before our shutdown callbacks run
+            return
+        supervisor.note_room_lost()
+        spawn_tracked(tasks, supervisor.room_lost())
+
+    ctx.room.on("disconnected", on_room_disconnected)
     # A participant who joined before the agent fires no event: route each as a join.
-    for participant in list(ctx.room.remote_participants.values()):
+    for participant in list(room.remote_participants.values()):
         on_participant_connected(participant)
 
     started = False
@@ -1204,11 +1228,13 @@ async def receptionist_session(ctx: JobContext) -> None:
             room_name=binding.call_key,
             minter=livekit_minter(settings.handoff),
             on_transferred=handoff_committed,
+            on_late_commit=supervisor.late_commit,
+            escalation=lambda: supervisor.machine.ctx.escalations,
             remove_participant=remove_participant,
             notify=notify,
             on_hold=hold,
             warm_transfer_tickets=lambda: warm,
-            caller_present=lambda: binding.guest_identity in ctx.room.remote_participants,
+            caller_present=lambda: binding.guest_identity in room.remote_participants,
             admitting=supervisor.admitting,
             admit=supervisor.admit_staff,
             may_complete=supervisor.may_complete,
@@ -1221,7 +1247,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             failed=handoff.withdraw_ungranted,
             committed=lambda: handoff.server_committed,
         )
-        handoff.attach(ctx.room)
+        handoff.attach(room)
 
         # One listener per worker process serves every call; this call only registers with it.
         async def call_action(

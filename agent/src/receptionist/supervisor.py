@@ -69,6 +69,10 @@ ADOPT_ROW = "T62"
 # Not a live measurement.
 AI_SILENCE_AFTER_MS = 3_000
 AI_CLOSE_LIMIT_MS = 8_000
+# P-363: the longest the worker's connection may be away before the call ends (T07, C17).
+ROOM_AWAY_LIMIT_MS = 60_000
+# The longest the shutdown waits for the step ahead of a noted room loss.
+ROOM_LOST_WAIT_S = 5.0
 # The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
@@ -298,6 +302,8 @@ class CallSupervisor:
         # Staff whose failed grant was never undone for certain (neither the revoke nor the
         # removal got its answer): no AI audio until each is shown to be silent.
         self._unshown: set[str] = set()
+        # The person whose failed grant was answered: the row that follows does not remove again.
+        self._answered_out: str | None = None
         # Staff whose microphone was granted, or may have been, and not taken back for certain:
         # for them a mute is no silence.
         self._granted: set[str] = set()
@@ -313,6 +319,10 @@ class CallSupervisor:
         self._tasks: set[asyncio.Task[Any]] = set()
         # The pauses before a next recovery try that are running now.
         self._pauses: set[asyncio.Task[Any]] = set()
+        # The hard end of the loss of the worker's connection that is running now, if any.
+        self._away: set[asyncio.Task[Any]] = set()
+        # The room was lost before the call ended or shut down: noted at once.
+        self._lost = False
         self._timer: asyncio.TimerHandle | None = None
         # The escalation count at which the worker refused admissions (recovery or return to AI).
         self._admissions_closed_at: int | None = None
@@ -408,6 +418,12 @@ class CallSupervisor:
         if self._admitted is None or self._admitted[0] != self._machine.ctx.escalations:
             return None
         return self._admitted[1]
+
+    def takes_part(self, identity: str) -> bool:
+        """The guest, the staff of the call and the admitted one: nobody else's wait holds
+        anything up (P-363)."""
+        staff = (self._machine.ctx.staff.identity, self._admitted_identity())
+        return identity == self._guest_identity or identity in staff
 
     def _identity_for(self, role: str) -> str | None:
         if role == cc.ROLE_GUEST:
@@ -551,6 +567,8 @@ class CallSupervisor:
             self._granting = False
             if self._machine.ended or self._machine.state not in cc.RECOVERY_STATES:
                 self._cancel_pauses()
+            if self._machine.ended:
+                self.room_away(False)
 
     def _cancel_pauses(self) -> None:
         for pause in self._pauses:
@@ -678,7 +696,7 @@ class CallSupervisor:
             committed = self._machine.state in STAFF_CALL_STATES
         # A person who was never granted anything has nothing to be shown silent about.
         if confirmed:
-            self._granted.discard(identity)
+            self._shown_silent(identity)
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
             self._doubtful.add(identity)
@@ -687,7 +705,8 @@ class CallSupervisor:
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
         # later stamp would move the machine past a timer that fell due meanwhile, which is then
         # refused and dropped. It stays armed and runs right after this step.
-        await self._dispatch(
+        self._answered_out = identity if confirmed else None  # a second try would use up the
+        await self._dispatch(  # silence window of the row that follows
             Event(
                 cc.EVENT_STAFF_DISCONNECTED,
                 at_ms=self._machine.ctx.now,
@@ -696,6 +715,7 @@ class CallSupervisor:
                 locked_out=True,
             )
         )
+        self._answered_out = None
         self._grant_open = False  # settled: the person is out, whatever the grant did
 
     async def _staff_shown_silent(self, but: str | None = None) -> bool:
@@ -853,7 +873,7 @@ class CallSupervisor:
             self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
-            if identity is not None:
+            if identity is not None and identity != self._answered_out:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
                 self._shown_silent(identity)
         elif head == "lk.remove_participants" and arg == "non_agent":
@@ -1344,6 +1364,61 @@ class CallSupervisor:
             )
         )
 
+    @property
+    def end_reason(self) -> str | None:
+        """The one end reason of every writer: the machine's, else that of a noted room loss."""
+        lost = "provider_error" if self._lost else None
+        return self._machine.ctx.end_reason or lost
+
+    def note_room_lost(self) -> None:
+        """Without the lock, so that a step holding it cannot lose the loss. After a shutdown
+        has begun, or after the end, it is our own doing."""
+        if not self._lost and not self._closed and not self._machine.ended:
+            logger.warning("room.lost: the call ends")
+            self._lost = True
+
+    async def room_lost(self) -> None:
+        """The worker lost its room: the call ends (rows T07, C17)."""
+        self.note_room_lost()
+        if self._lost:
+            await self.submit(self._event(cc.EVENT_ROOM_LOST))
+
+    def room_away(self, away: bool) -> None:
+        """The worker's room connection is not up (``away``) or is back. One hard end per loss,
+        from its first notice; it is no table timer."""
+        if not away:
+            for task in list(self._away):
+                task.cancel()
+                self._away.discard(task)
+        elif not self._away and not self._closed and not self._machine.ended:
+            task = self._spawn(self._end_when_away_too_long())
+            self._away.add(task)
+            task.add_done_callback(self._away.discard)
+
+    async def _end_when_away_too_long(self) -> None:
+        await self._ports.sleep_ms(ROOM_AWAY_LIMIT_MS)
+        self._away.clear()  # expired: nothing but the shutdown cancels the end from here
+        await self.room_lost()
+
+    async def late_commit(self, escalation: int) -> bool:
+        """The server committed a handoff of ``escalation`` that this call does not take: back
+        to the hold if need be (T43), and from there to the AI (T34). True when T34 took it."""
+        arrived = self._ports.now_ms()
+        async with self._lock:
+            if self._closed:
+                return False
+            await self._advance_timers(arrived)
+            current = escalation == self._machine.ctx.escalations
+            # Stamped with the arrival: a timer that fell due meanwhile stays ahead of the
+            # machine's time and runs next. A later stamp would have it refused and dropped.
+            if current and self._machine.state == cc.STATE_STAFF_ADMITTING:
+                await self._dispatch(Event(cc.EVENT_ADMISSION_REFUSED, at_ms=arrived))
+            taken = current and self._machine.state == cc.STATE_INITIAL_HOLD
+            if taken:
+                await self._dispatch(Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=arrived))
+            self._rearm()
+            return taken
+
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
         await self._ports.remove_participant(identity, self._ports.now_ms())
@@ -1533,6 +1608,9 @@ class CallSupervisor:
         Idempotent: the second call does nothing."""
         if self._closed:
             return
+        if self._lost and not self._machine.ended:  # the step ahead of it is waited for
+            ending = asyncio.ensure_future(self.submit(self._event(cc.EVENT_ROOM_LOST)))
+            await asyncio.wait({ending}, timeout=ROOM_LOST_WAIT_S)
         self._closed = True
         # A shutdown is an end for every capability: a call that did not go through `ended` still
         # revokes what was issued before this second (hold-capability.md section 5).

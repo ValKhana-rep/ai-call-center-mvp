@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from livekit import rtc
 
-from receptionist import agent, call_wiring
+from receptionist import agent, call_wiring, room_adapter
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient
 from tests.conftest import BASE_URL
@@ -33,6 +33,7 @@ STEPS = [
     "settle",
     "flush",
     "end_session",
+    "room",  # R2b: deleted when no step has done so, after every record is written
     "room_calls",  # R2b: the removals and the deletion still being tried outside the call's lock
     "trusted",
     "frappe",
@@ -158,6 +159,8 @@ async def test_a_call_that_ends_runs_our_shutdown_once_with_a_shutdown_reason(ca
     assert call.job.proc._shutdown_fut.result().reason == "call ended"
     call.assert_shut_down_once()
     assert call.count(STORE) == 1
+    # One request: the shutdown sends none for a room a step has deleted.
+    assert call.job.api.room.delete_room.await_count == 1
 
 
 async def test_a_job_shutdown_with_no_reason_runs_our_shutdown_once(call: Call) -> None:
@@ -198,3 +201,104 @@ async def test_an_entrypoint_that_raises_after_the_shutdown_registration_runs_it
     call.assert_shut_down_once(
         entry_error="synthetic failure after the registration", call_log_started=False
     )
+
+
+def _supervisor(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The call's supervisor, once the entrypoint has made it."""
+    made: list[Any] = []
+
+    class Supervisor(agent.CallSupervisor):  # type: ignore[name-defined, misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(agent, "CallSupervisor", Supervisor)
+    return made
+
+
+def _one_of_each(call: Call) -> None:
+    call.assert_shut_down_once()
+    assert call.count(STORE) == 1
+
+
+async def test_a_planned_shutdown_of_a_live_call_is_no_lost_room(
+    call: Call, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK disconnects before our shutdown callbacks run."""
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    await call.up()
+    call.job.ctx.shutdown(reason="parent process shutdown")
+    await call.job.finished()
+    assert made[0].machine.ctx.end_reason is None and made[0].end_reason is None
+    _one_of_each(call)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["lock_free", "a_step_holds_the_lock"])
+async def test_a_lost_room_ends_the_call_with_one_reason(
+    call: Call, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    await call.up()
+    sup = made[0]
+    if held:
+        await sup._lock.acquire()
+    call.job.room.lose()
+    if held:
+        assert sup.end_reason == "provider_error"  # noted at once
+        asyncio.get_running_loop().call_later(0.3, sup._lock.release)
+    await call.job.finished()
+    assert sup.machine.ctx.end_reason == "provider_error" == sup.end_reason
+    _one_of_each(call)
+
+
+@pytest.mark.parametrize(
+    ("deletion", "requests"), [("never_answers", 3), ("answers", 1), ("fails_once", 2)]
+)
+@pytest.mark.parametrize("how", ["planned_restart", "our_code_crashes"])
+async def test_the_records_are_written_before_the_room_is_deleted(
+    call: Call, monkeypatch: pytest.MonkeyPatch, how: str, deletion: str, requests: int
+) -> None:
+    """A deletion that never answers holds up none of them and loses none of them. Only a
+    deletion that failed is tried again."""
+    monkeypatch.setattr(room_adapter, "DELETE_LIMIT_S", 1.0)
+    made = _supervisor(monkeypatch)
+    call.job.cut_entrypoint_wait(monkeypatch, 0.05)
+    loop = asyncio.get_running_loop()
+    written: list[tuple[int, int, int]] = []  # end_log, end_session, transcript at the deletion
+    began: list[float] = []
+
+    async def delete(*_args: Any, **_kwargs: Any) -> None:
+        began.append(loop.time())
+        written.append((call.count(END_LOG), call.count(END), call.count(STORE)))
+        if deletion == "never_answers":
+            await asyncio.sleep(3600)
+        if deletion == "fails_once" and len(began) == 1:
+            raise TimeoutError("synthetic")
+
+    call.job.api.room.delete_room.side_effect = delete
+    crash = asyncio.Event()
+    if how == "our_code_crashes":
+
+        async def fail() -> None:
+            await crash.wait()
+            raise RuntimeError("synthetic crash in the middle of the call")
+
+        real = agent.CallSupervisor  # type: ignore[attr-defined]
+        monkeypatch.setattr(
+            real, "done", property(lambda _self: SimpleNamespace(wait=fail, set=lambda: None))
+        )
+    await call.up()
+    assert made[0].machine.state == "ai_active"
+    since = loop.time()
+    if how == "planned_restart":
+        call.job.ctx.shutdown(reason="parent process shutdown")
+    else:
+        crash.set()
+    await call.job.finished()
+    assert written[0] == (1, 1, 1) and began[0] - since < 0.8
+    assert len(began) == requests
+    error = None if how == "planned_restart" else "synthetic crash in the middle of the call"
+    call.assert_shut_down_once(entry_error=error)
+    assert call.count(STORE) == 1

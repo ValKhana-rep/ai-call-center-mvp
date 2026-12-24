@@ -81,6 +81,8 @@ async def test_the_shutdown_waits_for_the_late_tries(server: SocketServer) -> No
     other = _Nothing()
 
     class Ports:
+        delete_room = other.aclose  # R2b: the shutdown deletes the room too
+
         async def settle_late_tries(self) -> None:
             order.append("late_tries")
 

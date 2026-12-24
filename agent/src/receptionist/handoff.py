@@ -45,6 +45,7 @@ from livekit import api, rtc
 from livekit.protocol.agent_dispatch import JRP_NEVER, RoomAgentDispatch
 from livekit.protocol.room import RoomConfiguration
 
+from receptionist import presence
 from receptionist.booking import Clock, _timestamp, utc_now
 from receptionist.config import HandoffSettings
 from receptionist.contract import UNCERTAIN_STATUSES
@@ -414,6 +415,8 @@ class HandoffRuntime:
         clock: Clock = utc_now,
         admit: Callable[[str], Awaitable[bool]] | None = None,
         may_complete: Callable[[], bool] = lambda: True,
+        on_late_commit: Callable[[int], Awaitable[bool]] | None = None,
+        escalation: Callable[[], int] = lambda: 0,
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
@@ -423,6 +426,9 @@ class HandoffRuntime:
         self._admit_staff = admit
         # The floor must be the staff member's before the handoff is completed (the supervisor).
         self._may_complete = may_complete
+        # A commit this call does not take (diverged): the supervisor's row for it.
+        self._on_late_commit = on_late_commit
+        self._escalation = escalation
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -750,8 +756,9 @@ class HandoffRuntime:
             return None
         # The participant list is a cache while the worker's own connection is reconnecting or down
         # (see _room_connected): a person listed then is not present for a capability.
-        connected = self._room is not None and self._room_connected()
-        present = connected and self._staff_in_room(admission.staff_user)
+        present = self._room is not None and presence.there_for_action(
+            self._room, admission.staff_user, self._room_connected()
+        )
         return CapabilityAdmission(
             session_id=session_id,
             ticket=admission.ticket_id,
@@ -962,6 +969,7 @@ class HandoffRuntime:
         if not self._may_complete():
             logger.info("handoff completion deferred: the floor is not the staff member's")
             return
+        escalation = self._escalation()  # the commit, however late, is of this one
         self._completing = True
         self._interrupted.clear()
         # A status from the round before is replaced by this round's (B2).
@@ -1010,6 +1018,13 @@ class HandoffRuntime:
         # P-357: a person about to be removed is removed first; the release below waits for it.
         if verdict in ("diverged", "refused") or (current and undecided and expired):
             self._dropping.add(admission.staff_user)
+        late = self._on_late_commit if verdict == "diverged" else None
+        if late is not None and await late(escalation):
+            # The table has taken the call to the AI: its rows release the hold (T61).
+            self._held = self._release_owed = self._ai_held = False
+            self._withdraw(admission)
+            await self._remove_human(admission.staff_user)
+            return
         if verdict != "committed" and not still:
             self._set_held(False)  # before any status is told to the model: it can speak again
         if verdict == "diverged":

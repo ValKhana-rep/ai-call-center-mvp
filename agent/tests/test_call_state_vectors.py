@@ -177,15 +177,18 @@ def _static_failures(table: dict[str, Any]) -> list[str]:
             failures.append(f"{where}: an end must arm the finalize_window backstop")
         if "lk.delete_room" in effects:
             # The room is deleted only after finalization.done or the backstop, never at the flush.
+            # A lost room is deleted at once: nobody may stay in it without the worker.
+            lost = row["event"] == "room.lost"
             ok = (
-                (row.get("guard") == "finalized" and row["event"] == "timer.end_flush")
+                lost
+                or (row.get("guard") == "finalized" and row["event"] == "timer.end_flush")
                 or (row.get("guard") == "flushed" and row["event"] == "finalization.done")
                 or row["event"] == "timer.finalize_window"
             )
             if not ok:
                 failures.append(f"{where}: lk.delete_room only after finalization or the backstop")
             position = effects.index("lk.delete_room")
-            if position + 1 >= len(effects) or effects[position + 1] != "job.shutdown":
+            if not lost and effects[position + 1 : position + 2] != ["job.shutdown"]:
                 failures.append(f"{where}: job.shutdown must follow lk.delete_room")
         elif "job.shutdown" in effects:
             failures.append(f"{where}: job.shutdown without lk.delete_room")
@@ -285,8 +288,8 @@ def test_the_static_rules_hold_on_the_table() -> None:
     assert _static_failures(_table()) == []
 
 
-def test_the_table_is_the_85_row_57_vector_contract() -> None:
+def test_the_table_is_the_88_row_61_vector_contract() -> None:
     table = _table()
-    assert len(table["transitions"]) == 85
-    assert len(table["vectors"]) == 57
+    assert len(table["transitions"]) == 88
+    assert len(table["vectors"]) == 61
     assert table["settings"]["production"]["finalize_window_ms"] == 600_000

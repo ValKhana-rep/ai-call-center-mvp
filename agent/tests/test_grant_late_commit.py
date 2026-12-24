@@ -101,7 +101,7 @@ async def test_a_commit_before_the_hold_is_back_ends_with_the_ai(
 
 
 @pytest.mark.usefixtures("short_limits")
-async def test_a_commit_after_the_withdrawal_is_diverged_and_the_ai_returns_at_the_limit(
+async def test_a_commit_after_the_withdrawal_returns_the_guest_to_the_ai_at_once(
     server: SocketServer,
     site: FakeSite,
     credential: ApiCredential,
@@ -113,10 +113,10 @@ async def test_a_commit_after_the_withdrawal_is_diverged_and_the_ai_returns_at_t
         await until(lambda: call.state == "initial_hold", 10)
         slow.answer.set()
         await until(lambda: h.call.runtime.evidence.handoff_diverged, 5)
-        await h.settle()
         assert not h.handoff.transferred and h.transfers == []
-        h.room.leave(STAFF_USER)  # what the answered removal does
-        await until(lambda: call.state == cc.STATE_AI_ACTIVE, 15)
+        # Row T34: not at the hold limit (6 s from the escalation), at once.
+        await until(lambda: call.state == cc.STATE_AI_ACTIVE, 3)
+        assert call.sup.machine.ctx.recovery_reason == "staff_left"
 
 
 async def test_a_withdrawal_when_the_admission_is_already_gone_still_holds_the_ai(
