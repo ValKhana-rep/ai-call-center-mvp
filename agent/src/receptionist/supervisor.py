@@ -711,16 +711,18 @@ class CallSupervisor:
         # later stamp would move the machine past a timer that fell due meanwhile, which is then
         # refused and dropped. It stays armed and runs right after this step.
         self._answered_out = identity if confirmed else None  # a second try would use up the
-        await self._dispatch(  # silence window of the row that follows
-            Event(
-                cc.EVENT_STAFF_DISCONNECTED,
-                at_ms=self._machine.ctx.now,
-                sid=sid,
-                reason=cc.REASON_CLIENT_INITIATED,
-                locked_out=True,
+        try:  # silence window of the row that follows
+            await self._dispatch(
+                Event(
+                    cc.EVENT_STAFF_DISCONNECTED,
+                    at_ms=self._machine.ctx.now,
+                    sid=sid,
+                    reason=cc.REASON_CLIENT_INITIATED,
+                    locked_out=True,
+                )
             )
-        )
-        self._answered_out = None
+        finally:  # whatever happened: no later removal of them is skipped
+            self._answered_out = None
         self._grant_open = False  # settled: the person is out, whatever the grant did
 
     async def _staff_shown_silent(self, but: str | None = None) -> bool:
