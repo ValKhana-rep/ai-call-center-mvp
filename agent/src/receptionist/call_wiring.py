@@ -1408,7 +1408,7 @@ class ConnectedOnce:
 
 
 # A shutdown write that hangs gets this long, then the ones behind it go on.
-SHUTDOWN_WRITE_LIMIT_S: Final = 9.0
+SHUTDOWN_WRITE_LIMIT_S: Final = 6.0
 
 
 class CallShutdown:
