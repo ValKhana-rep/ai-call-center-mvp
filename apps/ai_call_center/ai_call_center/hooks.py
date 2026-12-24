@@ -297,7 +297,7 @@ has_permission = {
 	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
 	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
 	# R1: the Event and ToDo a booking creates are not readable by AI principals (F-EVT: nor by Nod-only ones).
-	# L-21: a Website User reads an Event only when it is theirs (owner or participant); Frappe ANDs the entries.
+	# L-21, L-69: a Website User reads no Event at all; Frappe ANDs the entries.
 	"Event": [
 		"ai_call_center.booking_guard.ai_blind_has_permission",
 		"ai_call_center.event_guard.event_has_permission",
