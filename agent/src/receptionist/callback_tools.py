@@ -89,6 +89,7 @@ CONFIRM_DESCRIPTION: Final = (
     "Never repeat a value in another tool, in a summary or in a ticket."
 )
 
+NOT_OFFERED_INSTRUCTION: Final = "Nothing was saved: claim nothing about it."
 _NO_CODE: Final = "unknown"
 
 
@@ -97,6 +98,8 @@ def _out(status: str, **fields: Any) -> str:
 
 
 def _refused(reason: str) -> str:
+    if reason == "not_offered":
+        return _out("refused", reason=reason, instruction=NOT_OFFERED_INSTRUCTION)
     return _out("refused", reason=reason)
 
 
@@ -155,7 +158,8 @@ def names_in(value: object) -> list[str]:
         if len(text.strip()) == 1 and text.strip().isalpha():
             letters += text.strip()
             continue
-        found.extend(name for name in (letters, text) if _is_name_like(name))
+        rest = " ".join(re.sub(r"[0-9+()]+", " ", text).split()).strip(" ,.;:-")
+        found.extend(name for name in (letters, rest) if _is_name_like(name))
         letters = ""
     return found
 
@@ -377,6 +381,9 @@ class CallbackTools:
         if isinstance(name, str):
             for text in numbers_in(name):
                 self.collection.remember(number=text)
+            if cd.check_name(name) is None:
+                for text in names_in(name):
+                    self.collection.remember(name=text)
         if isinstance(number, str):
             for text in names_in(number):
                 self.collection.remember(name=text)
@@ -431,17 +438,15 @@ class CallbackTools:
             return _out("held_both", instruction=READ_BACK_INSTRUCTION)
         return _out("number_held", instruction=NUMBER_HELD_INSTRUCTION)
 
-    async def confirm_callback_details(self, *, spent: float = 0.0) -> str:
-        """``spent`` is the time the caller has already waited for this call: it comes off the
-        time the save or the message may take."""
+    async def confirm_callback_details(self) -> str:
         if self.collection.result is cd.Result.SAVED:
-            return await self._message(spent)
+            return await self._message()
         if self._window_closed_before_result():
             return _refused("window_closed")
         reply = self.collection.confirm()
         if reply.refused is not None:
             return _refused(reply.refused)
-        return await self._save(spent)
+        return await self._save()
 
     # --- the save ---------------------------------------------------------------------------------
 
@@ -476,7 +481,7 @@ class CallbackTools:
         remaining = deadline - asyncio.get_running_loop().time()
         await self._sleep(min(self._backoff_s, max(0.0, remaining)))
 
-    async def _save(self, spent: float) -> str:
+    async def _save(self) -> str:
         self.collection.begin_send()
         body = self._make_body()
         key = self._save_key
@@ -487,7 +492,7 @@ class CallbackTools:
         if self.window is not None:
             self.window.mark_sent()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._budget_s - spent
+        deadline = loop.time() + self._budget_s
         reply = cd.Reply()
         sends = 0  # the sends of this save so far: an earlier one may have landed
         try:
@@ -538,7 +543,7 @@ class CallbackTools:
 
     # --- the one message --------------------------------------------------------------------------
 
-    async def _message(self, spent: float) -> str:
+    async def _message(self) -> str:
         reply = self.collection.confirm_message()
         if reply.refused is not None:
             return _refused(reply.refused)
@@ -549,7 +554,7 @@ class CallbackTools:
                 self.frappe,
                 self.ledger,
                 self.ticket_id,
-                budget_s=self._message_budget_s - spent,
+                budget_s=self._message_budget_s,
                 backoff_s=self._backoff_s,
                 sleep=self._sleep,
                 halted=lambda: self._halted,

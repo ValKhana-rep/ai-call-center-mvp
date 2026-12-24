@@ -23,7 +23,7 @@ from livekit.agents import Agent, AgentSession, function_tool
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm import utils as llm_utils
 
-from receptionist import agent, callback_call, model_session, say_lines
+from receptionist import agent, model_session, say_lines
 from receptionist import call_contract as cc
 from receptionist import callback_details as cd
 from receptionist.agent import Receptionist
@@ -633,7 +633,7 @@ async def test_a_confirm_without_the_callers_words_is_refused_at_once(wired: Wir
     assert (await wired.tool(CONFIRM))["status"] == "saved"
 
 
-# --- refused again and again: the existing limits end it and the call goes on ----------------------
+# --- refused again and again: the existing limits end it, and the call goes on ---
 
 
 async def _the_call_goes_on(wired: Wired) -> None:

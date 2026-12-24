@@ -55,10 +55,8 @@ logger = logging.getLogger("receptionist.callback_call")
 PROPOSE_TOOL: Final = "propose_callback_details"
 CONFIRM_TOOL: Final = "confirm_callback_details"
 DECLINE_TOOL: Final = "decline_callback_details"
-# A yes counts only with the caller's own words (an input transcription) after the question was
-# spoken. Gemini can send them after the tool call they caused: the confirm waits this long for
-# them, inside the save's time limit.
-EVIDENCE_WAIT_S: float = 2.0
+# A yes counts only when the caller's own words (an input transcription) after the spoken question
+# are already there at the moment of the confirm call.
 ASK_AGAIN_INSTRUCTION: Final = (
     "Nothing was sent. Ask the caller once more whether it is right, and wait for the answer."
 )
@@ -82,13 +80,14 @@ CALLBACK_INSTRUCTIONS: Final = (
     "answers same_turn, ask once more whether it is right and wait for the answer.\n"
     "- When the caller says no, call decline_callback_details.\n"
     "- A refused, stopped, recovered or failed result says nothing about a save: claim nothing.\n"
-    "- A status saved is not a promise of a call. Promise a call back only when the result gives "
-    "you exactly this sentence: " + cd.LINE_5 + "\n"
+    "- A status saved is not a promise of a call. Promise a call back only when the result of the "
+    "save holds in its instruction the exact sentence that promises it, and say that sentence.\n"
     "- Never repeat the name or the number in another tool, a summary or a ticket, and never say "
     "them again except in the one read-back.\n"
     "- An emergency or a request for a person comes first: act on it at once and drop these "
     "questions."
 )
+_TAG: Final = re.compile(r"<[^<>]*>")
 _MASKED: Final = PLACEHOLDER.format(kind="code")
 _EVERYTHING: Final = re.compile(r"(?s).+")
 # The states in which the AI is still the one talking; every other one ends the collection.
@@ -99,8 +98,11 @@ def _marker(created_at: float) -> llm.ChatMessage:
     return llm.ChatContext.empty().add_message(role="user", content=MARKER, created_at=created_at)
 
 
-def _reply(status: str, reason: str) -> str:
-    return json.dumps({"status": status, "reason": reason})
+def _reply(status: str, reason: str, instruction: str | None = None) -> str:
+    result = {"status": status, "reason": reason}
+    if instruction is not None:
+        result["instruction"] = instruction
+    return json.dumps(result)
 
 
 class CallbackCodes(IssuedCodes):
@@ -151,7 +153,6 @@ class CallbackCall:
         self._session_starts: list[float] = [clock()]
         self._armed = False  # the question was spoken: a caller turn from now on can answer it
         self._speaking = False  # the AI began to speak after the last tool result
-        self._heard = asyncio.Event()  # the caller's words arrived after the question
         self._texts: dict[str, str] = {}  # the latest transcription of each of the caller's turns
         self._at_arm: dict[str, str] = {}
         # test doubles of the client may have no observers
@@ -232,7 +233,6 @@ class CallbackCall:
     def _disarm(self) -> None:
         self._armed = False
         self._speaking = False
-        self._heard.clear()
 
     def attach_session(self, session: Any) -> None:
         """Stamp the turns of one ``AgentSession``; events of any but the current one are
@@ -268,13 +268,12 @@ class CallbackCall:
         the question was spoken, new words are the caller's turn: only then can a confirm count.
         A repeat of what was already there (the final of an earlier turn) is not new."""
         words = text.strip()
-        if not words:
-            return
+        if not any(char.isalnum() for char in _TAG.sub("", words)):
+            return  # "...", "<noise>": no words
         key = item_id or ""
         new = item_id is None or self._at_arm.get(key) != words
         self._texts[key] = words
-        if self._armed and new and self.tools is not None and not self._heard.is_set():
-            self._heard.set()
+        if self._armed and new and self.tools is not None:
             self.tools.collection.caller_turn_started()
 
     def user_state(self, old: str, new: str) -> None:
@@ -347,42 +346,27 @@ class CallbackCall:
         tools = self.tools
         if generation != self._generation or tools is None:
             self._remember(name, number)
-            return _reply("refused", "not_offered" if tools is None else "session_replaced")
+            if tools is None:
+                return _reply("refused", "not_offered", ct.NOT_OFFERED_INSTRUCTION)
+            return _reply("refused", "session_replaced")
         self._check_verified()
         try:
             if tool == PROPOSE_TOOL:
                 # any type goes on: the collection invalidates, remembers and refuses it
                 return await tools.propose_callback_details(cast(str, name), cast(str, number))
             if tool == CONFIRM_TOOL:
-                return await self._confirm(generation, tools)
+                reply = await tools.confirm_callback_details()
+                if json.loads(reply).get("reason") != "same_turn":
+                    return reply
+                # NO WAIT: the caller's words must be there when the confirm comes. Words that
+                # arrive later can answer only a question asked again.
+                return _reply("refused", "same_turn", ASK_AGAIN_INSTRUCTION)
             return tools.decline_callback_details()
         finally:
             # whatever was answered now has to be spoken first; a late call of an earlier session
             # leaves the new one alone
             if generation == self._generation:
                 self._disarm()
-
-    async def _confirm(self, generation: int, tools: ct.CallbackTools) -> str:
-        reply = await tools.confirm_callback_details()
-        if json.loads(reply).get("reason") != "same_turn":
-            return reply
-        loop = asyncio.get_running_loop()
-        since = loop.time()
-        try:
-            async with asyncio.timeout(EVIDENCE_WAIT_S):
-                await self._heard.wait()
-        except TimeoutError:
-            return json.dumps(
-                {
-                    "status": "refused",
-                    "reason": "same_turn",
-                    "instruction": ASK_AGAIN_INSTRUCTION,
-                }
-            )
-        if generation != self._generation:
-            return _reply("refused", "session_replaced")
-        self._check_verified()
-        return await tools.confirm_callback_details(spent=loop.time() - since)
 
     # --- what is kept -----------------------------------------------------------------------------
 

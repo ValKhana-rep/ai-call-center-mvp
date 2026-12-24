@@ -274,7 +274,8 @@ async def test_a_tool_before_any_ticket_is_refused_and_its_values_are_masked() -
     rig = Rig()
     bound = rig.tools()
     reply = await run(bound[cc_mod.PROPOSE_TOOL], name=NAME, number=NUMBER)
-    assert reply == {"status": "refused", "reason": "not_offered"}
+    assert (reply["status"], reply["reason"]) == ("refused", "not_offered")
+    assert reply["instruction"] == ct.NOT_OFFERED_INSTRUCTION
     assert rig.call.mask(f"{NAME} on 07700 900777") == "[redacted:code] on [redacted:code]"
 
 
@@ -741,8 +742,8 @@ async def test_a_confirm_between_the_read_back_and_the_words_saves_nothing() -> 
         await generation(live, text=READ_BACK)
         await until(lambda: rig.call._armed)
         await generation(live, call=(cc_mod.CONFIRM_TOOL, "{}"))
+        await until(lambda: len(outputs) == 2)  # the answer to the call is there first
         hear(live, "GI_2", "No, that is wrong", final=True)
-        await until(lambda: len(outputs) == 2)
         await asyncio.sleep(0.1)
         assert outputs[1]["reason"] == "same_turn" and rig.site.attempts == []
 
