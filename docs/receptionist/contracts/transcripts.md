@@ -79,7 +79,7 @@ A share written by direct SQL bypasses both guards (as every SQL write does); th
 | `guest` | `t_ms`, `text` | the pinned guest's transcribed speech (`conversation_item_added`, role `user`) |
 | `ai` | `t_ms`, `text`, `interrupted` | the receptionist's speech (`role` `assistant`) |
 | `staff_segment` | `t_start_ms`, `t_end_ms`, `text` = `[staff segment not transcribed]` | the supervisor, for every `transferred`/`staff_hold` interval; nothing said in that interval is transcribed (no model session runs; no paid STT) |
-| `marker` | `t_ms`, `text` | fixed markers: `[call on hold]`, `[AI recovery: <reason>]`, `[returned to AI]`, `[call ended: <reason>]` |
+| `marker` | `t_ms`, `text` | fixed markers: `[call on hold]`, `[AI recovery: <reason>]`, `[returned to AI]`, `[call ended: <reason>]`, `[callback details not kept]` (S1-4c G2: stands for every turn in the callback window) |
 
 `t_ms` is milliseconds from `call.connected` (`ChatMessage.created_at` minus the call start). The buffer lives in the supervisor and is re-attached to every model session of the call (RESEARCH-native-reuse S1-5).
 

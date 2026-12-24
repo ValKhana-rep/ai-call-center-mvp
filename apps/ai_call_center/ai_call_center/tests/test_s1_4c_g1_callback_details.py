@@ -754,6 +754,7 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 		database = type(frappe.local.db)  # the class itself: ``frappe.db`` is a proxy
 		connect = database.get_connection
 		settings: list[int] = []
+		worker_ids: list[int] = []  # the web worker's own connection id (P-320)
 		results: dict[str, Any] = {}
 		worker_name = "g1-lock-waiter"
 
@@ -762,6 +763,8 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			if threading.current_thread().name == worker_name:
 				cursor = connection.cursor()
 				cursor.execute(f"SET SESSION innodb_snapshot_isolation = {setting}")
+				cursor.execute("SELECT CONNECTION_ID()")
+				worker_ids.append(int(cursor.fetchone()[0]))
 				cursor.close()
 			return connection
 
@@ -789,11 +792,12 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 					deadline = time.monotonic() + 30
 					while not waiting and runner.is_alive() and time.monotonic() < deadline:
 						# no rollback here: it would release the row lock
-						waiting = bool(
+						# P-320: only the worker's own connection counts, not any other FOR UPDATE on the table
+						waiting = bool(worker_ids) and bool(
 							frappe.db.sql(
 								"""SELECT COUNT(*) FROM information_schema.PROCESSLIST
-								WHERE INFO LIKE %s AND ID != CONNECTION_ID()""",
-								("%tabHD Ticket%FOR UPDATE%",),
+								WHERE ID = %s AND INFO LIKE %s""",
+								(worker_ids[-1], "%tabHD Ticket%FOR UPDATE%"),
 							)[0][0]
 						)
 						time.sleep(0.1)

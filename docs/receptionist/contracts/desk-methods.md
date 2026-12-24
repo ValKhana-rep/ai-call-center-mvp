@@ -125,6 +125,9 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   is refused with 403 (`ticket_guard`: the stale copy of the read-only fields differs from the stored values) until the
   form is reloaded; the save is not lost silently. This applies to every save of that ticket, not only to a callback
   change. Not tested by a bench test in G1.
+- **L-68** (limitation, the owner decides before real caller data): when staff export tickets with a filter on the
+  callback number or name, Frappe keeps that filter in `Access Log`, which the 30-day and 7-day retention job of this
+  section does not erase. The filter text then outlives the erasure of the values it names.
 - Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket)
   empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved
   ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or

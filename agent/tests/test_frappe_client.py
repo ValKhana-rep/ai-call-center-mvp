@@ -13,6 +13,7 @@ from receptionist.contract import (
     CLIENT_CODES,
     ERROR_CODES,
     PUBLISHED_METHODS,
+    RUNTIME_ONLY_METHODS,
     CallOutcome,
     tool_result,
 )
@@ -62,6 +63,8 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "call_notify.renotify": ("POST", True),
         "call_notify.mark_unanswered": ("POST", True),
         "handoff.reset_after_recovery": ("POST", True),
+        # S1-4c G2 (docs/12 §2.1; desk-methods.md §4a): runtime only, keyed.
+        "ticket.set_callback_details": ("POST", True),
     }
     # Headerless methods (docs/12 §1.4/§1.5) match the fake's unbound rows.
     assert {k for k, s in PUBLISHED_METHODS.items() if not s.session_header} == {
@@ -72,6 +75,12 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
     for name, spec in PUBLISHED_METHODS.items():
         row = METHODS[f"ai_call_center.api.{name}"]
         assert (row.http_method, row.keyed) == (spec.http_method, spec.keyed)
+
+
+async def test_callback_details_are_runtime_only(client: FrappeClient) -> None:
+    assert "ticket.set_callback_details" in RUNTIME_ONLY_METHODS
+    refused = await client.call("ticket.set_callback_details", {})
+    assert (refused.status, refused.code) == ("rejected", "forbidden")
 
 
 async def test_authorization_and_session_headers_come_from_the_runtime(

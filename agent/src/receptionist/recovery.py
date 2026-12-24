@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal
 
 from livekit.agents import llm
@@ -250,6 +250,9 @@ class RecoveryContext:
         self._note: EscalationNote | None = None
         self._turns: list[Turn] = []
         self._closed_at_ms: int | None = None
+        # S1-4c G2: applied to the goal and every turn when the seed is built, so that a value the
+        # caller gave later is masked in earlier text too.
+        self.mask: Callable[[str], str] | None = None
 
     def __repr__(self) -> str:
         return f"RecoveryContext(turns={len(self._turns)}, note={self._note is not None})"
@@ -274,9 +277,11 @@ class RecoveryContext:
         return self._now_ms() - self._closed_at_ms
 
     def call_block(self, reason: str | None, *, booking: str = "none") -> tuple[str, int]:
-        return build_call_block(
-            self._note, reason, self._turns, self.staff_segment_ms(), booking=booking
-        )
+        note, turns, mask = self._note, self._turns, self.mask
+        if mask is not None:
+            note = None if note is None else replace(note, goal=mask(note.goal))
+            turns = [replace(turn, text=mask(turn.text)) for turn in turns]
+        return build_call_block(note, reason, turns, self.staff_segment_ms(), booking=booking)
 
 
 class RecoveryStarter:

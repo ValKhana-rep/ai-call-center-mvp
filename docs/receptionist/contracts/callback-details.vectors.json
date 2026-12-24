@@ -1,0 +1,232 @@
+{
+  "$note": "S1-4c G2 shape vectors. One table, read by the worker test (agent/tests/test_callback_details.py) and by the server test (apps/ai_call_center/ai_call_center/tests/test_s1_4c_g2_shape_vectors.py). The server rules are desk-methods.md section 4a and callback_details.py (clean_name, clean_number). Made-up values only.",
+  "name": [
+    {
+      "input": "Grace Hopper",
+      "ok": true,
+      "value": "Grace Hopper"
+    },
+    {
+      "input": "  Grace   Hopper  ",
+      "ok": true,
+      "value": "Grace Hopper"
+    },
+    {
+      "input": "O’Brien",
+      "ok": true,
+      "value": "O'Brien"
+    },
+    {
+      "input": "O‘Brien",
+      "ok": true,
+      "value": "O'Brien"
+    },
+    {
+      "input": "Joʼe",
+      "ok": true,
+      "value": "Jo'e"
+    },
+    {
+      "input": "J.Smith",
+      "ok": true,
+      "value": "J.Smith"
+    },
+    {
+      "input": "St.John",
+      "ok": true,
+      "value": "St.John"
+    },
+    {
+      "input": "Ana-Maria",
+      "ok": true,
+      "value": "Ana-Maria"
+    },
+    {
+      "input": "Ana. Lee",
+      "ok": true,
+      "value": "Ana. Lee"
+    },
+    {
+      "input": "José Núñez",
+      "ok": true,
+      "value": "José Núñez"
+    },
+    {
+      "input": "José",
+      "ok": true,
+      "value": "José"
+    },
+    {
+      "input": "A",
+      "ok": true,
+      "value": "A"
+    },
+    {
+      "input": "ayla.app",
+      "ok": true,
+      "value": "ayla.app"
+    },
+    {
+      "input": "Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ok": true,
+      "value": "Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "input": "Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "   ",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "1234",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "Ayla 2",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "Ana1",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "ayla@example.com",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "www.example",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "example.com",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "x.NET",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "a.co",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "http://x",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "Ana_Lee",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "Ana\tLee",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "Ana​Lee",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "A·B",
+      "ok": false,
+      "value": null
+    }
+  ],
+  "number": [
+    {
+      "input": "+44 7700 900123",
+      "ok": true,
+      "value": "+447700900123"
+    },
+    {
+      "input": "(020) 7946-0958",
+      "ok": true,
+      "value": "02079460958"
+    },
+    {
+      "input": "07700 900 123",
+      "ok": true,
+      "value": "07700900123"
+    },
+    {
+      "input": "+1 (555) 010-1234",
+      "ok": true,
+      "value": "+15550101234"
+    },
+    {
+      "input": "+ 447700900123",
+      "ok": true,
+      "value": "+447700900123"
+    },
+    {
+      "input": "  1234567  ",
+      "ok": true,
+      "value": "1234567"
+    },
+    {
+      "input": "123456789012345",
+      "ok": true,
+      "value": "123456789012345"
+    },
+    {
+      "input": "123456",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "1234567890123456",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "+",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "++447700900123",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "44+7700900123",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "07700.900123",
+      "ok": false,
+      "value": null
+    },
+    {
+      "input": "07700 abc 123",
+      "ok": false,
+      "value": null
+    }
+  ]
+}
