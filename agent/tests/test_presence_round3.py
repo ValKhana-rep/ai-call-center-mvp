@@ -12,7 +12,7 @@ import pytest
 
 from receptionist import call_contract as cc
 from receptionist import hold_capability as hc
-from receptionist.presence import RoomPresence
+from receptionist.presence import RoomPresence, there_for_action
 from tests.contract_fake import FakeSite
 from tests.grant_support import STAFF, Call, server, until
 from tests.handoff_support import STAFF_USER, handoff_call, live_mic
@@ -271,3 +271,37 @@ async def test_a_late_commit_carries_the_escalation_it_was_sent_in(
         await until(lambda: told)
         assert told == [1]
     await call.close()
+
+
+# --- P-373: the six mutations that were still uncaught ----------------------------------------
+
+
+async def test_a_reconnect_return_and_every_track_notice() -> None:
+    """One walk over the presence: the three notices that were not watched, a waiting microphone
+    for a button, and the return from a full reconnect before and after the subscription."""
+    real = RealRoom()
+    real.join(STAFF, "s1")
+    presence = RoomPresence(real.room)
+    told: list[str] = []
+    for name in ("track_published", "track_subscribed", "track_muted", "track_unmuted"):
+        presence.on(name, lambda *_, name=name: told.append(name))
+    real.publish(STAFF)
+    real.subscribe(STAFF)
+    real.mute(STAFF)
+    real.mute(STAFF, False)
+    assert told == ["track_published", "track_subscribed", "track_muted", "track_unmuted"]
+
+    real.unpublish(STAFF)  # a waiting microphone refuses no button
+    assert presence.stands_in(STAFF) and there_for_action(presence, STAFF, True)
+    real.publish(STAFF)
+    real.subscribe(STAFF)
+
+    there = real.lose_everybody(direct=False)
+    for identity, sid in there.items():
+        real.join(identity, sid, mic=False)
+        real.publish(identity)
+    real.state(UP)
+    (heard,) = presence.heard(STAFF).track_publications.values()
+    assert heard.subscribed  # not back yet: what was last seen stands
+    real.subscribe(STAFF)
+    assert not presence.stands_in(STAFF) and STAFF not in presence._returning

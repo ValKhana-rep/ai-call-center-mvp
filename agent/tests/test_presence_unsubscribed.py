@@ -19,13 +19,13 @@ __all__ = ["server"]
     ("revoke", "removal", "after"),
     [
         ("fail", "fail", "ended floor_unverifiable"),
-        ("ok", "fail", cc.STATE_AI_ACTIVE),
-        ("fail", "ok", cc.STATE_AI_ACTIVE),
+        (0.8, "fail", cc.STATE_AI_ACTIVE),  # answered only after the return
+        ("fail", 0.8, cc.STATE_AI_ACTIVE),
     ],
     ids=["nothing_answered", "revoke_answered", "removal_answered"],
 )
 async def test_back_with_a_microphone_never_subscribed_again(
-    server: SocketServer, revoke: str, removal: str, after: str
+    server: SocketServer, revoke: str | float, removal: str | float, after: str
 ) -> None:
     call, real = await _transferred(server)
     server.plan["UpdateParticipant"] = [revoke]
@@ -37,6 +37,7 @@ async def test_back_with_a_microphone_never_subscribed_again(
     for identity, sid in there.items():
         real.join(identity, sid, mic=False)
         real.publish(identity)
+    assert "ai.session_start" not in call.log  # nothing was answered before the return
     real.state(UP)
     state = await _after_the_check(call, press, since)
     assert state == after
