@@ -1359,12 +1359,15 @@ class CallSupervisor:
             )
         )
 
-    async def staff_token_request(self, identity: str) -> Transition | Refused | None:
+    async def staff_token_request(
+        self, identity: str, wanted: Callable[[], bool] = lambda: True
+    ) -> Transition | Refused | None:
         """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
         Only a request the state machine takes as A01 records the identity, for the current
         escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
         previous = self._admitted
-        result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
+        request = self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity)
+        result = await self.submit(request, when=wanted, recheck=True)
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
             self._stop_removing(identity)
@@ -1655,7 +1658,13 @@ class CallSupervisor:
     async def admit_staff(self, identity: str) -> bool:
         """Record the staff identity handoff.validate returned. True only when the machine took it
         as A01 (the admission of this escalation); the handoff runtime mints nothing otherwise."""
-        result = await self.staff_token_request(identity)
+        waiting = [True]  # P-378: the input outlives a caller who gives up, the admission does not
+        request = self._spawn(self.staff_token_request(identity, lambda: bool(waiting)))
+        try:
+            result = await asyncio.shield(request)  # a due timer's row is never cut off
+        except asyncio.CancelledError:
+            waiting.clear()
+            raise
         return isinstance(result, Transition) and result.row_id == "A01"
 
     async def aclose(self) -> None:
