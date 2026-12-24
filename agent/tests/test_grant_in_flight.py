@@ -16,12 +16,21 @@ from receptionist.call_wiring import route_joined, route_left
 from receptionist.config import ApiCredential
 from receptionist.floor import FloorError, Reconnected
 from tests.contract_fake import FakeSite
-from tests.grant_support import GUEST, STAFF, Call, grants, server, short_limits, until
+from tests.grant_support import (
+    GUEST,
+    STAFF,
+    Call,
+    grants,
+    quick_rounds,
+    server,
+    short_limits,
+    until,
+)
 from tests.handoff_support import STAFF_USER, live_mic
 from tests.livekit_socket import SocketServer
 from tests.test_grant_withdraw import _held_call, _mic
 
-__all__ = ["server", "short_limits"]
+__all__ = ["quick_rounds", "server", "short_limits"]
 HUNG_UP = rtc.DisconnectReason.CLIENT_INITIATED
 
 
@@ -105,23 +114,27 @@ async def test_no_release_while_the_grant_is_not_settled(
         assert hold.held and ses.on == {"input": False, "output": False}
 
 
-async def test_a_mute_during_a_grant_that_is_confirmed_releases_after_it(
+@pytest.mark.usefixtures("quick_rounds")
+async def test_a_mute_during_a_grant_that_is_confirmed_holds_until_the_hold_limit(
     server: SocketServer,
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
 ) -> None:
-    """The guest is not left in silence for a person who muted."""
+    """The hold is the table's until T47, whoever muted."""
     async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, ses):
-        server.plan["UpdateParticipant"] = ["ok", 1.5, "ok"]
+        server.plan["UpdateParticipant"] = ["ok", 0.6, "ok"]
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
         await until(lambda: True in grants(server) and hold.held)
         _mic(h, STAFF_USER, muted=True)
         await h.settle()
-        assert hold.held  # not yet
-        await until(lambda: not hold.held, 10)
-        assert call.sup.may_complete() and ses.on == {"input": True, "output": True}
+        await until(call.sup.may_complete, 10)
+        await asyncio.sleep(0.2)  # a round of the release that waits
+        assert hold.held and ses.on == {"input": False, "output": False}
+        await call.past_the_hold_limit()
+        await until(lambda: not hold.held, 5)
+        assert ses.on == {"input": True, "output": True}
 
 
 @pytest.mark.parametrize("ends", ["reconnected", "floor_error", "cancelled"])
@@ -148,7 +161,7 @@ async def test_a_waiting_release_is_not_lost_however_the_grant_ends(
     call.sup.gate_release(lambda: released.append(True))
     await asyncio.sleep(0.05)
     assert released == []
-    call.sup._machine.ctx.state = cc.STATE_STAFF_ADMITTING  # where a release is still wanted
+    call.sup._machine.ctx.state = cc.STATE_ESCALATION_REQUESTED  # where a release is still wanted
     go.set()
     await asyncio.gather(grant, return_exceptions=True)
     await until(lambda: released == [True])
@@ -199,7 +212,7 @@ async def test_a_release_looks_at_the_grant_again_after_the_wait_for_silence(
     """A grant that starts while the release waits for somebody to be shown silent."""
     server.plan["RemoveParticipant"] = [1.0]
     call = Call(server)
-    await call.escalated()
+    await call.connecting()
     call.sup._unshown = {"staff-2"}
     released: list[bool] = []
     call.sup.gate_release(lambda: released.append(True))

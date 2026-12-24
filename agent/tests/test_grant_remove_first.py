@@ -17,7 +17,7 @@ import pytest
 from receptionist.config import ApiCredential
 from receptionist.handoff import COMPLETE_METHOD, MAX_COMPLETION_CYCLES
 from tests.contract_fake import FakeSite
-from tests.grant_support import Call, server, short_limits, until
+from tests.grant_support import Call, quick_rounds, server, short_limits, until
 from tests.handoff_support import (
     STAFF_USER,
     Harness,
@@ -29,7 +29,7 @@ from tests.handoff_support import (
 from tests.livekit_socket import SocketServer
 from tests.test_grant_withdraw import _held_call, _mic
 
-__all__ = ["server", "short_limits"]
+__all__ = ["quick_rounds", "server", "short_limits"]
 WAYS = ("refused", "diverged", "expired_in_the_hold", "expired_after_a_send", "capped")
 
 
@@ -173,7 +173,7 @@ async def test_a_removal_that_never_succeeds_frees_the_ai_only_when_the_person_i
 ) -> None:
     call = Call(server)
     server.plan["RemoveParticipant"] = ["fail"]
-    await call.escalated()
+    await call.connecting()  # where a release counts
     async with _case(site, credential, trusted_credential, way, fails=True, gate=call) as c:
         await until(lambda: call.sup._unshown == {STAFF_USER})
         await asyncio.sleep(1.5)  # asked again and again, never answered
@@ -244,6 +244,7 @@ async def test_an_unanswered_removal_keeps_the_ai_held_until_the_call_ends(
         assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
 
 
+@pytest.mark.usefixtures("quick_rounds")
 @pytest.mark.usefixtures("short_limits")
 async def test_the_ai_is_released_after_a_removal_that_heals(
     server: SocketServer,
@@ -257,9 +258,11 @@ async def test_the_ai_is_released_after_a_removal_that_heals(
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
         await until(lambda: "RemoveParticipant" in server.methods())
+        await until(lambda: server.methods().count("RemoveParticipant") >= 3, 8)
+        await asyncio.sleep(0.2)  # healed, and some rounds
         assert hold.held
+        await call.past_the_hold_limit()
         await until(lambda: not hold.held, 8)
-        assert server.methods().count("RemoveParticipant") >= 3
 
 
 async def test_room_events_while_a_release_is_owed_do_not_hold_again(
