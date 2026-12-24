@@ -71,8 +71,8 @@ UNPUBLISH_LIMIT_S: Final = 2.0
 # Delete the room: one try in the step, the further tries outside the lock. The server's own empty
 # timeout is the last line.
 DELETE_LIMIT_S: Final = 5.0
-DELETE_TRIES: Final = 3
-DELETE_PAUSES_S: Final = (1.0, 2.0)
+DELETE_PAUSES_S: Final = (1.0, 2.0)  # before the second and the third try
+DELETE_TRIES: Final = 1 + len(DELETE_PAUSES_S)
 # How long the shutdown waits for the tries still running outside the lock.
 LATE_TRIES_SETTLE_S: Final = 8.0
 

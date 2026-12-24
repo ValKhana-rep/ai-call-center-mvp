@@ -825,7 +825,10 @@ def pin_caller(
     return caller_identity
 
 
-# Connect retries (P-426): 180 tries pause 1770 s, over the 1630 s the drain must outlast.
+# Connect tries (P-434). A worker that gives up on LiveKit drains by itself, and the next stop
+# then kills its running calls. No new call starts meanwhile, so it must only outlast the calls
+# that run: 130 s connect + 900 s longest call + 600 s finalize window = 1630 s. The SDK pauses
+# min(2 n, 10) s after n tries: 180 tries pause 1770 s.
 WORKER_MAX_RETRY: Final = 180
 server = AgentServer(max_retry=WORKER_MAX_RETRY)
 
