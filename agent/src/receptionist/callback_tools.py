@@ -84,9 +84,12 @@ CONFIRM_DESCRIPTION: Final = (
     "Save the name and number that were read back, after the caller said yes in a later turn. It "
     "takes no values. Use it only after propose_callback_details said both are held and the caller "
     "then agreed. After a saved result, use it only after the caller said yes to a team message. "
+    "A no, a doubt or a changed value is not a yes: then call propose_callback_details again, "
+    "or decline_callback_details. "
     "Never repeat a value in another tool, in a summary or in a ticket."
 )
 
+NOT_OFFERED_INSTRUCTION: Final = "Nothing was saved: claim nothing about it."
 _NO_CODE: Final = "unknown"
 
 
@@ -95,13 +98,17 @@ def _out(status: str, **fields: Any) -> str:
 
 
 def _refused(reason: str) -> str:
+    if reason == "not_offered":
+        return _out("refused", reason=reason, instruction=NOT_OFFERED_INSTRUCTION)
     return _out("refused", reason=reason)
 
 
 # Words that describe the shape of a wrongly typed argument ({"kind": "guest"}), not a name.
 _STRUCTURE_WORDS: Final = frozenset(
     {"caller", "first", "guest", "kind", "last", "name", "none", "null", "number", "phone", "text"}
-    | {"false", "title", "true", "type", "unknown", "value"}
+    | {"false", "title", "true", "type", "unknown", "value", "same", "before", "again"}
+    | {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+    | {"double", "triple", "treble"}
 )
 
 
@@ -151,7 +158,8 @@ def names_in(value: object) -> list[str]:
         if len(text.strip()) == 1 and text.strip().isalpha():
             letters += text.strip()
             continue
-        found.extend(name for name in (letters, text) if _is_name_like(name))
+        rest = " ".join(re.sub(r"[0-9+()]+", " ", text).split()).strip(" ,.;:-")
+        found.extend(name for name in (letters, rest) if _is_name_like(name))
         letters = ""
     return found
 
@@ -369,6 +377,16 @@ class CallbackTools:
         number_ok, checked_number = _as_number(number)
         # a value said is kept for the mask before the type check or any gate can refuse it
         self.collection.remember(name=checked_name, number=checked_number)
+        # text in the wrong field (a number as the name, a name as the number) is kept too
+        if isinstance(name, str):
+            for text in numbers_in(name):
+                self.collection.remember(number=text)
+            if cd.check_name(name) is None:
+                for text in names_in(name):
+                    self.collection.remember(name=text)
+        if isinstance(number, str):
+            for text in names_in(number):
+                self.collection.remember(name=text)
         if not name_ok:
             for text in names_in(name):
                 self.collection.remember(name=text)

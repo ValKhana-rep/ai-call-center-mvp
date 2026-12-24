@@ -136,6 +136,10 @@ class CallbackOffer(Protocol):
         """The instruction that carries the line (the window is then open), or None."""
         ...
 
+    def failed(self) -> None:
+        """The model could not be asked to say it."""
+        ...
+
 
 class LineSpeaker:
     def __init__(
@@ -389,7 +393,7 @@ class LineSpeaker:
         if text is None:
             self._audit("say.unknown_line")
             return
-        await self._play(line, text, recorded=offered is None)
+        await self._play(line, text, offered=offered is not None)
 
     def _text_for(self, line: str, *, promised: bool) -> str | None:
         if line == LINE_RECOVERY:
@@ -420,7 +424,7 @@ class LineSpeaker:
         self._audit(f"say.played:{line}")
         self._spawn(self._after(line, handle))
 
-    async def _play(self, line: str, text: str, *, recorded: bool = True) -> None:
+    async def _play(self, line: str, text: str, *, offered: bool = False) -> None:
         session = agent_session_of(self._current_ai())
         if session is None:
             self._audit("say.no_session")
@@ -428,7 +432,7 @@ class LineSpeaker:
                 # Nobody can play the line: the hold must not wait for it.
                 self._spawn(self._line_done())
             return
-        handle = self._say_recorded(line, session) if recorded else None
+        handle = None if offered else self._say_recorded(line, session)
         if handle is None:
             try:
                 handle = session.generate_reply(instructions=text, allow_interruptions=False)
@@ -436,6 +440,8 @@ class LineSpeaker:
             except Exception as exc:
                 logger.warning("line reply failed (%s)", type(exc).__name__)
                 self._audit("say.failed")
+                if offered and self._offer is not None:
+                    self._offer.failed()
                 if line == LINE_TRANSITION:
                     self._spawn(self._line_done())
                 return

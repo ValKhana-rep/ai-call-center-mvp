@@ -1433,8 +1433,10 @@ class CallShutdown:
         call_log: Any,
         ports: Any = None,
         escalations: EscalationMap | None = None,
+        before: Callable[[], None] | None = None,
     ) -> None:
         self._supervisor = supervisor
+        self._before = before  # runs first: what has to stop before anything is closed
         self._ports = ports
         self._escalations = escalations
         self._transcript = transcript
@@ -1483,6 +1485,11 @@ class CallShutdown:
             return
         self._ran = True
         self.closing = True
+        if self._before is not None:
+            try:
+                self._before()
+            except Exception as exc:
+                logger.warning("shutdown step before failed (%s)", type(exc).__name__)
         await self._step("silence", self._silence.aclose())
         await self._step("supervisor", self._supervisor.aclose())
         # The settlement first: it needs the usage the supervisor step closed, and no write of the

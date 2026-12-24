@@ -523,7 +523,11 @@ async def escalate(
         # model text. The latest escalation of a ticket decides, as on the server.
         if data is None or not outcome.succeeded:
             return
-        if request_type == "callback" and on_callback_committed is not None:
+        if (
+            request_type == "callback"
+            and on_callback_committed is not None
+            and data["handoff_status"] in ("requested", "queued")
+        ):
             on_callback_committed(data["ticket_id"])  # S1-4c G2: the ticket can take a name
         if warm_tickets is None:
             return

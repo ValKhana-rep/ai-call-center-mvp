@@ -141,6 +141,22 @@ COMMON_PART_WORDS: Final = frozenset(
         "please",
         "sorry",
         "call",
+        # hotel and phone words (P-388)
+        "ask",
+        "desk",
+        "front",
+        "guest",
+        "hotel",
+        "mobile",
+        "number",
+        "phone",
+        "reception",
+        "resort",
+        "room",
+        "rooms",
+        "suite",
+        "telephone",
+        "villa",
     }
 )
 _APOSTROPHE: Final = "['\u2019\u2018\u02bc]"

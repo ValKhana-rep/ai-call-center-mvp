@@ -41,23 +41,31 @@ from receptionist.callback_window import (
     Scheduler,
     turn_intervals,
 )
+from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient
 from receptionist.guest_context import PLACEHOLDER
 from receptionist.recovery import RECOVERY_PREAMBLE
 from receptionist.secrets import Secret
 from receptionist.tools import KeyLedger
-from receptionist.transcript import IssuedCodes
+from receptionist.transcript import IssuedCodes, redact_text
+from receptionist.verification import COMPLETE_METHOD
 
 logger = logging.getLogger("receptionist.callback_call")
 
 PROPOSE_TOOL: Final = "propose_callback_details"
 CONFIRM_TOOL: Final = "confirm_callback_details"
 DECLINE_TOOL: Final = "decline_callback_details"
+# A yes counts only when the caller's own words (an input transcription) after the spoken question
+# are already there at the moment of the confirm call.
+ASK_AGAIN_INSTRUCTION: Final = (
+    "Nothing was sent. Ask the caller once more whether it is right, and wait for the answer."
+)
 DECLINE_DESCRIPTION: Final = (
     "The caller does not want to give a name and number, or does not want the team message. It "
     "takes no values."
 )
-# The system prompt's section (PR-G2-LINES.md). The rules are held by the code; this is the wording.
+# The rules (PR-G2-LINES.md). They are held by the code; this is the wording. They are given to the
+# model WITH line 1 or 1b, not in the system prompt: a call without an offer is unchanged.
 CALLBACK_INSTRUCTIONS: Final = (
     "# Name and number for a callback\n"
     "\n"
@@ -71,22 +79,32 @@ CALLBACK_INSTRUCTIONS: Final = (
     "- Call confirm_callback_details only after the caller said yes in a later reply. When it "
     "answers same_turn, ask once more whether it is right and wait for the answer.\n"
     "- When the caller says no, call decline_callback_details.\n"
+    "- When the caller asks to hear the details again, call propose_callback_details again with "
+    "both values, then read them back.\n"
     "- A refused, stopped, recovered or failed result says nothing about a save: claim nothing.\n"
-    "- A status saved is not a promise of a call. Promise a call back only when the result gives "
-    "you exactly this sentence: " + cd.LINE_5 + "\n"
+    "- A status saved is not a promise of a call. Promise a call back only when the result of the "
+    "save holds in its instruction the exact sentence that promises it, and say that sentence.\n"
     "- Never repeat the name or the number in another tool, a summary or a ticket, and never say "
     "them again except in the one read-back.\n"
     "- An emergency or a request for a person comes first: act on it at once and drop these "
     "questions."
 )
+_TAG: Final = re.compile(r"<[^<>]*>")
 _MASKED: Final = PLACEHOLDER.format(kind="code")
 _EVERYTHING: Final = re.compile(r"(?s).+")
 # The states in which the AI is still the one talking; every other one ends the collection.
 _AI_STATES: Final = frozenset({cc.STATE_CONNECTING, cc.STATE_AI_ACTIVE}) | cc.RECOVERY_STATES
 
 
-def _reply(status: str, reason: str) -> str:
-    return json.dumps({"status": status, "reason": reason})
+def _marker(created_at: float) -> llm.ChatMessage:
+    return llm.ChatContext.empty().add_message(role="user", content=MARKER, created_at=created_at)
+
+
+def _reply(status: str, reason: str, instruction: str | None = None) -> str:
+    result = {"status": status, "reason": reason}
+    if instruction is not None:
+        result["instruction"] = instruction
+    return json.dumps(result)
 
 
 class CallbackCodes(IssuedCodes):
@@ -137,6 +155,12 @@ class CallbackCall:
         self._session_starts: list[float] = [clock()]
         self._armed = False  # the question was spoken: a caller turn from now on can answer it
         self._speaking = False  # the AI began to speak after the last tool result
+        self._ids: set[str] = set()  # the caller's turns that had words (the provider's item ids)
+        self._ids_at_arm: frozenset[str] = frozenset()
+        # test doubles of the client may have no observers
+        observe = getattr(trusted, "add_observer", None)
+        if observe is not None:
+            observe(self._on_outcome)
 
     def __repr__(self) -> str:
         return f"CallbackCall(tools={self.tools is not None}, open={self.window.is_open})"
@@ -148,6 +172,11 @@ class CallbackCall:
 
     def _check_verified(self) -> None:
         if not self._may_collect():
+            self.stop(End.VERIFIED)
+
+    def _on_outcome(self, outcome: CallOutcome) -> None:
+        """A verification the server completed ends the collection at once."""
+        if outcome.method == COMPLETE_METHOD and outcome.succeeded:
             self.stop(End.VERIFIED)
 
     def committed(self, ticket_id: str, *, unanswered: bool) -> str | None:
@@ -166,14 +195,18 @@ class CallbackCall:
                 may_collect=self._may_collect,
                 say=self._say,
             )
+        elif self.tools.ticket_id != ticket_id:
+            return None  # the collection belongs to the first ticket and saves to it only
         result = json.loads(self.tools.offer(callback_committed=True, unanswered=unanswered))
         if result.get("status") != "offered":
             return None
-        return str(result["instruction"])
+        return f"{result['instruction']}\n\n{CALLBACK_INSTRUCTIONS}"
 
     # --- the ends ---------------------------------------------------------------------------------
 
     def stop(self, end: End) -> None:
+        # Before the first offer there is nothing to stop: an earlier emergency does not prevent a
+        # later offer, when the caller asks for a callback and the ticket is saved (wanted).
         if self.tools is not None:
             self.tools.stop(end)
 
@@ -219,6 +252,11 @@ class CallbackCall:
             if self._current_session() is session:
                 self.agent_state(event.old_state, event.new_state)
 
+        def on_words(event: Any) -> None:
+            if self._current_session() is session:
+                self.transcribed(event.item_id, event.transcript)
+
+        session.on("user_input_transcribed", on_words)
         session.on("user_state_changed", on_user)
         session.on("agent_state_changed", on_agent)
 
@@ -227,20 +265,29 @@ class CallbackCall:
         after the tool result before a caller turn counts."""
         if new == "speaking":
             self._speaking = True
-        elif old == "speaking" and self._speaking:
+        elif old == "speaking" and self._speaking and not self._armed:
             self._armed = True
+            self._ids_at_arm = frozenset(self._ids)
+
+    def transcribed(self, item_id: str | None, text: str) -> None:
+        """The caller's words, as the speech provider transcribed them (interim or final). They
+        count as an answer only under an item id that had no words when the question ended: the
+        Google plugin gives each model turn a new id, so more words under an old id are the rest
+        of what was said before or during the question."""
+        if not any(char.isalnum() for char in _TAG.sub("", text)):
+            return  # "...", "<noise>": no words
+        new = item_id is None or item_id not in self._ids_at_arm
+        if item_id is not None:
+            self._ids.add(item_id)
+        if self._armed and new and self.tools is not None:
+            self.tools.collection.caller_turn_started()
 
     def user_state(self, old: str, new: str) -> None:
-        """The speech provider also reports a "start" when its own reply to a tool result begins,
-        so only a start after the question was spoken counts as an answer. The window's time limit
-        waits for every turn."""
+        """The speech provider reports a "start" for its own turns too, so this says nothing about
+        a yes (:meth:`transcribed` does). The window's time limit waits for every turn."""
         if new == "speaking":
             self._check_verified()
-            if self.tools is None:
-                return
-            if self._armed:
-                self.tools.caller_turn_started()
-            else:
+            if self.tools is not None:
                 self.window.caller_turn_started()
         elif old == "speaking" and self.tools is not None:
             self.tools.caller_turn_ended()
@@ -248,12 +295,15 @@ class CallbackCall:
     # --- the model tools --------------------------------------------------------------------------
 
     def bind_session(self) -> list[llm.RawFunctionTool[Any, Any]]:
-        """The three tools of a new model session. Raw schemas: the SDK does no argument check of
-        its own, so a wrong type reaches the mask and no SDK error text carries a value."""
+        """The three tools of a new model session; none for a verified caller. Raw schemas: the SDK
+        does no argument check of its own, so a wrong type reaches the mask and no SDK error text
+        carries a value."""
         self._generation += 1
         self._disarm()
         self._session_starts.append(self._clock())
         generation = self._generation
+        if not self._may_collect():
+            return []
         text = {"type": "string"}
         specs: tuple[tuple[str, str, dict[str, Any]], ...] = (
             (PROPOSE_TOOL, ct.PROPOSE_DESCRIPTION, {"name": text, "number": text}),
@@ -286,8 +336,9 @@ class CallbackCall:
     def _remember(self, name: object, number: object) -> None:
         """Keep what a refused call carried, for the mask only."""
         collection = self.tools.collection if self.tools is not None else self._early
-        for text in ct.names_in(name):
-            collection.remember(name=text)
+        for value in (name, number):
+            for text in ct.names_in(value):
+                collection.remember(name=text)
         for value in (name, number):
             for text in ct.numbers_in(value):
                 collection.remember(number=text)
@@ -301,17 +352,27 @@ class CallbackCall:
         tools = self.tools
         if generation != self._generation or tools is None:
             self._remember(name, number)
-            return _reply("refused", "not_offered" if tools is None else "session_replaced")
+            if tools is None:
+                return _reply("refused", "not_offered", ct.NOT_OFFERED_INSTRUCTION)
+            return _reply("refused", "session_replaced")
         self._check_verified()
         try:
             if tool == PROPOSE_TOOL:
                 # any type goes on: the collection invalidates, remembers and refuses it
                 return await tools.propose_callback_details(cast(str, name), cast(str, number))
             if tool == CONFIRM_TOOL:
-                return await tools.confirm_callback_details()
+                reply = await tools.confirm_callback_details()
+                if json.loads(reply).get("reason") != "same_turn":
+                    return reply
+                # NO WAIT: the caller's words must be there when the confirm comes. Words that
+                # arrive later can answer only a question asked again.
+                return _reply("refused", "same_turn", ASK_AGAIN_INSTRUCTION)
             return tools.decline_callback_details()
         finally:
-            self._disarm()  # whatever was answered now has to be spoken first
+            # whatever was answered now has to be spoken first; a late call of an earlier session
+            # leaves the new one alone
+            if generation == self._generation:
+                self._disarm()
 
     # --- what is kept -----------------------------------------------------------------------------
 
@@ -334,16 +395,28 @@ class CallbackCall:
         except MaskError:
             return _MASKED
 
+    def mask_written(self, text: str) -> str:
+        """A text the model wrote for the server. While the window is open and nothing has been
+        proposed, no value is known: the transcript's general rules apply meanwhile."""
+        masked = self.mask(text)
+        if self.window.is_open and not any(self.masking_values()):
+            masked = redact_text(masked, IssuedCodes())[0]
+        return masked
+
     def filter_history(self, history: llm.ChatContext) -> llm.ChatContext:
         """The caller's and the AI's turns of one session, for the transcript and the recovery:
         each run of turns that overlaps the window is one marker, the held values are masked in
         the rest. Seeds pass unchanged. Function calls and results are left out (their arguments
         hold the values). A failure drops everything."""
+        if not self.window.intervals and not any(self.masking_values()):
+            return history  # no offer and no value: the call is as it was
         try:
             return self._filtered(history)
         except Exception as exc:
             logger.warning("callback history filter failed (%s)", type(exc).__name__)
-            return llm.ChatContext([llm.ChatMessage(role="user", content=[MARKER])])
+            dropped = llm.ChatContext.empty()
+            dropped.add_message(role="user", content=MARKER)
+            return dropped
 
     def _filtered(self, history: llm.ChatContext) -> llm.ChatContext:
         seeds: list[llm.ChatItem] = []
@@ -374,9 +447,7 @@ class CallbackCall:
             text = MARKER if drop else next(masked)
             if text == MARKER:
                 if not in_run:
-                    items.append(
-                        llm.ChatMessage(role="user", content=[MARKER], created_at=turn.created_at)
-                    )
+                    items.append(_marker(turn.created_at))
                 in_run = True
                 continue
             in_run = False
@@ -427,3 +498,7 @@ class UnansweredOffer:
         if entry is None or entry.joined or not entry.callback_saved:
             return None
         return self._call.committed(entry.ticket_id, unanswered=True)
+
+    def failed(self) -> None:
+        """The line could not be asked for: nothing was asked, so the window closes."""
+        self._call.window.close(End.GIVEN_UP)
