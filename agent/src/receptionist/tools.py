@@ -213,11 +213,10 @@ async def _keyed_call(
     data to the model-safe fields, or ``None`` when the data is unusable. ``on_outcome`` is the
     runtime's own observer (trusted state, never model text): it gets the settled outcome and
     the projected data."""
+    # max_attempts is passed only when a caller sets it: the client default stands otherwise
+    limit: dict[str, Any] = {} if max_attempts is None else {"max_attempts": max_attempts}
     outcome = await client.call(
-        method,
-        params,
-        idempotency_key=ledger.key_for(method, params),
-        max_attempts=max_attempts,
+        method, params, idempotency_key=ledger.key_for(method, params), **limit
     )
     data = project(outcome.data) if outcome.succeeded else None
     if outcome.succeeded and data is None:
