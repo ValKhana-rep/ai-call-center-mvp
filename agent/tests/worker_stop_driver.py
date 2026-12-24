@@ -30,7 +30,6 @@ from livekit.agents import AgentServer, JobContext
 
 SCENARIO_ENV = "WORKER_STOP_SCENARIO"
 MARKS_ENV = "WORKER_STOP_MARKS"
-HTTP_PORT_ENV = "WORKER_STOP_HTTP_PORT"
 # "ends": the fake call finishes by itself after CALL_SECONDS. "never": it never finishes.
 # "idle": no call at all; the worker only runs.
 CALL_SECONDS = 2.0
@@ -75,9 +74,11 @@ def install() -> None:
 
     async def run(self: AgentServer, *, devmode: bool = False, unregistered: bool = False) -> None:
         # Private attributes, set before the SDK builds its job pool from them: the test's own
-        # call entrypoint, and the health port the test chose (the production default is 8081).
+        # call entrypoint, and a health port the system chooses at the bind (production: 8081). A
+        # port picked earlier can be taken by then: the worker's run then fails, it drains by
+        # itself, and the first SIGTERM ends it like a second one.
         self._entrypoint_fnc = fake_call
-        self._port = int(os.environ[HTTP_PORT_ENV])
+        self._port = 0
         # gather keeps the launcher referenced; it ends once the fake job is launched.
         await asyncio.gather(
             original_run(self, devmode=devmode, unregistered=unregistered), _launch(self)
