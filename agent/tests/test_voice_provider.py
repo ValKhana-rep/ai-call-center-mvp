@@ -21,6 +21,7 @@ from livekit.agents.voice.events import ConversationItemAddedEvent, ErrorEvent
 from livekit.plugins import google, openai
 from livekit.plugins.google.utils import create_tools_config
 
+from receptionist import voice as voice_module
 from receptionist.agent import INSTRUCTIONS, Receptionist
 from receptionist.config import (
     CONTEXT_TRIGGER_TOKENS,
@@ -106,7 +107,7 @@ def test_gemini_stack_passes_the_documented_arguments_to_the_plugin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     stack = gemini_stack()
     (kwargs,) = RecordingRealtimeModel.calls
     assert kwargs["model"] == "gemini-3.8-live" and kwargs["voice"] == "Puck"
@@ -124,7 +125,7 @@ def test_gemini_stack_passes_the_documented_arguments_to_the_plugin(
 
 def test_the_api_version_override_reaches_the_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     gemini_stack(AGENT_VOICE_API_VERSION="v1alpha")
     (kwargs,) = RecordingRealtimeModel.calls
     assert kwargs["api_version"] == "v1alpha"
@@ -132,7 +133,7 @@ def test_the_api_version_override_reaches_the_plugin(monkeypatch: pytest.MonkeyP
 
 def test_non_blocking_tools_are_an_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     gemini_stack(AGENT_VOICE_TOOL_BEHAVIOR="non-blocking")
     (kwargs,) = RecordingRealtimeModel.calls
     assert kwargs["tool_behavior"] is genai_types.Behavior.NON_BLOCKING
@@ -157,7 +158,7 @@ def test_the_thinking_level_reaches_the_plugin_as_the_native_control(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     gemini_stack(
         AGENT_VOICE_MODEL=GEMINI_LIVE_EXTENDED_THINKING_MODEL,
         AGENT_VOICE_THINKING_LEVEL="high",
@@ -488,7 +489,7 @@ def test_the_model_is_passed_explicitly_and_a_fresh_one_is_made_for_each_session
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     stack = gemini_stack()
     second = stack.new_model()
     third = stack.new_model()
@@ -500,7 +501,7 @@ def test_context_compression_is_a_sliding_window_with_the_bounded_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     gemini_stack()
     (kwargs,) = RecordingRealtimeModel.calls
     compression = kwargs["context_window_compression"]
@@ -514,7 +515,7 @@ def test_no_thinking_level_is_sent_for_gemini_3_8_even_if_one_is_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     settings = load_settings(GEMINI_ENV)
     assert settings.voice.model == "gemini-3.8-live"
     build_voice(replace(settings, voice=replace(settings.voice, thinking_level="high")))
@@ -526,7 +527,7 @@ def test_a_thinking_level_still_reaches_the_extended_thinking_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     settings = load_settings({**GEMINI_ENV, "AGENT_VOICE_TOOL_BEHAVIOR": "non-blocking"})
     voice = replace(settings.voice, model=GEMINI_LIVE_EXTENDED_THINKING_MODEL, thinking_level="low")
     build_voice(replace(settings, voice=voice))

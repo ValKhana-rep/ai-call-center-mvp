@@ -34,6 +34,7 @@ from receptionist.config import (
     VoiceSettings,
     voice_info,
 )
+from receptionist.gemini_reconnect import ReconnectingRealtimeModel
 from receptionist.llm_provider import build_llm
 
 
@@ -79,7 +80,7 @@ def _realtime_model(
 ) -> google.realtime.RealtimeModel:
     if voice.google_api_key is None or voice.model is None or voice.voice_name is None:
         raise ConfigError("missing required setting GOOGLE_API_KEY")
-    return google.realtime.RealtimeModel(
+    return ReconnectingRealtimeModel(
         # Explicit: the plugin's own default model is the 2.5 preview, not the owner's model.
         model=voice.model,
         voice=voice.voice_name,

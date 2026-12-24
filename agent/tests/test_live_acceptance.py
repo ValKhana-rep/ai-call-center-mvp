@@ -22,6 +22,7 @@ from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import google
 
 from receptionist import agent
+from receptionist import voice as voice_module
 from receptionist.agent import INSTRUCTIONS
 from receptionist.caller_channel import pin_first_identity, pin_when_linked
 from receptionist.config import ConfigError, load_voice_settings
@@ -50,7 +51,7 @@ def test_no_language_is_sent_unless_configured() -> None:
 
 def test_a_configured_language_reaches_the_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
     RecordingRealtimeModel.calls = []
-    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    monkeypatch.setattr(voice_module, "ReconnectingRealtimeModel", RecordingRealtimeModel)
     gemini_stack()
     gemini_stack(AGENT_VOICE_LANGUAGE="en-US")
     plain, pinned = RecordingRealtimeModel.calls
