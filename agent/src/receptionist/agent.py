@@ -1018,7 +1018,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     callback = CallbackCall(
         trusted=trusted,
         frappe=frappe,
-        say=lambda text: say_status(text),
+        say=lambda text: trigger.gate_status(say_status)(text),
         current_session=lambda: current_agent_session(),
     )
     recovery.mask = callback.mask
