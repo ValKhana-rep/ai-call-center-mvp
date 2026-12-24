@@ -330,6 +330,7 @@ def _staff_origin(value: str) -> str:
     if (
         parts.scheme not in ("http", "https")
         or not parts.hostname
+        or parts.netloc.endswith(":")  # an empty port; an IPv6 host ends in "]"
         or parts.path
         or parts.query
         or parts.fragment

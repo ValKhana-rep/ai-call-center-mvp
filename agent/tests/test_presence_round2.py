@@ -158,6 +158,7 @@ async def test_the_runtime_is_free_for_the_next_handoff_after_a_late_commit(
         slow.answer.set()
         await until(lambda: call.state in cc.RECOVERY_STATES or call.state == "ai_active")
         await until(lambda: h.handoff._on_hold is not None and not h.handoff._completing)
+        await until(lambda: not h.handoff._dropping)  # the removal is answered (P-471)
         assert not (h.handoff._held or h.handoff._release_owed or h.handoff._ai_held)
         assert STAFF_USER not in h.handoff._dropping and h.removed == []
         assert server.methods().count("RemoveParticipant") >= 1  # removed after T34

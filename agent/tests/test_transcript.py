@@ -818,6 +818,9 @@ TURN_LISTS = [
     ["my account is 12\u2013", "\u20133456abcdefgh"],
     ["card 4111\u2014", "\u20141111 1111 1111\u201d"],
     ["it\u2019s 12\u2019", "\u201934@example.com"],
+    # P-136: a middle turn with an empty body, and an accented letter right before a masked span.
+    ["12", "\u2026", "34@example.com"],
+    ["it is 12", "\u00e934@example.com"],
 ]
 
 

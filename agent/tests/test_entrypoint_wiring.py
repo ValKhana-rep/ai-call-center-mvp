@@ -242,6 +242,7 @@ async def test_a_refused_call_touches_nothing(
     assert probe.factories == []  # no model session factory
     assert probe.supervisors == []  # no call supervisor, so no timer is ever armed
     assert ctx.callbacks == []
+    assert ctx.shutdown_reasons == ["job refused"]  # the refused job ends, it does not linger
 
 
 async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_model(

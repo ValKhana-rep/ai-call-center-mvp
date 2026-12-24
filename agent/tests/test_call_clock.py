@@ -315,7 +315,7 @@ class _Entry:
         real_settings = CallStateSettings.from_mapping
 
         def settings(values: Any) -> CallStateSettings:
-            scaled = {**values, "connect_timeout_ms": connect_timeout_ms, "end_flush_ms": 50}
+            scaled = {**values, "connect_timeout_ms": connect_timeout_ms, "end_flush_ms": 500}
             return real_settings(scaled)
 
         async def delete_room(request: Any) -> None:
@@ -341,10 +341,11 @@ class _Entry:
 
 async def _let_the_job_end(call: _Entry) -> None:
     """The job's own shutdown runs (the callback the entrypoint registered), then the supervisor is
-    closed, then a short wait, so that a late task of the call (50 ms after the end) has run."""
+    closed, then a wait longer than the end flush (500 ms here), so that a late task of the call
+    has run."""
     await call.ctx.callbacks[0]()
     await call.sup.aclose()
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.6)
 
 
 def _assert_once(call: _Entry) -> None:

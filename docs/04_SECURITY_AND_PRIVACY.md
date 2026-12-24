@@ -98,6 +98,8 @@ Owner-approved 2026-12-01 (document 12 §7.4 F1–F9, X1, X2; §7.5 K3). Applied
 
 Any future real operation in Jamaica or elsewhere must assess data-protection rules, telecom/call-recording consent, messaging opt-in, retention and provider data terms (including Gemini free-tier terms under which Google may use submitted content to improve its products, OpenRouter endpoint data policies and LiveKit Cloud). Synthetic-data success is **not** evidence of production privacy compliance.
 
+**Condition:** no real caller before the owner has confirmed a paid Gemini project. The [Gemini API terms](https://aistudio.google.com/docs/terms) (read 2026-12-24) say that in the unpaid tier Google uses submitted content and responses to provide, improve and develop its products, and human reviewers may read them; in the paid tier they are not used to improve products. [LiveKit's terms](https://livekit.com/legal/terms-of-service) put the notice to callers and their consent on us, the customer.
+
 ## Merge/security gate
 
 High-risk changes (authorization logic, service users and roles, protected-field hooks, agent/Flow tools, secrets, external webhooks, CI workflows, account linkage) require explicit threat-case tests and the independent Opus exact-head review. The project does not modify T3 native merge/review skills to achieve this. Negative tests: E2E-25–40.

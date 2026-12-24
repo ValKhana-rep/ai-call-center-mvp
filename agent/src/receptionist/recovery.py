@@ -276,6 +276,20 @@ class RecoveryContext:
             return None
         return self._now_ms() - self._closed_at_ms
 
+    def chat_block(self) -> str:
+        """The website chat block with the held values masked (P-386). The mask sees the whole
+        block. The first and last lines (the fence) are never changed: when the mask touches one,
+        or drops the whole text, the lines between them are masked on their own."""
+        block, mask = self.wren_block, self.mask
+        if not block or mask is None:
+            return block
+        head, _, rest = block.partition("\n")
+        body, _, foot = rest.rpartition("\n")
+        masked = mask(block)
+        if masked.startswith(head + "\n") and masked.endswith("\n" + foot):
+            return masked
+        return f"{head}\n{mask(body)}\n{foot}"
+
     def call_block(self, reason: str | None, *, booking: str = "none") -> tuple[str, int]:
         note, turns, mask = self._note, self._turns, self.mask
         if mask is not None:
@@ -325,7 +339,7 @@ class RecoveryStarter:
         except Exception:
             booking = "unsettled"
         block, kept = self._context.call_block(reason, booking=booking)
-        wren_block = self._context.wren_block
+        wren_block = self._context.chat_block()
         seed_text = _seed_text(wren_block, block)
         # The read above was awaited: the gate again, with no await before the SDK start.
         if self._may_start is not None and not self._may_start():
