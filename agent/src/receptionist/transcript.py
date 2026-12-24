@@ -627,23 +627,26 @@ class TranscriptWriter:
         async with self._lock:
             await self._attempt()
 
-    async def store_at_shutdown(self) -> None:
+    async def store_at_shutdown(self, *, again: bool = False) -> bool:
         """One attempt at shutdown, while the write is pending and inside the retry window. Never
-        raises."""
+        raises. True: not confirmed, and still pending for the second try ``again`` announces."""
         try:
             async with self._lock:
                 if self._state != "pending":
-                    return
+                    return False
                 ended = self._transcript.ended_at
                 if ended is not None and self._clock() >= ended + RETRY_WINDOW:
-                    return
+                    return False
                 await self._attempt()
         except TranscriptNotConfirmed:
             logger.warning("transcript not confirmed at shutdown")
+            if again:
+                return True
             self._state = "lost"
         except Exception as exc:
             logger.warning("transcript not stored at shutdown (%s)", type(exc).__name__)
             self._state = "lost"
+        return False
 
     def _finish(self, state: WriterState, audit_name: str) -> None:
         self._state = state

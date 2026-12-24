@@ -184,23 +184,27 @@ class CallLogWriter:
                 return
             await self._send(disconnected=disconnected)
 
-    async def end_at_shutdown(self, *, disconnected: bool) -> None:
-        """One attempt if the end is still pending. Never raises."""
+    async def end_at_shutdown(self, *, disconnected: bool, again: bool = False) -> bool:
+        """One attempt if the end is still pending. Never raises. True: not confirmed, and still
+        pending for the second try ``again`` announces."""
         try:
             async with self._lock:
                 if self._state != "pending":
-                    return
+                    return False
                 if not self._may_end():
                     self._skip()
-                    return
+                    return False
                 await self._send(disconnected=disconnected)
         except CallLogNotConfirmed:
+            if again:
+                return True
             self._state = "lost"
             self._audit("call_log.end_lost")
         except Exception as exc:
             self._state = "lost"
             logger.warning("call log not ended at shutdown (%s)", type(exc).__name__)
             self._audit("call_log.end_lost")
+        return False
 
     def _may_end(self) -> bool:
         # No end without a connect, and none once the session is ended (the server would refuse).

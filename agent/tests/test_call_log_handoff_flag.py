@@ -27,7 +27,7 @@ class Idle:
     async def flush(self, *, once: bool = False) -> None:
         return None
 
-    async def store_at_shutdown(self) -> None:
+    async def store_at_shutdown(self, **_: Any) -> None:
         return None
 
     async def settle(self, *args: Any) -> None:
@@ -128,7 +128,7 @@ async def test_a_completion_that_commits_during_the_transcript_write_is_not_flag
         gated, _pub = await paused_completion(h, site)
 
         class SlowTranscript:
-            async def store_at_shutdown(self) -> None:
+            async def store_at_shutdown(self, **_: Any) -> None:
                 gated.gate.set()  # the reply arrives during the transcript write
                 await done(h)  # the completion commits: the handoff is transferred
 
@@ -146,7 +146,7 @@ async def test_a_completion_still_uncertain_at_the_freeze_is_flagged(
         await paused_completion(h, site)
 
         class SlowTranscript:
-            async def store_at_shutdown(self) -> None:
+            async def store_at_shutdown(self, **_: Any) -> None:
                 await asyncio.sleep(0)  # the completion is still in flight at the freeze
 
         await real_shutdown(h, transcript=SlowTranscript())()
