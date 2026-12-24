@@ -116,3 +116,14 @@ async def test_somebody_never_shown_silent_is_asked_to_be_removed_again() -> Non
     sup.gate_release(lambda: released.append(True))
     assert released == [True]  # shown silent: nothing is owed
     await sup.aclose()
+
+
+async def test_no_further_removal_once_an_answered_revoke_has_shown_them_silent() -> None:
+    ports = Ports()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    sup.not_shown_silent(STAFF)
+    await _asked()
+    sup._shown_silent(STAFF)  # what an answered revoke does
+    await _no_more(ports)
+    await sup.aclose()
