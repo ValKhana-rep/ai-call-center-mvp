@@ -315,6 +315,7 @@ class CallSupervisor:
         # Identities whose failed grant was never undone for certain: it may still take effect.
         self._doubtful: set[str] = set()
         self._ejecting: dict[str, asyncio.Task[None]] = {}
+        self._admissions: dict[str, int] = {}  # A01s per identity (see admission_mark)
         self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -730,13 +731,18 @@ class CallSupervisor:
         says nothing about a grant that may still take effect. A removal that is answered (not
         found counts) shows it; it is asked for again here. ``but`` is left alone."""
         shown = True
-        for identity in sorted(self._unshown - {but}):
+        marks = {identity: self.admission_mark(identity) for identity in self._unshown - {but}}
+        for identity, mark in sorted(marks.items()):
             try:
-                await self._ports.remove_participant(identity, self._ports.now_ms())
+                if mark == self.admission_mark(identity):  # not admitted since
+                    await self._ports.remove_participant(identity, self._ports.now_ms())
             except Exception as exc:
                 logger.warning("staff not shown silent (%s)", type(exc).__name__)
                 self._ports.audit("floor.staff_unshown")
                 shown = False
+                continue
+            if mark != self.admission_mark(identity):
+                shown = False  # admitted meanwhile: an old removal says nothing about them
                 continue
             self._removed(identity)
         return shown
@@ -764,21 +770,27 @@ class CallSupervisor:
         self._doubtful.discard(identity)
         self._shown_silent(identity)
 
+    def admission_mark(self, identity: str) -> int:
+        """Changes with every A01 of ``identity``. Taken before a removal that is awaited outside
+        the lock: one that has changed since means the removal is about an older admission."""
+        return self._admissions.get(identity, 0)
+
     def _keep_removing(self, identity: str) -> None:
         """Ask for the removal of ``identity`` until it is answered, they have left, they are
         admitted again or the call ends (P-364). Nothing is held or silenced for it."""
         if identity not in self._ejecting and not self._closed:
-            self._ejecting[identity] = self._spawn(self._remove_until_answered(identity))
+            mark = self.admission_mark(identity)
+            self._ejecting[identity] = self._spawn(self._remove_until_answered(identity, mark))
 
     def _stop_removing(self, identity: str) -> None:
         task = self._ejecting.pop(identity, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()  # a removal on its way is given up: it never runs a transition
 
-    async def _remove_until_answered(self, identity: str) -> None:
+    async def _remove_until_answered(self, identity: str, mark: int) -> None:
         while True:
             await asyncio.sleep(REMOVE_AGAIN_S)
-            if self._closed or self._machine.ended:
+            if self._closed or self._machine.ended or mark != self.admission_mark(identity):
                 return
             remove = getattr(self._ports, "remove_again", self._ports.remove_participant)
             try:
@@ -1371,6 +1383,7 @@ class CallSupervisor:
         result = await self.submit(request, when=wanted, recheck=True)
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            self._admissions[identity] = self.admission_mark(identity) + 1
             self._stop_removing(identity)
             if identity in self._unshown:
                 # Admitted again: a release asked for before is void, and sends them no removal.
@@ -1397,12 +1410,14 @@ class CallSupervisor:
         if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
+            mark = self.admission_mark(identity)
             try:
                 await self.unknown_participant(identity)
             except Exception:
-                self._keep_removing(identity)
-                if identity in self._doubtful:  # a late grant may have reached them
-                    self.not_shown_silent(identity)
+                if mark == self.admission_mark(identity):  # not admitted while it was tried
+                    self._keep_removing(identity)
+                    if identity in self._doubtful:  # a late grant may have reached them
+                        self.not_shown_silent(identity)
                 raise
             return
         # The first join of the admitted identity claims the escalation (T22, T32); after a claim
@@ -1479,8 +1494,10 @@ class CallSupervisor:
 
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
+        mark = self.admission_mark(identity)
         await self._ports.remove_participant(identity, self._ports.now_ms())
-        self._doubtful.discard(identity)
+        if mark == self.admission_mark(identity):
+            self._doubtful.discard(identity)
 
     async def capability(
         self, name: str, epoch: int, claims: str = "current"

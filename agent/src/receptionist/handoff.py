@@ -404,6 +404,7 @@ class HandoffRuntime:
         on_hold: HoldChanged | None = None,
         release_gate: Callable[[Callable[[], None], Callable[[], bool]], None] | None = None,
         on_unshown: Callable[[str], None] | None = None,
+        admission_mark: Callable[[str], int] = lambda _: 0,
         may_publish: Callable[[str], bool] | None = None,
         caller_present: Callable[[], bool] = lambda: True,
         warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
@@ -442,6 +443,7 @@ class HandoffRuntime:
         self._release_owed = False
         # Tells the supervisor that a person is not shown to be silent (its release gate).
         self._on_unshown = on_unshown
+        self._admission_mark = admission_mark
         # Whether the supervisor may have this person's microphone on (then a mute is no silence).
         self._may_publish = may_publish
         # Whether the AI was last told to be silent, and the status note that waits for it.
@@ -1102,6 +1104,7 @@ class HandoffRuntime:
         completion retry delay) while the person is still in the room and is not the currently
         admitted staff member; if every try fails the failure is logged by its class only."""
         removed = False
+        mark = self._admission_mark(identity)
         try:
             if self._remove is None:
                 removed = True
@@ -1131,7 +1134,12 @@ class HandoffRuntime:
             self._removing.discard(identity)
             if removed:
                 self._dropping.discard(identity)
-            elif identity in self._dropping and self._on_unshown and self._may_be_heard(identity):
+            elif (
+                mark == self._admission_mark(identity)  # not admitted since this removal began
+                and identity in self._dropping
+                and self._on_unshown
+                and self._may_be_heard(identity)
+            ):
                 self._on_unshown(identity)
                 if self._release_gate is not None:  # the gate asks again from here
                     self._dropping.discard(identity)
