@@ -14,6 +14,15 @@ def test_greeting_names_azure_haven_and_discloses_the_ai() -> None:
     assert "AI assistant" in GREETING_INSTRUCTIONS
 
 
+def test_greeting_tells_of_the_transcript_between_the_ai_sentence_and_the_offer() -> None:
+    notice = "this call is written down as a transcript kept for about 30 days"
+    assert (
+        GREETING_INSTRUCTIONS.index("not a person")
+        < GREETING_INSTRUCTIONS.find(notice)
+        < GREETING_INSTRUCTIONS.index("offer to help")
+    )
+
+
 def test_greeting_has_no_persona_name() -> None:
     assert "Wren" not in GREETING_INSTRUCTIONS
     assert "named" not in GREETING_INSTRUCTIONS.lower()
