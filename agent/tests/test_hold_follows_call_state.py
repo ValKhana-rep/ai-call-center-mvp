@@ -299,6 +299,27 @@ async def test_the_ai_stays_held_and_the_next_staff_member_takes_the_call(
     await rig.assert_transfers(next_one)
 
 
+async def test_a_grant_refused_by_the_second_check_holds_the_ai_again(rig: StaffRig) -> None:
+    """Something lets the AI go between the good check and the grant: ``withdraw_ungranted``."""
+    await rig.up()
+    await rig.escalate()
+    verify = rig.sup._floor.verify_silent
+
+    async def then_released(role: str, timeout_ms: int) -> bool:
+        ok: bool = await verify(role, timeout_ms)
+        rig.sup._floor.verify_silent = verify
+        rig.hold.release()
+        return ok
+
+    rig.sup._floor.verify_silent = then_released
+    await rig.staff_present()
+    await _until(lambda: STAFF_USER not in rig.room.remote_participants)
+    assert "grant" not in rig.events and rig.releases == 1
+    rig.releases = 0
+    await rig.assert_stays_silent()
+    await rig.assert_transfers(OTHER_STAFF)
+
+
 # --- 2. back with the AI ------------------------------------------------------------------------
 
 
