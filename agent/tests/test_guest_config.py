@@ -7,8 +7,14 @@ import hashlib
 
 import pytest
 
-from receptionist.config import ConfigError, GuestTokenSettings, load_guest_token_settings
+from receptionist.config import (
+    ConfigError,
+    GuestTokenSettings,
+    load_guest_token_settings,
+    load_handoff_settings,
+)
 from tests.guest_support import ADMISSION_KEY_RAW, ADMISSION_KEY_TEXT
+from tests.test_handoff_endpoint import ENV as HANDOFF_ENV
 
 ORIGIN = "https://site.example.test"
 SECRET_VALUE = "MARKER-livekit-secret-synthetic-0123456789"
@@ -67,6 +73,19 @@ def test_wildcard_and_unlisted_origins_are_refused(tmp_path: object, origins: st
         load_guest_token_settings(base_env(tmp_path, ACC_CALL_ALLOWED_ORIGINS=origins))
     assert "ACC_CALL_ALLOWED_ORIGINS" in str(info.value)
     assert origins not in str(info.value)  # names the variable, never the value
+
+
+@pytest.mark.parametrize("variable", ["HANDOFF_STAFF_ORIGINS", "ACC_CALL_ALLOWED_ORIGINS"])
+@pytest.mark.parametrize("origin", ["https://desk.invalid:", "http://[::1]:"])
+def test_an_origin_with_an_empty_port_stops_the_start(
+    tmp_path: object, variable: str, origin: str
+) -> None:
+    with pytest.raises(ConfigError, match=variable):
+        if variable == "HANDOFF_STAFF_ORIGINS":
+            staff = {k: v for k, v in HANDOFF_ENV.items() if k != "HANDOFF_STAFF_ORIGIN"}
+            load_handoff_settings({**staff, variable: origin})
+        else:
+            load_guest_token_settings(base_env(tmp_path, **{variable: origin}))
 
 
 def test_the_origin_list_is_exact_and_deduplicated(tmp_path: object) -> None:

@@ -755,6 +755,14 @@ def test_the_call_action_origin_is_one_exact_origin_with_no_default() -> None:
         assert loaded is not None and loaded.call_action_origin is None
 
 
+def test_a_call_action_origin_with_an_empty_port_turns_only_its_route_off() -> None:
+    for invalid in ("https://desk.invalid:", "http://[::1]:"):
+        loaded = load_handoff_settings(_handoff_env(ACC_CALL_ACTION_ORIGIN=invalid))
+        assert loaded is not None and loaded.call_action_origin is None
+    ipv6 = load_handoff_settings(_handoff_env(ACC_CALL_ACTION_ORIGIN="http://[::1]"))
+    assert ipv6 is not None and ipv6.call_action_origin == "http://[::1]"
+
+
 def test_a_disabled_handoff_has_no_listener_and_so_no_route() -> None:
     assert load_handoff_settings({"HANDOFF_ENDPOINT_ENABLED": "false"}) is None
     assert load_handoff_settings({}) is None
