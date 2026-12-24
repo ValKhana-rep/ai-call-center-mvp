@@ -158,7 +158,7 @@ def test_frontend_health_is_bounded_and_exits_non_zero_on_failure() -> None:
     assert bounded in TEXT, "port discovery is bounded"
     recreate = _function("recreate_app_services")
     assert "frontend_health_gate ||" in recreate and "fail_changed" in recreate
-    assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-6\}\"", TEXT, re.M)
+    assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-30\}\"", TEXT, re.M)
 
 
 def test_overlay_rewrite_accepts_legacy_and_release_layouts() -> None:
@@ -705,15 +705,15 @@ def test_configurator_timeout_is_reported_as_not_finished(sandbox: Sandbox) -> N
 def test_frontend_health_gate_gives_up_after_bounded_attempts(sandbox: Sandbox) -> None:
     result = sandbox.run("frontend_health_gate\n", FAKE_LOGIN="502", FAKE_PING="502")
     assert result.returncode != 0
-    assert "after 6 attempts" in result.stderr
-    assert len(sandbox.curls()) == 12  # 6 attempts x (/login and /api/method/ping)
+    assert "after 30 attempts" in result.stderr
+    assert len(sandbox.curls()) == 60  # 30 attempts x (/login and /api/method/ping)
 
 
 @needs_bash
 def test_frontend_health_gate_passes_on_first_good_answer(sandbox: Sandbox) -> None:
     result = sandbox.run("frontend_health_gate\n")
     assert result.returncode == 0, result.stderr
-    assert "attempt 1 of 6" in result.stdout
+    assert "attempt 1 of 30" in result.stdout
     assert len(sandbox.curls()) == 2
 
 
@@ -724,8 +724,8 @@ def test_curl_exit_28_with_http_200_fails_the_gate(sandbox: Sandbox, which: str)
     result = sandbox.run("frontend_health_gate\n", **{which: "28"})
     assert result.returncode != 0
     assert "curl exit 28" in result.stderr
-    assert "after 6 attempts" in result.stderr
-    assert len(sandbox.curls()) == 12
+    assert "after 30 attempts" in result.stderr
+    assert len(sandbox.curls()) == 60
 
 
 @needs_bash
@@ -1022,7 +1022,7 @@ def test_a_failed_frontend_address_lookup_is_retried_on_the_next_attempt(
     # Opus L1: one failed lookup must not fail the gate; the next attempt looks it up again.
     result = sandbox.run("frontend_health_gate\n", ACC_FRONTEND_URL="", FAKE_PORT_FAILS="1")
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "attempt 2 of 6" in result.stdout
+    assert "attempt 2 of 30" in result.stdout
     assert len(sandbox.curls()) == 2
 
 

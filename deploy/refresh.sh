@@ -60,8 +60,8 @@ MOUNT_SERVICES=(configurator backend queue-short queue-long scheduler)
 # Every app-image service; each container's image ID must equal the ID of its configured image reference.
 IMAGE_SERVICES=(configurator backend queue-short queue-long scheduler websocket frontend)
 # Frontend health: at most FRONT_HEALTH_ATTEMPTS tries, each two requests of at most FRONT_HEALTH_MAX_TIME seconds,
-# FRONT_HEALTH_INTERVAL seconds apart: 6 x (4 + 4 + 2) = about 60 s at most.
-FRONT_HEALTH_ATTEMPTS="${FRONT_HEALTH_ATTEMPTS:-6}"
+# FRONT_HEALTH_INTERVAL seconds apart: 30 x (4 + 4 + 2) = about 300 s at most (the default was 6 tries, about 60 s).
+FRONT_HEALTH_ATTEMPTS="${FRONT_HEALTH_ATTEMPTS:-30}"
 FRONT_HEALTH_INTERVAL="${FRONT_HEALTH_INTERVAL:-2}"
 FRONT_HEALTH_MAX_TIME="${FRONT_HEALTH_MAX_TIME:-4}"
 # Each frontend address lookup (compose port) is bounded on its own; a failed lookup is retried on the next attempt.
