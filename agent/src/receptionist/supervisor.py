@@ -984,7 +984,8 @@ class CallSupervisor:
             if not await self._write_until_confirmed(effect, deadline):
                 logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])
                 self._ports.audit("finalization.write_lost")
-        await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+        # P-379: in its own task. Past the window the step also abandons the finalizer.
+        self._spawn(self.submit(self._event(cc.EVENT_FINALIZATION_DONE)))
 
     async def _settle_before_end(self, deadline: int) -> None:
         if self._before_finalize is None:
