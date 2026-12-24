@@ -3,7 +3,8 @@
 A PR may not lower any test module's count, may not drop a module, and may not remove, rename or
 move a test identity (module, class, method), unless a commit in the PR carries a
 ``Test-removal: <module>: <reason>`` trailer for that module. The counter and the identity scan are
-the shard planner's own discovery, so these tests use the same rules as CI.
+the shard planner's own discovery, so these tests use the same rules as CI. The agent's test
+modules (``agent/tests`` and ``agent/lane``) follow the same rules through the same script.
 """
 
 import importlib.util
@@ -177,11 +178,19 @@ def _module(*methods: str, cls: str = TEST_CLASS) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _commit(repo: Path, modules: dict[str, str], message: str) -> str:
-    """Write the given module sources, commit them with ``message``, return the new HEAD sha."""
-    app = repo / check.APP_REL
-    for module, text in modules.items():
-        path = check.shards.module_path(module, app)
+def _frappe_file(module: str) -> str:
+    """Repo-relative path of a Frappe test module (the planner's own layout)."""
+    path: str = (check.APP_REL.parent / (module.replace(".", "/") + ".py")).as_posix()
+    return path
+
+
+def _commit_tree(repo: Path, files: dict[str, str | None], message: str) -> str:
+    """Write each repo-relative file (None deletes it), commit with ``message``, return HEAD sha."""
+    for rel, text in files.items():
+        path = repo / rel
+        if text is None:
+            path.unlink()
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     _git(repo, "add", "-A")
@@ -189,6 +198,12 @@ def _commit(repo: Path, modules: dict[str, str], message: str) -> str:
     message_file.write_text(message, encoding="utf-8")
     _git(repo, *GIT_ARGS, "commit", "-q", "--allow-empty", "-F", str(message_file))
     return _git(repo, "rev-parse", "HEAD")
+
+
+def _commit(repo: Path, modules: dict[str, str], message: str) -> str:
+    """Write the given Frappe module sources, commit them with ``message``, return the HEAD sha."""
+    files: dict[str, str | None] = {_frappe_file(m): text for m, text in modules.items()}
+    return _commit_tree(repo, files, message)
 
 
 def _check(base: str, capsys: pytest.CaptureFixture[str], *, passes: bool) -> str:
@@ -422,3 +437,251 @@ def test_identity_waiver_multiplicity_and_move_note() -> None:
         f"{MOD}::{TEST_CLASS}.test_a: defined at the base, missing at HEAD"
         f" (now in {OTHER}: a move is a removal from {MOD})"
     ]
+
+
+# --- agent test modules (agent/tests and agent/lane) -----------------------------------------
+# The same check covers the voice worker's tests, with the same trailer. Its tests are mostly
+# module-level ``async def test_...``, so the fixtures below use that shape as well as classes.
+# Every base also carries one Frappe module: the app tree must exist at each revision.
+
+AGENT_MOD = "agent.tests.test_voice"
+AGENT_OTHER = "agent.tests.test_other"
+AGENT_LANE = "agent.lane.test_handoff_lane"
+AGENT_DEEP = "agent.tests.sub.test_deep"
+
+
+def _agent_path(module: str) -> str:
+    return module.replace(".", "/") + ".py"
+
+
+def _agent_tests(*names: str) -> str:
+    """A module of module-level async tests, the agent's usual shape."""
+    return "".join(f"async def {name}():\n    pass\n\n\n" for name in names)
+
+
+def _agent_class(cls: str, *names: str) -> str:
+    lines = [f"class {cls}:"]
+    for name in names:
+        lines += [f"    async def {name}(self):", "        pass", ""]
+    return "\n".join(lines) + "\n"
+
+
+def _agent_base(repo: Path, agent_files: dict[str, str]) -> str:
+    """Base commit: one Frappe module plus the given agent files. Returns the base sha."""
+    files: dict[str, str | None] = {_frappe_file(MOD): _module("test_keep"), **agent_files}
+    return _commit_tree(repo, files, "base")
+
+
+def _agent_move(repo: Path, message: str) -> str:
+    """Base: test_a in AGENT_MOD. PR: test_a moved to AGENT_OTHER. Returns the base sha."""
+    base = _agent_base(
+        repo,
+        {
+            _agent_path(AGENT_MOD): _agent_tests("test_a"),
+            _agent_path(AGENT_OTHER): _agent_tests("test_z"),
+        },
+    )
+    _commit_tree(
+        repo,
+        {
+            _agent_path(AGENT_MOD): "VALUE = 1\n",
+            _agent_path(AGENT_OTHER): _agent_tests("test_z", "test_a"),
+        },
+        message,
+    )
+    return base
+
+
+def test_removed_agent_test_fails(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a", "test_b")})
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")}, "remove test_b")
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}::test_b: defined at the base, missing at HEAD" in out
+    assert f"{AGENT_MOD}: 2 tests at the base, 1 at HEAD" in out
+
+
+def test_renamed_agent_test_fails(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")})
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a_renamed")}, "rename test_a")
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}::test_a: defined at the base, missing at HEAD" in out
+
+
+def test_agent_move_fails_and_names_the_new_module(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_move(repo, "move test_a to the other agent module")
+    out = _check(base, capsys, passes=False)
+    assert (
+        f"{AGENT_MOD}::test_a: defined at the base, missing at HEAD"
+        f" (now in {AGENT_OTHER}: a move is a removal from {AGENT_MOD})"
+    ) in out
+
+
+def test_agent_move_passes_with_the_old_module_trailer(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_move(repo, f"move test_a\n\nTest-removal: {AGENT_MOD}: moved to {AGENT_OTHER}\n")
+    _check(base, capsys, passes=True)
+
+
+def test_deleted_agent_module_fails(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")})
+    _commit_tree(repo, {_agent_path(AGENT_MOD): None}, "delete the module")
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}: module is gone (it had 1 tests at the base)" in out
+    assert f"{AGENT_MOD}::test_a: defined at the base, missing at HEAD" in out
+
+
+def test_trailer_for_the_agent_module_waives_its_removal(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a", "test_b")})
+    _commit_tree(
+        repo,
+        {_agent_path(AGENT_MOD): _agent_tests("test_a")},
+        f"remove test_b\n\nTest-removal: {AGENT_MOD}: retired with the voice flow\n",
+    )
+    _check(base, capsys, passes=True)
+
+
+def test_trailer_for_another_agent_module_does_not_waive(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a", "test_b")})
+    _commit_tree(
+        repo,
+        {_agent_path(AGENT_MOD): _agent_tests("test_a")},
+        f"remove test_b\n\nTest-removal: {AGENT_OTHER}: wrong module\n",
+    )
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}: 2 tests at the base, 1 at HEAD" in out
+    assert f"{AGENT_MOD}::test_b: defined at the base, missing at HEAD" in out
+
+
+def test_agent_same_module_swap_fails_though_the_count_is_unchanged(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")})
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_tests("test_b")}, "swap test_a for test_b")
+    # The count-only rule would have passed this (one test before, one after). Shown, not assumed:
+    assert check.floor_violations(check.counts_at(base), check.counts_at("HEAD"), {}) == []
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}::test_a: defined at the base, missing at HEAD" in out
+
+
+def test_class_method_in_an_agent_test_fails(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_src = _agent_class("TestVoice", "test_a", "test_b")
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): base_src})
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_class("TestVoice", "test_a")}, "drop test_b")
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_MOD}::TestVoice.test_b: defined at the base, missing at HEAD" in out
+
+
+def test_agent_subfolders_and_lane_modules_are_counted(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(
+        repo,
+        {
+            _agent_path(AGENT_DEEP): _agent_tests("test_deep"),
+            _agent_path(AGENT_LANE): _agent_tests("test_lane"),
+        },
+    )
+    _commit_tree(
+        repo, {_agent_path(AGENT_DEEP): None, _agent_path(AGENT_LANE): None}, "delete both"
+    )
+    out = _check(base, capsys, passes=False)
+    assert f"{AGENT_DEEP}::test_deep: defined at the base, missing at HEAD" in out
+    assert f"{AGENT_LANE}::test_lane: defined at the base, missing at HEAD" in out
+
+
+def test_helper_files_are_not_test_modules(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    helper = "agent/tests/voice_support.py"
+    conftest = "agent/tests/conftest.py"
+    base = _agent_base(
+        repo,
+        {
+            helper: _agent_tests("test_fake_helper"),
+            conftest: "import pytest\n",
+            _agent_path(AGENT_MOD): _agent_tests("test_a"),
+        },
+    )
+    _commit_tree(
+        repo,
+        {helper: None, conftest: "import pytest\n\nVALUE = 2\n"},
+        "remove a helper module and edit conftest",
+    )
+    _check(base, capsys, passes=True)
+
+
+def test_base_without_the_agent_tree_passes(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _commit(repo, {MOD: _module("test_keep")}, "base before the agent tests")
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")}, "add the agent tests")
+    _check(base, capsys, passes=True)
+
+
+def test_base_with_only_agent_tests_passes_when_lane_is_added(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): _agent_tests("test_a")})
+    _commit_tree(repo, {_agent_path(AGENT_LANE): _agent_tests("test_lane")}, "add a lane module")
+    _check(base, capsys, passes=True)
+
+
+def test_agent_parametrised_changes_do_not_fail(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _agent_base(
+        repo,
+        {
+            _agent_path(AGENT_MOD): (
+                '@pytest.mark.parametrize("value", [1, 2, 3])\n'
+                "async def test_cases(value):\n    pass\n"
+            )
+        },
+    )
+    _commit_tree(
+        repo,
+        {
+            _agent_path(AGENT_MOD): (
+                '@pytest.mark.parametrize("value", [1, 2])\n'
+                "async def test_cases(value):\n    pass\n"
+            )
+        },
+        "change the parameters",
+    )
+    _check(base, capsys, passes=True)
+
+
+def test_agent_identities_agree_with_the_counter(repo: Path) -> None:
+    source = _agent_tests("test_a") + _agent_class("TestVoice", "test_b", "test_c")
+    base = _agent_base(repo, {_agent_path(AGENT_MOD): source + "async def helper():\n    pass\n"})
+    identities = check.identities_at(base)
+    own = Counter({key: n for key, n in identities.items() if key[0] == AGENT_MOD})
+    assert own == Counter(
+        {
+            (AGENT_MOD, "", "test_a"): 1,
+            (AGENT_MOD, "TestVoice", "test_b"): 1,
+            (AGENT_MOD, "TestVoice", "test_c"): 1,
+        }
+    )
+    assert check.counts_at(base)[AGENT_MOD] == sum(own.values()) == 3
+
+
+def test_frappe_removal_still_fails_when_an_agent_test_is_added(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _commit(repo, {MOD: _module("test_a", "test_b")}, "base")
+    _commit_tree(
+        repo,
+        {
+            _frappe_file(MOD): _module("test_a"),
+            _agent_path(AGENT_MOD): _agent_tests("test_x"),
+        },
+        "remove a Frappe test and add an agent test",
+    )
+    out = _check(base, capsys, passes=False)
+    assert f"{MOD}::{TEST_CLASS}.test_b: defined at the base, missing at HEAD" in out
