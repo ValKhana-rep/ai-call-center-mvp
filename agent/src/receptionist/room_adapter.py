@@ -73,8 +73,9 @@ UNPUBLISH_LIMIT_S: Final = 2.0
 DELETE_LIMIT_S: Final = 5.0
 DELETE_PAUSES_S: Final = (1.0, 2.0)  # before the second and the third try
 DELETE_TRIES: Final = 1 + len(DELETE_PAUSES_S)
-# How long the shutdown waits for the tries still running outside the lock.
-LATE_TRIES_SETTLE_S: Final = 8.0
+# How long the shutdown waits for the tries still running outside the lock: both pauses
+# (DELETE_PAUSES_S, 1 + 2 s) and both late tries (DELETE_LIMIT_S, 5 s each).
+LATE_TRIES_SETTLE_S: Final = 13.0
 
 
 async def _within(limit_s: float, call: Awaitable[Any]) -> Any:
