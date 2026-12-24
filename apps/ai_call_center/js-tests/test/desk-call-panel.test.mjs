@@ -878,6 +878,48 @@ test("the call limit warning goes away with the call, and the next Join starts w
   assert.equal(limitText(root), LIMIT_TEXT, "the next call gets its own warning");
 });
 
+test("the call limit warning keeps the earliest end: a later or missing limit does not move or erase it", async () => {
+  // A document that is read late (after a lost connection) counts its own age as time still left.
+  for (const later of [limitClock(300000), limitClock(null)]) {
+    const ctx = setup();
+    const root = await joinCall(ctx, { epoch: 1, clock: limitClock(300000) });
+    tickAt(ctx, 100000);
+    setMeta(ctx, { epoch: 2, clock: later });
+    tickAt(ctx, 179000);
+    assert.equal(limitText(root), "", "more than two minutes are left");
+    tickAt(ctx, 180000);
+    assert.equal(limitText(root), LIMIT_TEXT, JSON.stringify(later));
+  }
+});
+
+test("a new Join starts with no metadata of the last call and no end time from it", async () => {
+  let grants = 0;
+  const gate = deferred();
+  const ctx = setup({
+    routes: {
+      GRANT: async () => {
+        grants += 1;
+        if (grants === 2) await gate.promise;
+        return grantEnvelope(`GRANT-${grants}`);
+      },
+    },
+  });
+  const root = await joinCall(ctx, { epoch: 1, clock: limitClock(300000) });
+  const panel = byTestId(root, "acc-call-panel");
+  lastRoom().emit(EVENTS.Disconnected, "server");
+  await settle();
+  const joining = byTestId(root, "acc-call-join").click();
+  await settle();
+  assert.equal(panel.getAttribute("data-call-state"), "none", "while the new grant is awaited");
+  gate.resolve();
+  await joining;
+  await settle();
+  // The same epoch number as the first call, and no limit: the first call's end is not this call's end.
+  setMeta(ctx, { epoch: 1, clock: limitClock(null) });
+  tickAt(ctx, 290000);
+  assert.equal(limitText(root), "");
+});
+
 // ---- tests: state attributes and the DOM contract ------------------------------------------------------
 
 test("the DOM contract attributes and live regions are present", async () => {

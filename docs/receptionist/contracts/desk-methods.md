@@ -125,9 +125,15 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
   is refused with 403 (`ticket_guard`: the stale copy of the read-only fields differs from the stored values) until the
   form is reloaded; the save is not lost silently. This applies to every save of that ticket, not only to a callback
   change. Not tested by a bench test in G1.
-- **L-68** (limitation, the owner decides before real caller data): when staff export tickets with a filter on the
-  callback number or name, Frappe keeps that filter in `Access Log`, which the 30-day and 7-day retention job of this
-  section does not erase. The filter text then outlives the erasure of the values it names.
+- **L-68** (closed): the retention job of this section does not erase `Access Log`, where Frappe keeps the filter of an
+  export. A `before_insert` hook (`callback_details.mask_access_log`) replaces the whole filter text by a fixed marker
+  when it names `acc_callback_name` or `acc_callback_number`, and patch `mask_callback_access_log_filters` does the same
+  once for older rows. The audit row itself is kept. Until Frappe's scheduled `save_to_db` inserts it (every 15
+  minutes), the raw filter still waits in Redis' deferred-insert queue. Tested: `TestAccessLogCallbackFilters`
+  (`test_s1_4c_g1_callback_details.py`).
+- **Still open** (copies that neither the retention job nor the marker reaches): a list filter a user saved
+  (`__UserSettings`), saved views and reports that name these fields, the printed report HTML that `Access Log` keeps in
+  its `page` field, and an exported file itself.
 - Retention: a daily job (`callback_details.purge`, as `management.sweep_proposals`: a fresh transaction per ticket)
   empties the three fields 30 days after saving, or 7 days after the ticket is resolved, whichever is first (a resolved
   ticket is one whose status is in an `HD Ticket Status` of category `Resolved`; its time is `resolution_date`, or

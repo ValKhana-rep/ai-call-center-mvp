@@ -297,7 +297,7 @@ has_permission = {
 	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
 	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
 	# R1: the Event and ToDo a booking creates are not readable by AI principals (F-EVT: nor by Nod-only ones).
-	# L-21: a Website User reads an Event only when it is theirs (owner or participant); Frappe ANDs the entries.
+	# L-21, L-69: a Website User reads no Event at all; Frappe ANDs the entries.
 	"Event": [
 		"ai_call_center.booking_guard.ai_blind_has_permission",
 		"ai_call_center.event_guard.event_has_permission",
@@ -435,6 +435,8 @@ doc_events = {
 		"before_insert": "ai_call_center.upstream_guard.guard_user_invitation",
 		"validate": "ai_call_center.upstream_guard.guard_user_invitation",
 	},
+	# L-68: an export's filter is kept in Access Log past the callback retention; one on the name or number is masked.
+	"Access Log": {"before_insert": "ai_call_center.callback_details.mask_access_log"},
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},

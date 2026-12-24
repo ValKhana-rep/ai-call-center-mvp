@@ -569,7 +569,7 @@ ALERT_TYPE = "Alert"  # built-in type; Frappe's notification_skip_email_types li
 NOTIFY_SUBJECT = "Caller waiting on ticket {ticket}: join the call"  # fixed text: no caller data
 UNANSWERED_SUBJECT = {
 	"unanswered": "Missed call on ticket {ticket}: the caller was returned to the AI receptionist",
-	"guest_left": "Missed call on ticket {ticket}: the caller hung up",
+	"guest_left": "Missed call on ticket {ticket}: the call ended before anyone joined",
 }
 STATUS_WAITING, STATUS_UNANSWERED, STATUS_ANSWERED = "waiting", "unanswered", "answered"
 

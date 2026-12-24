@@ -458,7 +458,7 @@ class TestRoleMatrixBooking(BookingToolsTestCase):
 		)
 
 	def test_booking_cells(self) -> None:
-		"""Appointment, Event (Public; L-21 closed: a guest reads only their own) and its participant row, ToDo, for a guest, D-05, a staff user outside the team and AI principals."""
+		"""Appointment, Event (Public; L-21/L-69: a guest reads none) and its participant row, ToDo, for a guest, D-05, a staff user outside the team and AI principals."""
 		cells = [cell for cell in rm.all_cells() if group_of(cell) == "booking"]
 		self.assertTrue(cells)
 		evaluate(self, cells, self.fixture)
