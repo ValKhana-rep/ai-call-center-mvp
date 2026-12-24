@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -296,6 +297,7 @@ FINAL = [
     _close(1011, "API key not valid"),
     OSError("synthetic: API_KEY rejected"),
     ValueError("synthetic unknown"),
+    ws_errors.InvalidStatus(Response(503, "synthetic", Headers(), b"Quota exceeded")),
 ]
 
 
@@ -446,6 +448,18 @@ async def test_the_pinned_private_names_are_still_there(monkeypatch: pytest.Monk
     assert gemini_reconnect.TRY_LIMIT_S == 4.0 and gemini_reconnect.PAUSES_S == (0.2, 0.8)
     await session.aclose()
     await ours.aclose()
+
+
+async def test_each_real_client_has_its_own_live_object() -> None:
+    """The real google-genai client, never connected: what the wrapper relies on."""
+    first, second = _model().session(), _model().session()
+    for session in (first, second):
+        session._main_atask.cancel()  # before its first step: no connect is made
+    assert first._client.aio.live is first._client.aio.live
+    assert first._client.aio.live is not second._client.aio.live
+    assert first._client.aio.live.connect is not second._client.aio.live.connect
+    await first.aclose()
+    await second.aclose()
 
 
 # --- under an AgentSession ------------------------------------------------------------------------
@@ -764,3 +778,50 @@ async def test_a_cut_answer_and_hanging_tries_end_the_call_once(
     await rig.job.finished()
     assert rig.sup.machine.ctx.end_reason == "provider_error"
     assert _paths(site, CALL_END) == 1 and _paths(site, SESSION_END) == 1
+
+
+@pytest.mark.virtual_time
+async def test_a_second_session_of_the_call_has_its_own_first_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recovery session: its first connect is not retried, a reconnect of it is."""
+    fault = OSError("synthetic")
+    gemini = Gemini(monkeypatch, "ok", fault)
+    first = await _call(gemini)
+    failed = Call()  # the second session, its first connect refused
+    await _until(lambda: failed.fatal, 30)
+    await asyncio.sleep(30)
+    assert gemini.n == 2
+    gemini.plan = ["ok", fault]
+    second = Call()
+    await _until(lambda: gemini.n == 3 and gemini.attempts[2].entered, 30)
+    gemini.attempts[2].conn.go_away()
+    await _until(lambda: gemini.n == 5 and gemini.attempts[4].entered, 30)
+    assert second.errors == [] and first.errors == []
+    for call in (first, failed, second):
+        await call.session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_late_close_that_fails_logs_none_of_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fails(*_exc: Any) -> None:
+        raise OSError("synthetic provider text")
+
+    gemini = Gemini(monkeypatch, "ok", Stubborn(60.0))
+    call = await _call(gemini)
+    loop = asyncio.get_running_loop()
+    unretrieved: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+    gemini.conn.go_away()
+    await _until(lambda: gemini.n == 2, 30)
+    monkeypatch.setattr(Attempt, "__aexit__", fails)
+    await _until(lambda: gemini.n == 3 and gemini.attempts[2].entered, 30)
+    await asyncio.sleep(1)
+    gc.collect()
+    await asyncio.sleep(0)
+    loop.set_exception_handler(None)
+    monkeypatch.undo()  # the close below is an ordinary one again
+    await call.session.aclose()
+    assert unretrieved == [], [c["message"] for c in unretrieved]

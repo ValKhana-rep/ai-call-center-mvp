@@ -26,7 +26,9 @@ _closing: set[asyncio.Task[Any]] = set()
 
 
 def _retryable(exc: Exception) -> bool:
-    if any(word in str(exc).lower() for word in _NEVER):
+    body = exc.response.body if isinstance(exc, ws_errors.InvalidStatus) else None
+    text = f"{exc} {(body or b'').decode(errors='replace')}".lower()  # str() has no body
+    if any(word in text for word in _NEVER):
         return False
     if isinstance(exc, ws_errors.InvalidStatus):
         return exc.response.status_code >= 500
@@ -47,6 +49,8 @@ def _drop(entering: asyncio.Task[Any], connection: Any) -> None:
             closing = asyncio.ensure_future(connection.__aexit__(None, None, None))
             _closing.add(closing)
             closing.add_done_callback(_closing.discard)
+            # Retrieved, so asyncio never logs the provider's text of a failed close.
+            closing.add_done_callback(lambda done: done.cancelled() or done.exception())
 
     entering.cancel()
     entering.add_done_callback(close_late)
