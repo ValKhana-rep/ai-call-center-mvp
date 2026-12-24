@@ -128,6 +128,7 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
         "call_notify.renotify",
         "call_notify.mark_unanswered",
         "handoff.reset_after_recovery",
+        "ticket.set_callback_details",
     }
 )
 # Response fields that carry a credential or a one-time code; the client wraps them in

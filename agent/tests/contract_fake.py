@@ -293,6 +293,7 @@ class FakeTicket:
     acc_handoff_key: str | None = None
     acc_call_live: bool = False
     acc_call_live_key: str | None = None
+    callback_details: tuple[str, str] | None = field(default=None, repr=False)  # S1-4c G1
     # Naive site-local `modified` (Frappe); the API's `version` is `str(modified)`.
     modified: datetime = field(default_factory=lambda: datetime(2026, 12, 1, 10, 0))
 
@@ -1539,6 +1540,16 @@ def _mark_unanswered(call: Call) -> Result:
     return Result("committed", {"ticket_id": ticket.ticket_id, "changed": True})
 
 
+def _set_callback_details(call: Call) -> Result:
+    """`ticket.set_callback_details` (S1-4c G1): one save per ticket of this call, never for a
+    verified session. The value shapes and the other refusals are in ``callback_server_fake``."""
+    ticket = _own_ticket(call, call.fields["ticket_id"])
+    if ticket.callback_details is not None or _session(call).contact is not None:
+        raise Refusal("policy_refused")
+    ticket.callback_details = (call.fields["name"], call.fields["number"])
+    return Result("committed", {"ticket_id": ticket.ticket_id, "saved": True})
+
+
 # --- S1-4c PR C: `calls.start_call_log` and `calls.end_call_log` (call-logs.md sections 3-4) -----
 
 
@@ -2500,6 +2511,14 @@ METHODS: dict[str, FakeMethod] = {
         _reset_after_recovery,
         keyed=True,
         kind="handoff.reset",
+    ),
+    "ai_call_center.api.ticket.set_callback_details": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {"ticket_id": text(1, 140), "name": text(1, 80), "number": text(1, 40)},
+        _set_callback_details,
+        keyed=True,
+        kind="ticket.set_callback_details",
     ),
     "ai_call_center.api.session.verification_state": FakeMethod(
         "GET", (AI_TRUSTED_RUNTIME,), {}, _verification_state
