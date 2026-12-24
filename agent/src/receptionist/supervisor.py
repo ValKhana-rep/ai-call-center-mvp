@@ -274,7 +274,7 @@ class CallSupervisor:
         self._admitted: tuple[int, str] | None = None
         self._hold_since: int | None = None
         self._machine = CallStateMachine(settings)
-        self._floor = FloorController(ports.floor, self._identity_for)
+        self._floor = FloorController(ports.floor, self._identity_for, self.may_publish)
         self._lock = asyncio.Lock()
         self._ai: AISession | None = None
         # S1-4c F2: started sessions the machine has not accepted yet. Each leaves this table
@@ -880,6 +880,8 @@ class CallSupervisor:
                 self._spawn(self._start_recovery_session(self._recovery_seq))
         elif head == "floor.verify_silent":
             if not self._closed:  # the rest of a row may run after the shutdown: no new task
+                # The window is the check's own: the row's requests do not use it up (P-462).
+                self._machine.restart_timer(cc.TIMER_FLOOR_VERIFY, self._ports.now_ms())
                 self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
             await self._floor.revoke(arg)

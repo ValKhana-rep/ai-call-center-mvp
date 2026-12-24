@@ -59,6 +59,8 @@ HeldSilent = Callable[[list[Any]], bool]
 #
 # Revoke and mute, under the lock: the silence check decides afterwards (fail closed).
 REVOKE_LIMIT_S: Final = 2.0
+# The advisory mute proves nothing: one short limit for all of a person's tracks together.
+MUTE_LIMIT_S: Final = 0.5
 # Grant, under the lock: staff who cannot be heard must not leave the guest in silence.
 GRANT_LIMIT_S: Final = 2.0
 GRANT_TRIES: Final = 2
@@ -202,25 +204,26 @@ class LiveKitFloorPorts:
         participant = self._room.remote_participants.get(identity)
         if participant is None:
             return
-        for pub in list(participant.track_publications.values()):
-            if pub.kind != rtc.TrackKind.KIND_AUDIO:
-                continue
-            if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
-                continue
-            try:
-                await _within(
-                    REVOKE_LIMIT_S,
-                    self._api.room.mute_published_track(
-                        MuteRoomTrackRequest(
-                            room=self._room_name,
-                            identity=identity,
-                            track_sid=pub.sid,
-                            muted=True,
+        try:
+            async with asyncio.timeout(MUTE_LIMIT_S):
+                for pub in list(participant.track_publications.values()):
+                    if pub.kind != rtc.TrackKind.KIND_AUDIO:
+                        continue
+                    if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
+                        continue
+                    try:
+                        await self._api.room.mute_published_track(
+                            MuteRoomTrackRequest(
+                                room=self._room_name,
+                                identity=identity,
+                                track_sid=pub.sid,
+                                muted=True,
+                            )
                         )
-                    ),
-                )
-            except (ServerError, TimeoutError) as exc:
-                logger.warning("advisory mute not applied (%s)", type(exc).__name__)
+                    except ServerError as exc:
+                        logger.warning("advisory mute not applied (%s)", type(exc).__name__)
+        except TimeoutError as exc:
+            logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
     def staff_silent(self, identity: str) -> bool:
         """An absent or muted participant counts as silent: no audio can reach the caller. While
@@ -229,11 +232,29 @@ class LiveKitFloorPorts:
         participant = presence.heard_in(self._room, identity)
         if participant is None or handoff.is_silent(participant):
             return True
+        return self._denied_while_away(identity)
+
+    def _denied_while_away(self, identity: str) -> bool:
+        """The list is a cache or shows them as last seen, and the server confirmed, after the
+        last grant and for this connection, that they may not publish."""
         state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
         sent = self._sent.get(identity)
         down = state != rtc.ConnectionState.CONN_CONNECTED
         down = down or presence.stands_in(self._room, identity)
         return down and sent is not None and not sent.can_publish
+
+    def microphone_gone(self, identity: str) -> bool:
+        """Absent, with no microphone track at all, or denied while the list cannot show it."""
+        participant = presence.heard_in(self._room, identity)
+        return (
+            participant is None
+            or not any(
+                pub.kind == rtc.TrackKind.KIND_AUDIO
+                and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+                for pub in participant.track_publications.values()
+            )
+            or self._denied_while_away(identity)
+        )
 
     def ai_silent(self) -> bool:
         """True when the agent has no local audio publication left, or ``held_silent`` shows that

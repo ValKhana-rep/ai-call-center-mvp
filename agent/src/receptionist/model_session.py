@@ -138,7 +138,13 @@ def held_ai_silent(hold: Any, session: Any, published: Iterable[Any]) -> bool:
             hold.settled is True
             and session.output.audio_enabled is False
             and all(pub.sid == output._publication.sid for pub in published)
-            and (speech is None or speech.done() is True)
+            # An interrupted speech whose tool is still open is not done, but its last
+            # generation is once its audio has ended (agent_activity.py:4938).
+            and (
+                speech is None
+                or speech.done() is True
+                or (speech.interrupted is True and speech._generations[-1].done() is True)
+            )
             # The playout: no open segment, no frame waiting, in hand or half filled, and an
             # empty source (clear_buffer alone does not empty it).
             and output._pushed_duration == 0

@@ -637,10 +637,11 @@ async def test_a_refused_joiner_with_no_failed_grant_changes_nothing_later(
     await call.close()
 
 
-async def test_a_cached_mute_does_not_end_the_call_in_a_short_reconnect(
+async def test_a_cached_mute_proves_nothing_while_nothing_is_answered(
     server: SocketServer,
 ) -> None:
-    """Listed, cached as muted, nothing answered, back after 2.3 s."""
+    """Listed, cached as muted, nothing answered, back after 2.3 s: the microphone grant still
+    stands, so they can unmute at any moment (floor-control.md section 3)."""
     call = Call(server)
     await call.transferred()
     call.room.publish_audio(STAFF)
@@ -650,5 +651,6 @@ async def test_a_cached_mute_does_not_end_the_call_in_a_short_reconnect(
     asyncio.get_running_loop().call_later(2.3, setattr, call.room, "connection_state", UP)
     await _left_t52(call)
     await until(lambda: call.state == cc.STATE_AI_ACTIVE or call.sup.machine.ended, 12)
-    assert call.state == cc.STATE_AI_ACTIVE, call.sup.machine.ctx.end_reason
+    assert call.sup.machine.ctx.end_reason == "floor_unverifiable"
+    assert "ai.session_start" not in call.log
     await call.close()

@@ -61,6 +61,9 @@ class FakeFloor:
     def staff_silent(self, identity: str) -> bool:
         return self.staff_silent_value
 
+    def microphone_gone(self, identity: str) -> bool:
+        return self.staff_silent_value  # asked instead while the grant still stands
+
     def ai_silent(self) -> bool:
         return self.ai_silent_value
 

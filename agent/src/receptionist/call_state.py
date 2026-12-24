@@ -396,6 +396,12 @@ class CallStateMachine:
         """Disarm a timer whose own event the machine refused: left armed, it stays due for ever."""
         self._ctx.timers.pop(name, None)
 
+    def restart_timer(self, name: str, now_ms: int) -> None:
+        """Count an armed timer again from ``now_ms``; one that is not armed stays so."""
+        at = timer_deadline(name, self._ctx, self._settings, now_ms)
+        if name in self._ctx.timers and at is not None:
+            self._ctx.timers[name] = at
+
     def step(self, ev: Event) -> Transition | Refused:
         ctx = self._ctx
         if ev.at_ms < ctx.now:

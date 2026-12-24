@@ -45,7 +45,7 @@ Stored in `AI Settings` with bounds validation (S1-6). The worker reads them at 
 | `recovery_reserve_ms` | 60000 | call time kept back so the AI can wrap up after a hard hold limit; a hold with no window left is refused (`hold_window_exhausted`) |
 | `staff_grace_ms` | 15000 | staff connection lost (not a deliberate leave) |
 | `guest_grace_ms` | 20000 | guest connection lost; LiveKit `Reconnecting` never ends the call by itself |
-| `floor_verify_ms` | 2000 | time allowed to verify the previous floor holder is silent; expiry ends the call (fail closed) |
+| `floor_verify_ms` | 2000 | time allowed to verify the previous floor holder is silent, counted from the start of the check; expiry ends the call (fail closed) |
 | `recovery_start_ms` | 10000 | time allowed for a new model session to start |
 | `recovery_start_attempts` | 2 | attempts before the call ends with `recovery_failed` |
 | `max_escalations` | 2 | per call; the third request is refused and the AI offers a ticket or callback |
@@ -126,7 +126,7 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 | `lk.remove_participants:non_agent` | `remove_participant` with `revoke_token_ts` = now for every participant that is not the agent (the guest and any staff identity); the agent and the room stay (E01, E06) |
 | `lk.remove_participant:guest` | `remove_participant` for a guest identity that connects to an ended room (E11) |
 | `worker.abandon_finalization` | the backstop fired before `finalization.done`: stop the finalization task, log every write not yet confirmed as lost (names only) and do not attempt `end_session` (E09) |
-| `floor.verify_silent:<party>` | start the silence check of [floor-control.md](floor-control.md) §3 and stamp it with a new check number; its result is the `floor.verified` input or the `timer.floor_verify` timeout, **both** carrying that stamp. Starting a new check or cancelling the `floor_verify` timer (T40, T43-T45, T60, T61, T70, T79) invalidates the previous stamp: a later result for it is ignored (G10), and so is a timeout for it that was already queued when the check was cancelled (G11) |
+| `floor.verify_silent:<party>` | start the silence check of [floor-control.md](floor-control.md) §3, count its still armed `floor_verify` timer anew from this moment, and stamp it with a new check number; its result is the `floor.verified` input or the `timer.floor_verify` timeout, **both** carrying that stamp. Starting a new check or cancelling the `floor_verify` timer (T40, T43-T45, T60, T61, T70, T79) invalidates the previous stamp: a later result for it is ignored (G10), and so is a timeout for it that was already queued when the check was cancelled (G11) |
 | `worker.refuse_admissions` | from now on `POST /handoff/room-token` is refused (`admission_closed`) for this call |
 | `worker.refuse_completion` | a completion is not attested while the floor is not the staff member's |
 | `worker.reply:<status>` | reply to the capability or token request that caused the row |
