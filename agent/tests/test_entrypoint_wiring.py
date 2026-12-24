@@ -614,6 +614,8 @@ async def test_the_handoff_is_wired_to_the_supervisor_that_guards_the_releases(
     assert handoff.kwargs["on_unshown"] == supervisor.not_shown_silent
     assert handoff.kwargs["may_publish"] == supervisor.may_publish
     assert handoff.kwargs["on_late_commit"] == supervisor.late_commit
+    supervisor.machine.ctx.escalations = 2
+    assert handoff.kwargs["escalation"]() == 2  # without it no late commit is ever taken
     assert watched["committed"]() is True
     # P-363: the adapter, the handoff and ``caller_present`` read the presence, never the room.
     presence = handoff.attached
