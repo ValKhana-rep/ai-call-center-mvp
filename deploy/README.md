@@ -364,7 +364,7 @@ Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime check
 
 **A stop during a call may take up to 15 minutes, because the running call is allowed to finish; with no call it is immediate. Stop once and wait, and do not press Ctrl+C. A second stop or `docker kill` ends every running call at once.** Details and the check before a stop: *Stopping the worker* below.
 
-**Restart when no call is live: a call that outlasts the 780 s is ended and its room deleted, also when a guest and a staff member are talking.**
+Restart only when no call is live: a call that outlasts the 780 s is ended and its room deleted, also when a guest and a staff member are talking. Before a stop, look in the worker's log since its last start: `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> logs receptionist | grep -E "starting worker|draining worker" | tail -n 3`. A `draining worker` line after the last `starting worker` line, although nobody stopped the worker, means it has given up on LiveKit and is ending by itself. Do not stop it then: a stop would cut off the running call without its records. Wait until its container has exited (step 3 of *Stopping the worker*). Look at the log, not at "healthy": the container's check does not see LiveKit.
 
 The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
 
