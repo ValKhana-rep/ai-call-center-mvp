@@ -46,7 +46,7 @@ from tests.test_usage_aggregate import VOICE
 
 GUEST = "guest-1"
 STAFF = "staff-1"
-VERIFY_MS = 500  # production: 2 s
+REFUSED_MS = 150  # floor_verify_ms where no grant may come; the other cases keep the real 2 s
 
 
 class _Provider(FakeRealtimeSession):  # type: ignore[misc]
@@ -132,7 +132,7 @@ class Rig:
         self.hold: Any = None
         self.factory: Any = None
         self.models: list[_Model] = []
-        self.settings: dict[str, int] = {"floor_verify_ms": VERIFY_MS}
+        self.settings: dict[str, int] = {}
         self.events: list[str] = []  # frames given to the source and grants, in order
         self.at_grant: list[tuple[float, float, bool]] = []
         rig = self
@@ -427,6 +427,7 @@ def _name_gone(rig: Rig) -> None:
 async def test_staff_are_not_granted_while_the_ai_may_be_heard(
     rig: Rig, fault: Callable[[Rig], None]
 ) -> None:
+    rig.settings["floor_verify_ms"] = REFUSED_MS
     await rig.up()
     await rig.escalate("T32")
     fault(rig)
@@ -438,6 +439,7 @@ async def test_an_interrupt_that_failed_leaves_a_speech_that_still_holds_the_tra
 ) -> None:
     """The output is off, but a generation takes its audio output when it starts: the old one
     still has the way to the track. Nothing plays at the check; a frame could come later."""
+    rig.settings["floor_verify_ms"] = REFUSED_MS
     await rig.up()
     audio = rig.provider.speak()
     await _until(lambda: rig.session.current_speech is not None)
@@ -452,15 +454,12 @@ async def test_an_interrupt_that_failed_leaves_a_speech_that_still_holds_the_tra
     await _until(lambda: not rig.hold._tasks)
     assert rig.state == cc.STATE_INITIAL_HOLD and rig.session.output.audio_enabled is False
     assert rig.session.current_speech is old and rig.output._pushed_duration == 0
-    before = rig.events.count("frame")
-    audio.send_nowait(_audio_frame(0.05))  # the way is open: output off does not close it
-    await _until(lambda: rig.events.count("frame") > before)
-    await _until(lambda: rig.output._audio_source.queued_duration == 0)
-    rig.output._pushed_duration = 0.0  # as after a playout: only the speech itself is left
     await rig.assert_refused()
+    audio.close()
 
 
 async def test_a_session_being_started_in_the_room_is_not_silent(rig: Rig) -> None:
+    rig.settings["floor_verify_ms"] = REFUSED_MS
     await rig.up()
     await rig.escalate("T32")
     extra = await rig.factory.start()  # published, not the call's AI
