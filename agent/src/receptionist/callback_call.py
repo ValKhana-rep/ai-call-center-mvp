@@ -41,23 +41,33 @@ from receptionist.callback_window import (
     Scheduler,
     turn_intervals,
 )
+from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient
 from receptionist.guest_context import PLACEHOLDER
 from receptionist.recovery import RECOVERY_PREAMBLE
 from receptionist.secrets import Secret
 from receptionist.tools import KeyLedger
 from receptionist.transcript import IssuedCodes
+from receptionist.verification import COMPLETE_METHOD
 
 logger = logging.getLogger("receptionist.callback_call")
 
 PROPOSE_TOOL: Final = "propose_callback_details"
 CONFIRM_TOOL: Final = "confirm_callback_details"
 DECLINE_TOOL: Final = "decline_callback_details"
+# A yes counts only with the caller's own words (an input transcription) after the question was
+# spoken. Gemini can send them after the tool call they caused: the confirm waits this long for
+# them, inside the save's time limit.
+EVIDENCE_WAIT_S: float = 2.0
+ASK_AGAIN_INSTRUCTION: Final = (
+    "Nothing was sent. Ask the caller once more whether it is right, and wait for the answer."
+)
 DECLINE_DESCRIPTION: Final = (
     "The caller does not want to give a name and number, or does not want the team message. It "
     "takes no values."
 )
-# The system prompt's section (PR-G2-LINES.md). The rules are held by the code; this is the wording.
+# The rules (PR-G2-LINES.md). They are held by the code; this is the wording. They are given to the
+# model WITH line 1 or 1b, not in the system prompt: a call without an offer is unchanged.
 CALLBACK_INSTRUCTIONS: Final = (
     "# Name and number for a callback\n"
     "\n"
@@ -137,6 +147,13 @@ class CallbackCall:
         self._session_starts: list[float] = [clock()]
         self._armed = False  # the question was spoken: a caller turn from now on can answer it
         self._speaking = False  # the AI began to speak after the last tool result
+        self._heard = asyncio.Event()  # the caller's words arrived after the question
+        self._texts: dict[str, str] = {}  # the latest transcription of each of the caller's turns
+        self._at_arm: dict[str, str] = {}
+        # test doubles of the client may have no observers
+        observe = getattr(trusted, "add_observer", None)
+        if observe is not None:
+            observe(self._on_outcome)
 
     def __repr__(self) -> str:
         return f"CallbackCall(tools={self.tools is not None}, open={self.window.is_open})"
@@ -148,6 +165,11 @@ class CallbackCall:
 
     def _check_verified(self) -> None:
         if not self._may_collect():
+            self.stop(End.VERIFIED)
+
+    def _on_outcome(self, outcome: CallOutcome) -> None:
+        """A verification the server completed ends the collection at once."""
+        if outcome.method == COMPLETE_METHOD and outcome.succeeded:
             self.stop(End.VERIFIED)
 
     def committed(self, ticket_id: str, *, unanswered: bool) -> str | None:
@@ -169,7 +191,7 @@ class CallbackCall:
         result = json.loads(self.tools.offer(callback_committed=True, unanswered=unanswered))
         if result.get("status") != "offered":
             return None
-        return str(result["instruction"])
+        return f"{result['instruction']}\n\n{CALLBACK_INSTRUCTIONS}"
 
     # --- the ends ---------------------------------------------------------------------------------
 
@@ -206,6 +228,7 @@ class CallbackCall:
     def _disarm(self) -> None:
         self._armed = False
         self._speaking = False
+        self._heard.clear()
 
     def attach_session(self, session: Any) -> None:
         """Stamp the turns of one ``AgentSession``; events of any but the current one are
@@ -219,6 +242,11 @@ class CallbackCall:
             if self._current_session() is session:
                 self.agent_state(event.old_state, event.new_state)
 
+        def on_words(event: Any) -> None:
+            if self._current_session() is session:
+                self.transcribed(event.item_id, event.transcript)
+
+        session.on("user_input_transcribed", on_words)
         session.on("user_state_changed", on_user)
         session.on("agent_state_changed", on_agent)
 
@@ -227,20 +255,30 @@ class CallbackCall:
         after the tool result before a caller turn counts."""
         if new == "speaking":
             self._speaking = True
-        elif old == "speaking" and self._speaking:
+        elif old == "speaking" and self._speaking and not self._armed:
             self._armed = True
+            self._at_arm = dict(self._texts)
+
+    def transcribed(self, item_id: str | None, text: str) -> None:
+        """The caller's words, as the speech provider transcribed them (interim or final). After
+        the question was spoken, new words are the caller's turn: only then can a confirm count.
+        A repeat of what was already there (the final of an earlier turn) is not new."""
+        words = text.strip()
+        if not words:
+            return
+        key = item_id or ""
+        new = item_id is None or self._at_arm.get(key) != words
+        self._texts[key] = words
+        if self._armed and new and self.tools is not None and not self._heard.is_set():
+            self._heard.set()
+            self.tools.collection.caller_turn_started()
 
     def user_state(self, old: str, new: str) -> None:
-        """The speech provider also reports a "start" when its own reply to a tool result begins,
-        so only a start after the question was spoken counts as an answer. The window's time limit
-        waits for every turn."""
+        """The speech provider reports a "start" for its own turns too, so this says nothing about
+        a yes (:meth:`transcribed` does). The window's time limit waits for every turn."""
         if new == "speaking":
             self._check_verified()
-            if self.tools is None:
-                return
-            if self._armed:
-                self.tools.caller_turn_started()
-            else:
+            if self.tools is not None:
                 self.window.caller_turn_started()
         elif old == "speaking" and self.tools is not None:
             self.tools.caller_turn_ended()
@@ -248,12 +286,14 @@ class CallbackCall:
     # --- the model tools --------------------------------------------------------------------------
 
     def bind_session(self) -> list[llm.RawFunctionTool[Any, Any]]:
-        """The three tools of a new model session. Raw schemas: the SDK does no argument check of
+        """The three tools of a new model session; none for a verified caller. Raw schemas: the SDK does no argument check of
         its own, so a wrong type reaches the mask and no SDK error text carries a value."""
         self._generation += 1
         self._disarm()
         self._session_starts.append(self._clock())
         generation = self._generation
+        if not self._may_collect():
+            return []
         text = {"type": "string"}
         specs: tuple[tuple[str, str, dict[str, Any]], ...] = (
             (PROPOSE_TOOL, ct.PROPOSE_DESCRIPTION, {"name": text, "number": text}),
@@ -286,8 +326,9 @@ class CallbackCall:
     def _remember(self, name: object, number: object) -> None:
         """Keep what a refused call carried, for the mask only."""
         collection = self.tools.collection if self.tools is not None else self._early
-        for text in ct.names_in(name):
-            collection.remember(name=text)
+        for value in (name, number):
+            for text in ct.names_in(value):
+                collection.remember(name=text)
         for value in (name, number):
             for text in ct.numbers_in(value):
                 collection.remember(number=text)
@@ -308,10 +349,35 @@ class CallbackCall:
                 # any type goes on: the collection invalidates, remembers and refuses it
                 return await tools.propose_callback_details(cast(str, name), cast(str, number))
             if tool == CONFIRM_TOOL:
-                return await tools.confirm_callback_details()
+                return await self._confirm(generation, tools)
             return tools.decline_callback_details()
         finally:
-            self._disarm()  # whatever was answered now has to be spoken first
+            # whatever was answered now has to be spoken first; a late call of an earlier session
+            # leaves the new one alone
+            if generation == self._generation:
+                self._disarm()
+
+    async def _confirm(self, generation: int, tools: ct.CallbackTools) -> str:
+        reply = await tools.confirm_callback_details()
+        if json.loads(reply).get("reason") != "same_turn":
+            return reply
+        loop = asyncio.get_running_loop()
+        since = loop.time()
+        try:
+            async with asyncio.timeout(EVIDENCE_WAIT_S):
+                await self._heard.wait()
+        except TimeoutError:
+            return json.dumps(
+                {
+                    "status": "refused",
+                    "reason": "same_turn",
+                    "instruction": ASK_AGAIN_INSTRUCTION,
+                }
+            )
+        if generation != self._generation:
+            return _reply("refused", "session_replaced")
+        self._check_verified()
+        return await tools.confirm_callback_details(spent=loop.time() - since)
 
     # --- what is kept -----------------------------------------------------------------------------
 
@@ -427,3 +493,7 @@ class UnansweredOffer:
         if entry is None or entry.joined or not entry.callback_saved:
             return None
         return self._call.committed(entry.ticket_id, unanswered=True)
+
+    def failed(self) -> None:
+        """The line could not be asked for: nothing was asked, so the window closes."""
+        self._call.window.close(End.GIVEN_UP)

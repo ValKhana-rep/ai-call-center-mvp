@@ -523,6 +523,9 @@ class _Offer:
         self.taken += 1
         return self.words
 
+    def failed(self) -> None:
+        return None
+
 
 async def spoken_line(
     monkeypatch: pytest.MonkeyPatch, effect: str, offer: _Offer, *, promised: bool = False
