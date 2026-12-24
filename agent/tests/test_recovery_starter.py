@@ -10,7 +10,10 @@ import pytest
 from livekit.agents import llm
 
 from receptionist import recovery
+from receptionist.callback_mask import HeldValues, mask_text
 from receptionist.frappe_client import FrappeClient
+from receptionist.guest_context import build_context_block
+from receptionist.guest_contract import CHAT_FOOTER, CHAT_HEADER
 from receptionist.model_session import ModelSession
 from receptionist.recovery import (
     RECOVERY_PREAMBLE,
@@ -19,6 +22,7 @@ from receptionist.recovery import (
     RecoveryStarter,
     VerificationStatus,
 )
+from receptionist.secrets import Secret
 
 SEEDED_RE = re.compile(r"recovery\.seeded((?: [a-z_]+=[a-z0-9_]+)+)")
 GOAL = "MARKER-goal-text"
@@ -145,3 +149,74 @@ async def test_factory_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> No
     starter = _starter(factory, _context(), monkeypatch=monkeypatch)
     with pytest.raises(RuntimeError, match="MARKER-provider"):
         await starter.start()
+
+
+async def _seeded_chat(
+    mask: Any, block: str, monkeypatch: pytest.MonkeyPatch, held: list[Secret] | None = None
+) -> list[str]:
+    """The chat block's lines as they stand in the seed. ``held`` gets a name only after the
+    context exists: a value given later in the call."""
+    context = RecoveryContext(now_ms=lambda: 0, wren_block=block)
+    context.mask = mask
+    if held is not None:
+        held.append(Secret("Ada Quill"))
+        held.append(Secret("Data"))
+    factory = StubFactory([])
+    await _starter(factory, context, monkeypatch=monkeypatch).start()
+    item = factory.seeds[0].items[0]
+    assert isinstance(item, llm.ChatMessage)
+    lines = (item.text_content or "").split("\n")
+    first = lines.index(RECOVERY_PREAMBLE.split("\n")[-1]) + 1
+    return lines[first : lines.index(recovery.CALL_HEADER)]
+
+
+def _chat() -> str:
+    # The name is split over two lines of one turn: only a mask that sees both finds it.
+    return build_context_block(
+        [
+            {"role": "guest", "text": "I am Ada\nQuill and I ask about data"},
+            {"role": "wren", "text": "thank you Ada Quill"},
+        ]
+    )
+
+
+async def test_the_seed_chat_is_masked_and_keeps_its_fence_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held: list[Secret] = []
+    # "Data" is also a word of the header line, so the mask on the whole block changes that line.
+    lines = await _seeded_chat(
+        lambda text: mask_text(text, HeldValues(names=held)), _chat(), monkeypatch, held
+    )
+    assert lines[0] == CHAT_HEADER
+    assert lines[-1] == CHAT_FOOTER
+    body = "\n".join(lines[1:-1])
+    assert "Ada" not in body and "Quill" not in body and "data" not in body
+    assert body.count("[redacted:code]") >= 3
+
+
+async def test_a_mask_that_leaves_the_fences_alone_sees_the_whole_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def mask(text: str) -> str:
+        seen.append(text)
+        return text.replace("Quill", "[redacted:code]")
+
+    block = _chat()
+    lines = await _seeded_chat(mask, block, monkeypatch)
+    assert block in seen
+    assert "\n".join(lines) == block.replace("Quill", "[redacted:code]")
+
+
+async def test_a_mask_that_drops_the_text_keeps_the_fence_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines = await _seeded_chat(lambda _text: "[redacted:code]", _chat(), monkeypatch)
+    assert lines == [CHAT_HEADER, "[redacted:code]", CHAT_FOOTER]
+
+
+async def test_the_seed_chat_without_a_mask_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    block = _chat()
+    assert "\n".join(await _seeded_chat(None, block, monkeypatch)) == block
