@@ -43,7 +43,7 @@ async def _commit_across(sup: Any, ports: Any, timer: str) -> bool:
     await asyncio.sleep(0.01)
     ports.now = deadline + 500
     sup._lock.release()
-    taken = await queued
+    taken: bool = await queued
     await asyncio.sleep(0.05)
     await settle()
     return taken
@@ -133,7 +133,7 @@ async def _panel(
         real.join(STAFF_USER, "s1")
         presence = RoomPresence(real.room, counts=sup.takes_part)
         h.handoff.detach()
-        h.handoff.attach(presence)  # type: ignore[arg-type]
+        h.handoff.attach(presence)
         tasks: list[asyncio.Task[Any]] = []
         presence.on(
             "participant_disconnected",
