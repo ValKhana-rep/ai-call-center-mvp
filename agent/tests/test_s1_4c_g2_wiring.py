@@ -19,17 +19,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
-from livekit.agents import Agent, AgentSession, function_tool, llm
+from livekit.agents import Agent, AgentSession, function_tool
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm import utils as llm_utils
 
-from receptionist import agent, callback_call, model_session
+from receptionist import agent, callback_call, model_session, say_lines
 from receptionist import call_contract as cc
 from receptionist import callback_details as cd
 from receptionist.agent import Receptionist
 from receptionist.call_binding import CallBinding
-from receptionist.caller_channel import RPC_CODE
+from receptionist.call_state import CallStateSettings
 from receptionist.callback_window import MARKER, End
+from receptionist.caller_channel import RPC_CODE
 from receptionist.config import ApiCredential
 from receptionist.frappe_client import FrappeClient
 from receptionist.keepalive import SilenceKeepalive
@@ -137,7 +138,8 @@ class Wired:
     def agent(self) -> Receptionist:
         current = self.sup.ai_session
         assert current is not None
-        return current.agent  # type: ignore[no-any-return]
+        kept: Receptionist = current.agent
+        return kept
 
     def tools(self) -> dict[str, Any]:
         return {tool.info.name: tool for tool in self.agent.tools}  # type: ignore[union-attr]
@@ -202,13 +204,13 @@ class Wired:
 
     async def verify(self) -> None:
         await self.agent._verification.tools.verify_customer(CALLER_EMAIL)
-        answered = await self.ctx.room.local_participant.invoke(  # type: ignore[attr-defined]
+        answered = await self.ctx.room.local_participant.invoke(
             RPC_CODE, {"code": self.site.take_inbox_code()}
         )
         assert answered["result"] == "verified"
 
     async def end(self) -> None:
-        await self.sup.guest_left(CALLER, "g1", "CLIENT_INITIATED")
+        await self.sup.guest_left("g1", "CLIENT_INITIATED")
         await _until(lambda: self.sup.machine.ended)
 
     async def shutdown(self) -> None:
@@ -227,12 +229,18 @@ def handoff() -> bool:
 
 
 @pytest.fixture
+def hold_ms() -> int | None:
+    return None  # the production time limit of the hold
+
+
+@pytest.fixture
 async def wired(
     monkeypatch: pytest.MonkeyPatch,
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
     handoff: bool,
+    hold_ms: int | None,
 ) -> Any:
     seed_contacts(site)
     holder = Wired(site)
@@ -296,8 +304,26 @@ async def wired(
     monkeypatch.setattr(agent, "HandoffRuntime", lambda *args, **kwargs: handoff_runtime)
     monkeypatch.setattr(agent, "livekit_minter", lambda settings: None)
     monkeypatch.setattr(agent, "acquire_handoff_endpoint", AsyncMock(return_value=None))
+    # the say lines know an SDK session by its class, which these fakes are not
+    real_session_of = say_lines.agent_session_of
+    monkeypatch.setattr(
+        say_lines,
+        "agent_session_of",
+        lambda ai: ai if isinstance(ai, Session) else real_session_of(ai),
+    )
     monkeypatch.setattr(model_session, "AgentSession", make_session)
     monkeypatch.setattr(model_session, "start_session", start_session)
+    if hold_ms is not None:
+        real_settings = CallStateSettings
+        monkeypatch.setattr(
+            agent,
+            "CallStateSettings",
+            SimpleNamespace(
+                from_mapping=lambda values: real_settings.from_mapping(
+                    {**values, "initial_hold_max_ms": hold_ms}
+                )
+            ),
+        )
     monkeypatch.setattr(agent, "FrappeClient", make_client)
     monkeypatch.setattr(agent, "CallSupervisor", RecordingSupervisor)
     monkeypatch.setattr(agent, "ModelSessionFactory", RecordingFactory)
@@ -382,9 +408,13 @@ async def test_a_verified_caller_is_offered_nothing(wired: Wired) -> None:
 
 
 def _plain(wired: Wired) -> Receptionist:
-    client = FrappeClient(BASE_URL, wired.agent._frappe._credential)  # type: ignore[attr-defined]
+    client = FrappeClient(BASE_URL, wired.agent._frappe._credential)
     return Receptionist(client, clock=lambda: wired.site.now, business_timezone="UTC",
                         handoff_enabled=False)  # fmt: skip
+
+
+async def test_every_model_session_has_the_operators_tool_line(wired: Wired) -> None:
+    assert wired.session.handlers["function_tools_executed"]
 
 
 async def test_the_instructions_are_unchanged_and_only_three_tools_are_added(wired: Wired) -> None:
@@ -441,7 +471,8 @@ async def test_a_whole_call_keeps_the_name_and_number_on_the_ticket_only(
     assert {"transcripts.store_transcript", "calls.end_call_log", "session.end_session"} <= methods
     segments = stored["segments"]
     markers = [s for s in segments if s["text"] == MARKER]
-    assert markers and all(s["kind"] == "marker" for s in markers)
+    # the server accepts only its own marker texts, so this one is a guest turn
+    assert markers and all(s["kind"] == "guest" for s in markers)
     assert any("Is there parking?" in s["text"] or "Yes, there is." in s["text"] for s in segments)
     no_canary("".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records), "log")
 
@@ -490,6 +521,7 @@ async def test_a_staff_join_stops_before_the_ai_session_is_closed_and_does_not_r
     await _staff_segment(wired)
     assert wired.open_at_close and not any(wired.open_at_close)
     assert wired.call.window.end is End.ESCALATION
+    assert cd.LINE_5 not in wired.told() and cd.LINE_1B not in wired.told()  # no second offer
     wired.says_yes()
     assert (await wired.tool(CONFIRM))["status"] == "refused"
     assert wired.set_calls == []
@@ -637,10 +669,9 @@ async def test_nobody_to_join_offers_line_1b_on_the_transfer_ticket(wired: Wired
 
 
 @pytest.mark.parametrize("handoff", [True])
+@pytest.mark.parametrize("hold_ms", [50])
 async def test_nobody_joined_in_time_offers_line_1b_after_the_hold(wired: Wired) -> None:
     await wired.tool("escalate", request_type="warm_transfer", summary="A person, please.")
-    await _until(lambda: wired.sup.machine.state == cc.STATE_INITIAL_HOLD)
-    await wired.sup.submit(wired.sup.event(cc.TIMER_EVENT_PREFIX + cc.TIMER_INITIAL_HOLD_MAX))
     await _until(lambda: cd.LINE_1B in wired.told())
     assert cd.LINE_1B in wired.session.told[-1]
     assert wired.call.window.is_open

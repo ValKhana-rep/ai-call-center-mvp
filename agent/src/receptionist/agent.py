@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
+import re
 import textwrap
 import time
 from collections.abc import Callable, Mapping
@@ -68,6 +70,8 @@ from receptionist.call_wiring import (
     settle_escalations,
     spawn_tracked,
 )
+from receptionist.callback_call import CallbackCall, UnansweredOffer
+from receptionist.callback_window import End
 from receptionist.caller_channel import (
     AdoptedAgent,
     CallerChannel,
@@ -122,7 +126,7 @@ from receptionist.session_policy import (
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
 from receptionist.spend import CallSpendGuard
 from receptionist.supervisor import CallSupervisor, StepClaim
-from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
+from receptionist.transcript import STORE_METHOD, CallTranscript, TranscriptWriter
 from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
@@ -355,6 +359,7 @@ class Receptionist(Agent):
         gate: tools.EscalationGate | None = None,
         warm_tickets: WarmTickets | None = None,
         on_code: Callable[[Secret], None] | None = None,
+        callback: CallbackCall | None = None,
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
@@ -365,15 +370,18 @@ class Receptionist(Agent):
         )
         if extra_instructions:
             instructions += "\n" + extra_instructions
+        # S1-4c G2: this session's callback tools (none for a verified caller)
+        bound: list[llm.Tool | llm.Toolset] = [] if callback is None else [*callback.bind_session()]
         if model is None:
             if chat_ctx is None:
-                super().__init__(instructions=instructions)
+                super().__init__(instructions=instructions, tools=bound)
             else:
-                super().__init__(instructions=instructions, chat_ctx=chat_ctx)
+                super().__init__(instructions=instructions, chat_ctx=chat_ctx, tools=bound)
         elif chat_ctx is None:
-            super().__init__(instructions=instructions, llm=model)
+            super().__init__(instructions=instructions, llm=model, tools=bound)
         else:
-            super().__init__(instructions=instructions, llm=model, chat_ctx=chat_ctx)
+            super().__init__(instructions=instructions, llm=model, chat_ctx=chat_ctx, tools=bound)
+        self._callback = callback
         self._greet = greet
         self._on_escalation = on_escalation
         self._gate = gate
@@ -455,7 +463,7 @@ class Receptionist(Agent):
         Args:
             query: The caller's question or its key words, in plain language.
         """
-        return await tools.search_kb(self._frappe, query)
+        return await tools.search_kb(self._frappe, self._masked(query))
 
     @function_tool
     async def create_ticket(self, category: TicketCategory, issue: str, summary: str) -> str:
@@ -468,7 +476,9 @@ class Receptionist(Agent):
             issue: The caller's problem in their own words, without passwords or payment data.
             summary: A brief neutral summary of the conversation so far, one sentence.
         """
-        return await tools.create_ticket(self._frappe, self._keys, category, issue, summary)
+        return await tools.create_ticket(
+            self._frappe, self._keys, category, self._masked(issue), self._masked(summary)
+        )
 
     @function_tool
     async def escalate(
@@ -491,6 +501,7 @@ class Receptionist(Agent):
             category: What the request is about: faq, booking, billing_complaint, ambiguous
                 or sensitive. Use ambiguous when none fits.
         """
+        self._escalating(request_type)
         if request_type == "warm_transfer" and self._gate is not None:
             # P-155: the check, the Frappe commit and the gate update of a warm transfer run one at
             # a time for the call. A second transfer in the same turn waits, then sees the first
@@ -521,6 +532,8 @@ class Receptionist(Agent):
         warm transfer. The caller holds the gate's warm lock for a warm transfer."""
         committed: list[tuple[str, int | None, int | None]] = []
         words: str | None = None
+        offered: list[str] = []
+        summary = self._masked(summary)
         result = await tools.escalate(
             self._frappe,
             self._keys,
@@ -533,6 +546,7 @@ class Receptionist(Agent):
             on_warm_committed=lambda ticket, n, recipients: committed.append(
                 (ticket, n, recipients)
             ),
+            on_callback_committed=self._offer_to(offered),
         )
         if committed and self._gate is not None:
             try:
@@ -540,7 +554,7 @@ class Receptionist(Agent):
             except Exception as exc:  # the tool result is returned unchanged
                 logger.warning("escalation gate not updated (%s)", type(exc).__name__)
         self._note_escalation(str(request_type), summary)
-        return result if words is None else tools.with_guidance(result, words)
+        return _with_offer(result, offered) if words is None else tools.with_guidance(result, words)
 
     async def _escalate_without_handoff(
         self,
@@ -567,6 +581,9 @@ class Receptionist(Agent):
             category: What the request is about: faq, booking, billing_complaint, ambiguous
                 or sensitive. Use ambiguous when none fits.
         """
+        self._escalating(request_type)
+        offered: list[str] = []
+        summary = self._masked(summary)
         result = await tools.escalate(
             self._frappe,
             self._keys,
@@ -576,9 +593,34 @@ class Receptionist(Agent):
             warm_tickets=self._warm_tickets,
             handoff_enabled=False,
             category=category,
+            on_callback_committed=self._offer_to(offered),
         )
         self._note_escalation(str(request_type), summary)
-        return result
+        return _with_offer(result, offered)
+
+    # --- S1-4c G2: the unverified caller's name and number ---
+
+    def _masked[T: (str, str | None)](self, text: T) -> T:
+        """A model-written text without the values the caller gave for the callback."""
+        if self._callback is None or not isinstance(text, str):
+            return text
+        return self._callback.mask(text)
+
+    def _escalating(self, request_type: str) -> None:
+        if self._callback is not None:  # before anything is sent
+            self._callback.escalating(str(request_type))
+
+    def _offer_to(self, offered: list[str]) -> Callable[[str], None]:
+        """For a committed callback ticket: collects line 1 for the tool result."""
+
+        def committed(ticket_id: str) -> None:
+            if self._callback is None:
+                return
+            words = self._callback.committed(ticket_id, unanswered=False)
+            if words is not None:
+                offered.append(words)
+
+        return committed
 
     def _note_escalation(self, request_type: str, summary: str) -> None:
         """Tell the recovery context about an escalation (S1-5). Never changes the tool result."""
@@ -652,7 +694,7 @@ class Receptionist(Agent):
             local_date,
             local_time,
             party_size,
-            notes,
+            self._masked(notes),
             business_timezone=self._business_timezone,
         )
 
@@ -679,7 +721,7 @@ class Receptionist(Agent):
             notes: Optional requests the caller makes; leave empty otherwise.
         """
         return await tools.request_room_stay(
-            self._frappe, self._keys, room_code, check_in, nights, guests, notes
+            self._frappe, self._keys, room_code, check_in, nights, guests, self._masked(notes)
         )
 
     @function_tool
@@ -713,7 +755,7 @@ class Receptionist(Agent):
             reason: Why the caller cancels; for cancel only.
         """
         return await self._booking.tools.propose_booking(
-            action, slot_id, appointment_id, expected_version, reason
+            action, slot_id, appointment_id, expected_version, self._masked(reason)
         )
 
     @function_tool
@@ -746,7 +788,9 @@ class Receptionist(Agent):
             expected_version: Exactly the proposed version.
             reason: Exactly the proposed reason.
         """
-        return await self._booking.tools.cancel(appointment_id, expected_version, reason)
+        return await self._booking.tools.cancel(
+            appointment_id, expected_version, self._masked(reason)
+        )
 
     @function_tool
     async def get_my_profile(self) -> str:
@@ -772,6 +816,49 @@ class Receptionist(Agent):
         return await tools.update_profile_field(
             self._frappe, self._keys, field, value, expected_version, clock=self._clock
         )
+
+
+def _with_offer(result: str, offered: list[str]) -> str:
+    """The tool result with line 1 ADDED to its guidance."""
+    if not offered:
+        return result
+    message = json.loads(result).get("message", "")
+    return tools.with_guidance(result, f"{message} {offered[0]}".strip())
+
+
+_LOGGABLE: Final = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def log_tool_calls(session: Any, call_ref: str) -> None:
+    """One line for each finished tool call, for the operator: the tool, its result status and code,
+    how long it took and the call. No argument and no result text (the SDK's own are dropped)."""
+
+    def word(value: object) -> str:
+        return value if isinstance(value, str) and _LOGGABLE.fullmatch(value) else "none"
+
+    def on_executed(event: Any) -> None:
+        for call, output in zip(event.function_calls, event.function_call_outputs, strict=False):
+            status, code, duration_ms = "none", "no_output", 0
+            if output is not None:
+                duration_ms = max(0, int((output.created_at - call.created_at) * 1000))
+                status, code = "error", "tool_error"
+                if not output.is_error:
+                    try:
+                        data = json.loads(output.output)
+                        status = word(data.get("status"))
+                        code = word(data.get("code") or data.get("reason"))
+                    except ValueError, AttributeError:
+                        status, code = "none", "none"
+            logger.info(
+                "tool call tool=%s status=%s code=%s duration_ms=%d call=%s",
+                word(call.name),
+                status,
+                code,
+                duration_ms,
+                call_ref,
+            )
+
+    session.on("function_tools_executed", on_executed)
 
 
 def log_voice_error(voice: VoiceStack, event: CloseEvent) -> bool:
@@ -904,6 +991,8 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     def attach_meters(session: Any) -> None:
         usage.attach(session)
+        callback.attach_session(session)
+        log_tool_calls(session, binding.call_key)
         if guard is not None:
             guard.attach(session)
             # Open generations of a closed session are charged, not left to stop the call.
@@ -924,13 +1013,22 @@ async def receptionist_session(ctx: JobContext) -> None:
     supervisor_ref = LateRef()
     # S1-8w: the call transcript. The codes come from the code entry; the history comes from the
     # same snapshots as the recovery; the writer stores it once, before end_session.
-    codes = IssuedCodes()
+    # S1-4c G2: the unverified caller's name and callback number. The codes it gives the transcript
+    # hold the issued codes and, at the time of use, the caller's values.
+    callback = CallbackCall(
+        trusted=trusted,
+        frappe=frappe,
+        say=lambda text: say_status(text),
+        current_session=lambda: current_agent_session(),
+    )
+    recovery.mask = callback.mask
+    codes = callback.codes()
     transcript = CallTranscript(machine=lambda: supervisor_ref.machine)
     transcript_writer = TranscriptWriter(
         transcript,
         call_key=binding.call_key,
         codes=codes,
-        chat_context=lambda: recovery.wren_block,
+        chat_context=lambda: callback.mask(recovery.wren_block),
         # One attempt per send: the transcript finalizer owns the retries (a keyed client would
         # otherwise retry a timeout and see the session expire inside the same send).
         send=lambda params, key: trusted.call(
@@ -994,6 +1092,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         audit=_audit_line,
         promise=make_callback_promise(escalations, lambda: frappe.session.ever_verified),
         stopping=lambda: trigger.stopping,
+        offer=UnansweredOffer(callback, escalations),
     )
 
     wiring = close_wiring(
@@ -1024,12 +1123,14 @@ async def receptionist_session(ctx: JobContext) -> None:
             gate=gate if settings.handoff is not None else None,
             warm_tickets=warm,
             on_code=codes.add,
+            callback=callback,
         )
         return agent
 
     def capture_history(history: llm.ChatContext) -> None:
-        recovery.capture(history)
-        transcript.capture(history)
+        kept = callback.filter_history(history)  # the callback window's turns are not kept
+        recovery.capture(kept)
+        transcript.capture(kept)
 
     factory = ModelSessionFactory(
         room=ctx.room,
@@ -1096,6 +1197,9 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
 
     def observe_transition(event: Event, result: Transition) -> None:
+        # first: an emergency, a transfer, a hold, staff or the end stops the collection before
+        # the transition's effects run
+        callback.observe(result, supervisor.machine.state)
         transcript.observe(event, result)
         lifecycle.observe(event, result)
         connected_once.observe(result)
@@ -1141,8 +1245,13 @@ async def receptionist_session(ctx: JobContext) -> None:
         ports=ports,
         escalations=escalations,
     )
+
     # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
-    ctx.add_shutdown_callback(shutdown.__call__)
+    async def shut_down() -> None:
+        callback.stop(End.CALL_END)  # nothing more is saved or said while the call is closed
+        await shutdown()
+
+    ctx.add_shutdown_callback(shut_down)
     if not await runtime.start():
         logger.warning("ai session could not be started; session-bound tools are disabled")
     if runtime.state == "active":
