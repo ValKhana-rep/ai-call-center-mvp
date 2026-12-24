@@ -168,7 +168,7 @@ async def test_a_start_that_is_just_in_time_is_adopted_and_charges_nothing(
     start = FakeStart(monkeypatch, "quick")
     call = Entry(monkeypatch, "none", present=False)
     task = call.start()
-    await _until(lambda: call.sup.ai_session is not None)
+    await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None)
     assert call.ends == [] and call.guard._unfinished == []
     assert call.sup.ai_session.session is start.sessions[0]
     await call.shut_down()
