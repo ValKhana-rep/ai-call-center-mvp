@@ -482,6 +482,7 @@ async def escalate(
     category: str = "ambiguous",
     on_warm_committed: Callable[[str, int | None, int | None], None] | None = None,
     max_attempts: int | None = None,
+    on_callback_committed: Callable[[str], None] | None = None,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
@@ -520,7 +521,11 @@ async def escalate(
         # The set of tickets THIS session escalated as `warm_transfer`, taken from the trusted
         # tool result (the server ticket ID and the type that was actually sent), never from
         # model text. The latest escalation of a ticket decides, as on the server.
-        if warm_tickets is None or data is None or not outcome.succeeded:
+        if data is None or not outcome.succeeded:
+            return
+        if request_type == "callback" and on_callback_committed is not None:
+            on_callback_committed(data["ticket_id"])  # S1-4c G2: the ticket can take a name
+        if warm_tickets is None:
             return
         ticket_id = data["ticket_id"]
         if request_type == "warm_transfer":

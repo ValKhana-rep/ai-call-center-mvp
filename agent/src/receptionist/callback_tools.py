@@ -120,7 +120,7 @@ def _pieces(value: object) -> list[tuple[str, bool]]:
     return []
 
 
-def _numbers_in(value: object) -> list[str]:
+def numbers_in(value: object) -> list[str]:
     """What an argument of the wrong type carries as a number, for the mask only: each piece, and
     all pieces joined (a number can be split into a list). A whole number of seven or more digits
     is kept as it is and with a leading 0 (an integer has lost its zero)."""
@@ -142,7 +142,7 @@ def _is_name_like(text: str) -> bool:
     return any(len(word) >= 3 and word not in skipped for word in words)
 
 
-def _names_in(value: object) -> list[str]:
+def names_in(value: object) -> list[str]:
     """What an argument of the wrong type carries as a name, for the mask only. Single letters in a
     row are one spelled name; a single letter or a common word on its own is never masked."""
     found: list[str] = []
@@ -370,12 +370,12 @@ class CallbackTools:
         # a value said is kept for the mask before the type check or any gate can refuse it
         self.collection.remember(name=checked_name, number=checked_number)
         if not name_ok:
-            for text in _names_in(name):
+            for text in names_in(name):
                 self.collection.remember(name=text)
-            for text in _numbers_in(name):
+            for text in numbers_in(name):
                 self.collection.remember(number=text)
         if not number_ok:
-            for text in _numbers_in(number):
+            for text in numbers_in(number):
                 self.collection.remember(number=text)
         if not (name_ok and number_ok):
             wrong = [which for which, ok in (("name", name_ok), ("number", number_ok)) if not ok]

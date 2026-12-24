@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from livekit import rtc
 from livekit.agents import AgentSession
@@ -72,6 +72,8 @@ RECOVERY_INSTRUCTIONS: Final[dict[str, str]] = {  # keyed by recovery reason
     ),
 }
 RECOVERY_DEFAULT: Final = "Tell the guest you are back with them."
+# S1-4c G2: line 1b replaces the no-promise twin when the callback record can take a name.
+OFFER_AFTER_RECOVERY: Final = "Tell the guest you are back with them, then say this: "
 RECOVERY_TAIL: Final = (
     " Then carry on from where the call left off, without asking again for anything they already "
     "told you."
@@ -125,6 +127,16 @@ def escalate_results(session: Any, words: str) -> int:
     )
 
 
+class CallbackOffer(Protocol):
+    """Line 1b for a saved callback record (``callback_call.UnansweredOffer``)."""
+
+    async def wait(self) -> None: ...
+
+    def take(self) -> str | None:
+        """The instruction that carries the line (the window is then open), or None."""
+        ...
+
+
 class LineSpeaker:
     def __init__(
         self,
@@ -137,7 +149,9 @@ class LineSpeaker:
         audio_for: AudioSource = no_audio_assets,
         promise: Callable[[], Awaitable[bool]] | None = None,
         stopping: Callable[[], bool] | None = None,
+        offer: CallbackOffer | None = None,
     ) -> None:
+        self._offer = offer
         self._current_ai = current_ai
         # True once the call is stopping (a spend stop or a provider error): a line that waits for
         # the callback record must not speak then (S1-4c F1, review P4).
@@ -214,14 +228,20 @@ class LineSpeaker:
         if asked is None:
             return None
         line, generation = asked
-        promised = await self._may_promise() if self._promises_callback(line) else False
+        names_callback = self._promises_callback(line)
+        promised = await self._may_promise() if names_callback else False
+        if names_callback and not promised:
+            await self._wait_for_offer()
         if not self._still_wanted(generation):
             return None
-        text = self._text_for(line, promised=promised)
         session = agent_session_of(self._current_ai())
-        if text is None or session is None:
+        if session is None:
             return None
-        handle = self._say_recorded(line, session)
+        offered = self._take_offer(line) if names_callback and not promised else None
+        text = offered or self._text_for(line, promised=promised)
+        if text is None:
+            return None
+        handle = None if offered else self._say_recorded(line, session)
         if handle is not None:
             self._follow(line, handle)  # local audio: it needs neither the model nor the result
             return None
@@ -336,15 +356,40 @@ class LineSpeaker:
             return False
         return True
 
+    async def _wait_for_offer(self) -> None:
+        if self._offer is None:
+            return
+        try:
+            await self._offer.wait()
+        except Exception as exc:
+            logger.warning("callback offer not decided (%s)", type(exc).__name__)
+
+    def _take_offer(self, line: str) -> str | None:
+        if self._offer is None:
+            return None
+        try:
+            words = self._offer.take()
+        except Exception as exc:
+            logger.warning("callback offer not made (%s)", type(exc).__name__)
+            return None
+        if words is None or line != LINE_RECOVERY:
+            return words
+        return OFFER_AFTER_RECOVERY + words
+
     async def _choose_then_play(self, line: str, generation: int) -> None:
         promised = await self._may_promise()
+        if not promised:
+            await self._wait_for_offer()
         if not self._still_wanted(generation):
             return
-        text = self._text_for(line, promised=promised)
+        offered = None
+        if not promised and agent_session_of(self._current_ai()) is not None:
+            offered = self._take_offer(line)
+        text = offered or self._text_for(line, promised=promised)
         if text is None:
             self._audit("say.unknown_line")
             return
-        await self._play(line, text)
+        await self._play(line, text, recorded=offered is None)
 
     def _text_for(self, line: str, *, promised: bool) -> str | None:
         if line == LINE_RECOVERY:
@@ -375,7 +420,7 @@ class LineSpeaker:
         self._audit(f"say.played:{line}")
         self._spawn(self._after(line, handle))
 
-    async def _play(self, line: str, text: str) -> None:
+    async def _play(self, line: str, text: str, *, recorded: bool = True) -> None:
         session = agent_session_of(self._current_ai())
         if session is None:
             self._audit("say.no_session")
@@ -383,7 +428,7 @@ class LineSpeaker:
                 # Nobody can play the line: the hold must not wait for it.
                 self._spawn(self._line_done())
             return
-        handle = self._say_recorded(line, session)
+        handle = self._say_recorded(line, session) if recorded else None
         if handle is None:
             try:
                 handle = session.generate_reply(instructions=text, allow_interruptions=False)
