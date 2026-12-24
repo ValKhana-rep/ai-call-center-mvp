@@ -40,7 +40,6 @@ SRC = AGENT_DIR / "src"
 
 SCENARIO_ENV = "WORKER_STOP_SCENARIO"
 MARKS_ENV = "WORKER_STOP_MARKS"
-HTTP_PORT_ENV = "WORKER_STOP_HTTP_PORT"
 # The limit for the shutdown in case 2: the drain, the SDK's 15 s wait for the call's entrypoint,
 # the room leave, then the shutdown callbacks (about 17 s; the rest is for a slow machine).
 SHUTDOWN_LIMIT_S = 60.0
@@ -125,7 +124,6 @@ class Worker:
             "LIVEKIT_API_SECRET": secrets.token_hex(24),
             SCENARIO_ENV: scenario,
             MARKS_ENV: str(self.marks_path),
-            HTTP_PORT_ENV: str(_free_port()),
         }
         self._log = self.log_path.open("wb")
         command = ["sh", str(ENTRYPOINT), *_command(drain_s)]
@@ -276,7 +274,8 @@ def test_the_drain_limit_reaches_the_server_so_the_shutdown_runs(
     assert code == 0, f"exit code {code}, expected 0; log:\n{with_flag._tail()}"
 
     assert without_flag.still_running_until(callback + NO_FLAG_EXTRA_S), (
-        "without the flag the worker exited inside the window"
+        "without the flag the worker exited inside the window with code "
+        f"{without_flag.proc.poll()}; marks: {without_flag.marks()}; log:\n{without_flag._tail()}"
     )
     without_flag.wait_log("draining worker", 1.0)  # it got the stop, and it is still waiting
     assert "callback" not in without_flag.marks(), (
