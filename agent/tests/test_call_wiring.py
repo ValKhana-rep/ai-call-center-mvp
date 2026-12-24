@@ -395,7 +395,7 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
             return True
 
     class Lifecycle:
-        async def flush(self) -> list[str]:
+        async def flush(self, *, once: bool = False) -> list[str]:
             steps.append("flush")
             return []
 
@@ -430,10 +430,10 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
     await shutdown()
     assert steps == [
         "supervisor",
-        "transcript",
-        "call_log",
         "emit",
         "settle",
+        "transcript",
+        "call_log",
         "flush",
         "end_session",
         "trusted",

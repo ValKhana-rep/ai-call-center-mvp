@@ -28,9 +28,9 @@ GUEST = "guest-1"
 STEPS = [
     "silence",
     "supervisor",
+    "settle",  # R2b 2b-2: before the writes of the records
     "transcript",
     "call_log",
-    "settle",
     "flush",
     "end_session",
     "room",  # R2b: deleted when no step has done so, after every record is written

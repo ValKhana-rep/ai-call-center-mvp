@@ -24,7 +24,7 @@ class Idle:
     async def aclose(self) -> None:
         return None
 
-    async def flush(self) -> None:
+    async def flush(self, *, once: bool = False) -> None:
         return None
 
     async def store_at_shutdown(self) -> None:
