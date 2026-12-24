@@ -207,12 +207,17 @@ async def _keyed_call(
     on_outcome: Callable[[CallOutcome, dict[str, Any] | None], None] | None = None,
     refusal_generation: int | None = None,
     handoff_enabled: bool = True,
+    max_attempts: int | None = None,
 ) -> str:
     """Run one logical keyed call and return the model-facing result. ``project`` maps success
     data to the model-safe fields, or ``None`` when the data is unusable. ``on_outcome`` is the
     runtime's own observer (trusted state, never model text): it gets the settled outcome and
     the projected data."""
-    outcome = await client.call(method, params, idempotency_key=ledger.key_for(method, params))
+    # max_attempts is passed only when a caller sets it: the client default stands otherwise
+    limit: dict[str, Any] = {} if max_attempts is None else {"max_attempts": max_attempts}
+    outcome = await client.call(
+        method, params, idempotency_key=ledger.key_for(method, params), **limit
+    )
     data = project(outcome.data) if outcome.succeeded else None
     if outcome.succeeded and data is None:
         outcome = _unconfirmed(outcome)
@@ -476,6 +481,8 @@ async def escalate(
     handoff_enabled: bool = True,
     category: str = "ambiguous",
     on_warm_committed: Callable[[str, int | None, int | None], None] | None = None,
+    max_attempts: int | None = None,
+    on_callback_committed: Callable[[str], None] | None = None,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
@@ -514,7 +521,11 @@ async def escalate(
         # The set of tickets THIS session escalated as `warm_transfer`, taken from the trusted
         # tool result (the server ticket ID and the type that was actually sent), never from
         # model text. The latest escalation of a ticket decides, as on the server.
-        if warm_tickets is None or data is None or not outcome.succeeded:
+        if data is None or not outcome.succeeded:
+            return
+        if request_type == "callback" and on_callback_committed is not None:
+            on_callback_committed(data["ticket_id"])  # S1-4c G2: the ticket can take a name
+        if warm_tickets is None:
             return
         ticket_id = data["ticket_id"]
         if request_type == "warm_transfer":
@@ -539,6 +550,7 @@ async def escalate(
         _escalation_data,
         on_outcome=record,
         handoff_enabled=handoff_enabled,
+        max_attempts=max_attempts,
     )
 
 

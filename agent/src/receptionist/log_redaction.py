@@ -11,6 +11,7 @@ loggers; attaching to handlers and wrapping the record's ``getMessage`` covers c
 and handlers added before or after installation.
 
 No pattern matching of secrets is attempted; exception-derived text is dropped entirely.
+The SDK's ``lk.pii.*`` extras are dropped from every record of the same trees (S1-4c G2).
 """
 
 from __future__ import annotations
@@ -52,6 +53,9 @@ EXCEPTION_MESSAGE_PREFIXES: Final[tuple[str, ...]] = (
 # or invalid-key), so the operator's stop rule can tell them apart. It is derived from the exception
 # BEFORE its details are dropped; the message text itself is never written.
 _SAFE_MESSAGE: Final = "provider error logged without detail (logger=%s, error=%s, stop_reason=%s)"
+# The SDK puts what was said and what tools were passed into these extras (transcripts, tool
+# arguments, raw realtime messages). They are dropped, not replaced.
+PII_PREFIX: Final = "lk.pii."
 STOP_REASONS: Final[frozenset[str]] = frozenset(
     {"quota", "rate_limit", "permission", "model_access", "auth_invalid", "none"}
 )
@@ -278,6 +282,8 @@ def redact_record(record: logging.LogRecord) -> logging.LogRecord:
     """Any level, with exception content, in a covered tree: fixed text, class and stop category."""
     if not _in_trees(record.name):
         return record
+    for key in [key for key in record.__dict__ if key.startswith(PII_PREFIX)]:
+        del record.__dict__[key]
     args = record.args
     already_redacted = record.msg == _SAFE_MESSAGE and isinstance(args, tuple) and len(args) == 3
     if already_redacted and isinstance(args, tuple) and record.__dict__.get("error") == args[1]:
