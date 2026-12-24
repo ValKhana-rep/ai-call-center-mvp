@@ -406,7 +406,20 @@ def test_no_real_brown_or_punkt_tab_is_fetched_or_pinned() -> None:
     assert "NLTK_SHA256_PUNKT_TAB" not in containerfile
     assert "fetch corpora brown" not in containerfile
     assert "fetch tokenizers punkt_tab" not in containerfile
-    assert "placeholder" in containerfile.lower()
+    # Each placeholder zip is written by its own zip command from the one README text file, and the
+    # four punkt files are created empty.
+    assert (
+        'python3 -m zipfile -c "${root}/corpora/brown.zip" "${stage}/README.txt"' in containerfile
+    )
+    assert (
+        'python3 -m zipfile -c "${root}/tokenizers/punkt_tab.zip" "${stage}/README.txt"'
+        in containerfile
+    )
+    assert ': > "${root}/tokenizers/punkt_tab/english/${f}"' in containerfile
+    assert (
+        "for f in collocations.tab sent_starters.txt abbrev_types.txt ortho_context.tab"
+        in containerfile
+    )
 
     build = (REPO_ROOT / "deploy" / "build-image.sh").read_text(encoding="utf-8")
     assert "NLTK_SHA256_BROWN" not in build

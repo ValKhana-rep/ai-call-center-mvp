@@ -40,20 +40,43 @@ PLACEHOLDER = "Placeholder written by the ACC image build."
 for res in ZIPS:
     try:
         found = str(data.find(res))
-    except LookupError:
-        sys.exit(f"Error: {res} is not found; Helpdesk would download it")
+    except Exception:  # LookupError when missing; nltk opens the zip, so a corrupt zip lands here too
+        sys.exit(f"Error: {res} is not found or cannot be read; Helpdesk would download it")
     if not found.startswith(ROOT + "/"):
         sys.exit(f"Error: {res} resolved to {found}, not under {ROOT}")
 
+def placeholder_zips_ok():
+    # Each placeholder zip holds exactly one README text, as the build writes it. An unreadable zip
+    # is a failed check, not a traceback.
+    try:
+        for zip_rel in ("corpora/brown.zip", "tokenizers/punkt_tab.zip"):
+            with zipfile.ZipFile(os.path.join(ROOT, zip_rel)) as zf:
+                if zf.namelist() != ["README.txt"]:
+                    return False
+                if not zf.read("README.txt").decode().startswith(PLACEHOLDER):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
+def punkt_tree_ok():
+    # tokenizers/punkt_tab holds exactly the folder english, and english exactly the four empty files.
+    punkt = os.path.join(ROOT, "tokenizers", "punkt_tab")
+    if not os.path.isdir(punkt) or os.listdir(punkt) != ["english"]:
+        return False
+    english = os.path.join(punkt, "english")
+    if not os.path.isdir(english) or sorted(os.listdir(english)) != sorted(PUNKT_EMPTY):
+        return False
+    return all(
+        os.path.isfile(os.path.join(english, name)) and os.path.getsize(os.path.join(english, name)) == 0
+        for name in PUNKT_EMPTY
+    )
+
+
 # (b) The real brown and punkt_tab data are absent, here and on every other path nltk searches.
 absent_ok = not os.path.isdir(os.path.join(ROOT, "corpora", "brown"))
-for zip_rel in ("corpora/brown.zip", "tokenizers/punkt_tab.zip"):
-    with zipfile.ZipFile(os.path.join(ROOT, zip_rel)) as zf:
-        absent_ok = absent_ok and zf.namelist() == ["README.txt"]
-        absent_ok = absent_ok and zf.read("README.txt").decode().startswith(PLACEHOLDER)
-for name in PUNKT_EMPTY:
-    path = os.path.join(ROOT, "tokenizers", "punkt_tab", "english", name)
-    absent_ok = absent_ok and os.path.isfile(path) and os.path.getsize(path) == 0
+absent_ok = absent_ok and placeholder_zips_ok() and punkt_tree_ok()
 for base in data.path:
     if os.path.abspath(base) == ROOT:
         continue
