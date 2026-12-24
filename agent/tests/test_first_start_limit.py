@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -30,6 +30,19 @@ async def _until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
         await asyncio.sleep(0.005)
 
 
+_HELD: list[FakeStart] = []
+
+
+@pytest.fixture(autouse=True)
+def _release_held_starts() -> Iterator[None]:
+    """A stubborn start that ignores its cancel is released when its test ends, so that no loop
+    teardown waits for it."""
+    yield
+    for start in _HELD:
+        start.release.set()
+    _HELD.clear()
+
+
 class FakeStart:
     """The SDK start the factory calls. ``raises`` raises; ``hangs`` never returns and honours the
     cancel; ``stubborn`` ignores the cancel and returns once ``release`` is set; ``quick`` returns
@@ -41,6 +54,7 @@ class FakeStart:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.cancelled = False
+        _HELD.append(self)
         monkeypatch.setattr(model_session, "start_session", self.run)
         monkeypatch.setattr(model_session, "FIRST_START_LIMIT_S", LIMIT_S)
         monkeypatch.setattr(model_session, "START_CLEANUP_LIMIT_S", CLEANUP_S)
