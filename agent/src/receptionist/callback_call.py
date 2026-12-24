@@ -402,10 +402,10 @@ class CallbackCall:
             return _MASKED
 
     def mask_written(self, text: str) -> str:
-        """A text the model wrote for the server. While the window is open and no number is known,
-        phone-like digit runs are hidden meanwhile."""
+        """A text the model wrote for the server. While the window is open, phone-like digit runs
+        are hidden too: also a number other than the ones given."""
         masked = self.mask(text)
-        if self.window.is_open and not self.masking_values()[1]:
+        if self.window.is_open:
             masked = hide_phone_runs(masked)
         return masked
 
