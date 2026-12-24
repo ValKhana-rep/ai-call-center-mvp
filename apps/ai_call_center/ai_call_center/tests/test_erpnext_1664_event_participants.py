@@ -26,7 +26,7 @@ from typing import Any
 import frappe
 from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings
 
-from ai_call_center.tests.support import Principal, Response, http, unique
+from ai_call_center.tests.support import Principal, Response, error_type, http, unique
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
 from ai_call_center.tests.test_book03_capacity import insert_action, run_action, set_pool
 from ai_call_center.tests.test_sec02e_verification import SEED_CUSTOMER
@@ -187,7 +187,7 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 				body: Any = response.body
 				if shape in ("getdoc", "data", "message"):
 					self.assertEqual(response.status, 403, f"{route}: {body}")
-					self.assertEqual(body.get("exc_type"), "PermissionError", f"{route}: {body}")
+					self.assertEqual(error_type(body), "PermissionError", f"{route}: {body}")
 				else:
 					self.assertEqual(response.status, 200, f"{route}: {body}")
 					rows = body["data"] if shape == "data list" else response.message
