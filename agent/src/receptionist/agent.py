@@ -135,7 +135,8 @@ logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
     "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
-    "assistant, not a person, and offer to help."
+    "assistant, not a person, then tell the caller in one sentence that this call is written down "
+    "as a transcript kept for about 30 days, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
