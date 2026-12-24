@@ -214,6 +214,7 @@
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
     let metaCache = null; // { room, epoch, parsed, receivedAt } for the metadata document of the applied epoch
+    let limitAt = null; // now() at which this Join's call reaches its limit, or null while no document named one
     let limitWarned = null; // the joinSeq whose call got the call limit warning, or null: one warning per Join
     let canPublish = false; // the server's publish grant for this staff member (the core's "permissions" event)
     let pollTimer = null; // the "preparing" re-read timer, or null
@@ -400,6 +401,7 @@
         parsed = null;
       }
       metaCache = { room: call.room, epoch: call.epoch, parsed, receivedAt: now() };
+      noteCallLimit(parsed, metaCache.receivedAt);
       return parsed;
     }
     function holdText(meta, holdKind) {
@@ -412,12 +414,15 @@
       const left = Math.max(0, limit - elapsed);
       return `${TEXT.holdElapsed} ${formatMs(elapsed)} · ${TEXT.holdLeft} ${formatMs(left)}`;
     }
-    // True when the call limit is near. A missing or null limit is unknown, not zero: no warning.
-    function limitNear(meta) {
-      if (!meta || !isObject(meta.clock) || !metaCache) return false;
-      const limit = meta.clock.max_call_in_ms;
-      if (typeof limit !== "number" || !Number.isFinite(limit)) return false;
-      return limit - Math.max(0, now() - metaCache.receivedAt) <= LIMIT_WARNING_MS;
+    // The end of the call by its earliest document: one read late (after a lost connection) would move it later by
+    // its own age. A missing or null limit is unknown, not zero: it names no end and erases none.
+    function noteCallLimit(meta, receivedAt) {
+      const limit = meta && isObject(meta.clock) ? meta.clock.max_call_in_ms : null;
+      if (typeof limit !== "number" || !Number.isFinite(limit)) return;
+      limitAt = limitAt === null ? receivedAt + limit : Math.min(limitAt, receivedAt + limit);
+    }
+    function limitNear() {
+      return limitAt !== null && limitAt - now() <= LIMIT_WARNING_MS;
     }
     function noticeText(meta, holdKind) {
       const key = meta && typeof meta.notice === "string" ? meta.notice : null;
@@ -449,7 +454,7 @@
     // Once per Join, from the admission on. It then stays until the staff member is out of the call. The text is
     // written only when it changes, because a screen reader reads a status region again after every write.
     function renderLimitWarning(isLive, meta, inAdmission) {
-      if (inAdmission && limitWarned !== joinSeq && limitNear(meta)) limitWarned = joinSeq;
+      if (inAdmission && limitWarned !== joinSeq && limitNear()) limitWarned = joinSeq;
       const show = isLive && limitWarned === joinSeq && (inAdmission || meta === null);
       const text = show ? TEXT.callEndsSoon : "";
       if (refs.limitWarning.textContent !== text) refs.limitWarning.textContent = text;
@@ -731,6 +736,9 @@
       if (!target) return;
       endText = null;
       joinSeq += 1;
+      // Nothing of the last call's document or end belongs to this one, also when the epochs are equal.
+      metaCache = null;
+      limitAt = null;
       joining = true;
       busy = true;
       render();
