@@ -175,8 +175,9 @@ async def test_no_keepalive_starts_after_the_shutdown() -> None:
 
 @pytest.mark.parametrize("held_at", ["lk.remove_participant:staff", "ledger.settle"])
 async def test_an_end_being_applied_at_the_shutdown_has_published_ended(held_at: str) -> None:
-    """The final state is written at the commit, before the row's effects, so a shutdown during
-    those effects does not lose it (the after-shutdown guard never meets a final write)."""
+    """The final state is published at the commit, before the row's effects, so a write that has
+    finished by a shutdown during those effects stays. The fake writes finish at once: a write
+    still in flight at the shutdown is cancelled by aclose (P-340), which this does not cover."""
     call = await _transferred_call()
     gate, reached = asyncio.Event(), asyncio.Event()
     _gate_effects(call.sup, held_at, gate, reached)
