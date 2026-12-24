@@ -56,8 +56,6 @@ ARG YARN_SHA512_BASE64
 ARG BENCH_VERSION
 ARG NLTK_DATA_COMMIT
 ARG NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG
-ARG NLTK_SHA256_PUNKT_TAB
-ARG NLTK_SHA256_BROWN
 ARG INSTALL_CHROMIUM=true
 
 # Same layout as upstream (PATH=${NVM_DIR}/current/bin) without nvm itself.
@@ -157,12 +155,18 @@ RUN set -eux; \
     chmod 755 /usr/local/bin/nginx-entrypoint.upstream.sh /usr/local/bin/nginx-entrypoint.sh; \
     chmod 644 /templates/nginx/frappe.conf.template
 
-# NLTK data that helpdesk.search.download_corpus checks (P-104, P-131): the three zips at the pinned
-# nltk_data commit, each checksum-verified, extracted beside its zip (as nltk.download does), and the
-# extracted folder checked. Root-owned and not group-writable, at a default nltk.data.path root outside
-# every volume: nltk 3.10 refuses group-writable roots, and /home/frappe is g=u.
+# NLTK data under /usr/share/nltk_data, where helpdesk.search.download_corpus looks for three zips (P-104,
+# P-131). Helpdesk downloads any zip that is missing, so each name must exist:
+#   * taggers/averaged_perceptron_tagger_eng: the real package at the pinned nltk_data commit, checksum-
+#     verified, extracted beside its zip (as nltk.download does). It gives Helpdesk POS tags.
+#   * tokenizers/punkt_tab and corpora/brown: PLACEHOLDERS written here, not the NLTK packages. The real
+#     packages are not fetched, pinned or shipped in this image. Each zip holds one README text, and
+#     tokenizers/punkt_tab/english holds four empty files, so the names resolve and nothing is downloaded.
+#     Helpdesk's noun phrases then raise MissingCorpusError and its search falls back to single nouns.
+# Root-owned and not group-writable, at a default nltk.data.path root outside every volume: nltk 3.10
+# refuses group-writable roots, and /home/frappe is g=u.
 RUN set -eux; \
-    for v in NLTK_DATA_COMMIT NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG NLTK_SHA256_PUNKT_TAB NLTK_SHA256_BROWN; do \
+    for v in NLTK_DATA_COMMIT NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG; do \
       if [ -z "${!v}" ]; then echo "build arg $v is required (use deploy/build-image.sh)" >&2; exit 1; fi; \
     done; \
     root=/usr/share/nltk_data; \
@@ -175,8 +179,16 @@ RUN set -eux; \
       test -d "${root}/$1/$2"; \
     }; \
     fetch taggers averaged_perceptron_tagger_eng "${NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG}"; \
-    fetch tokenizers punkt_tab "${NLTK_SHA256_PUNKT_TAB}"; \
-    fetch corpora brown "${NLTK_SHA256_BROWN}"; \
+    stage="$(mktemp -d)"; \
+    printf '%s\n' 'Placeholder written by the ACC image build. This is not the NLTK package: the real data is not in this image, so Helpdesk finds this file and downloads nothing.' > "${stage}/README.txt"; \
+    mkdir -p "${root}/corpora" "${root}/tokenizers/punkt_tab/english"; \
+    python3 -m zipfile -c "${root}/corpora/brown.zip" "${stage}/README.txt"; \
+    python3 -m zipfile -c "${root}/tokenizers/punkt_tab.zip" "${stage}/README.txt"; \
+    for f in collocations.tab sent_starters.txt abbrev_types.txt ortho_context.tab; do \
+      : > "${root}/tokenizers/punkt_tab/english/${f}"; \
+    done; \
+    rm -rf "${stage}"; \
+    test ! -e "${root}/corpora/brown"; \
     chown -R root:root "${root}"; \
     chmod -R u=rwX,go=rX "${root}"
 

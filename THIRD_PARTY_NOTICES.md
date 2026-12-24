@@ -19,25 +19,27 @@ This file lists third-party code that is vendored or derived in this repository,
 
 ## 2. Included in the image built from `deploy/compose/Containerfile.ai-call-center`
 
-The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/compose/acc-nginx-entrypoint.sh`, `deploy/compose/acc-main-entrypoint.sh`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later (`deploy/compose/acc-main-entrypoint.sh` is `AGPL-3.0-or-later AND MIT`), so the image carries its Corresponding Source. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
+The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/compose/acc-nginx-entrypoint.sh`, `deploy/compose/acc-main-entrypoint.sh`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) the build driver `deploy/build-image.sh` and the offline proof `deploy/check-image-offline.sh` (run by the build, not copied into the image) are AGPL-3.0-or-later (`deploy/compose/acc-main-entrypoint.sh` is `AGPL-3.0-or-later AND MIT`), so the image carries its Corresponding Source. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
 
 | Component | Version / pin | Licence | Notice and obligation |
 |---|---|---|---|
-| Frappe Framework | v16.56.0 (`49789a1`) | MIT | Notice travels with the upstream source. |
-| ERPNext | v16.55.0 (`8e10a34`) | GPL-3.0 (not "or later") | Corresponding source must be made available for distributed object code (GPL-3.0 §6). The app subclasses ERPNext code at runtime (see `apps/ai_call_center/LICENSE.md` and the component licence matrix, row A1, kept with the owner's licensing package). |
-| Frappe Helpdesk | v16.1.0 (`e326986`) | AGPL-3.0 | Corresponding source (AGPL-3.0 §6). Network users of a modified version get its source (§13). The app subclasses Helpdesk code at runtime. |
-| Frappe CRM | v16.0.3 (`e113ab9`) | AGPL-3.0 | As Helpdesk. |
-| Telephony | `develop` @ `9447577` | AGPL-3.0 | As Helpdesk. Pinned to a `develop` commit. |
+| Frappe Framework | v16.65.0 (`314dec4`) | MIT | Notice travels with the upstream source. |
+| ERPNext | v16.64.0 (`d227589`) | GPL-3.0 (not "or later") | Corresponding source must be made available for distributed object code (GPL-3.0 §6). The app subclasses ERPNext code at runtime (see `apps/ai_call_center/LICENSE.md` and the component licence matrix, row A1, kept with the owner's licensing package). |
+| Frappe Helpdesk | v16.3.0 (`937f42f`) | AGPL-3.0 | Corresponding source (AGPL-3.0 §6). Network users of a modified version get its source (§13). The app subclasses Helpdesk code at runtime. |
+| Frappe CRM | v16.8.0 (`b625726`) | AGPL-3.0 | As Helpdesk. |
+| Telephony | `develop` @ `99c0c3b` | AGPL-3.0 | As Helpdesk. Pinned to a `develop` commit. |
+| Insights | v3.51.2 (`5e46a01`) | AGPL-3.0 (as recorded in `deploy/pins.json`) | As Helpdesk. Installed by the image build from its pinned commit. |
+| frappe-flow (hash-locked in `deploy/requirements-flow.txt`) | 0.1.30 | MIT (licence copy in `deploy/licenses/frappe-flow-0.1.30-LICENSE.txt`) | Notice: that licence copy. Installed with `--require-hashes --no-deps`. |
 | frappe-bench (bench CLI) | 5.31.1 (PyPI, hash-locked in `deploy/requirements-bench.txt`) | GPL-3.0-only | Corresponding source for distributed object code. |
 | frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit; the image entrypoint `deploy/compose/acc-main-entrypoint.sh` is derived from `resources/core/main-entrypoint.sh`; `deploy/compose/acc-nginx-entrypoint.sh` is a repo-owned wrapper around the upstream nginx entrypoint, which is kept unchanged | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
 | wkhtmltopdf | 0.12.6.1-3 (sha256-verified `.deb`) | LGPL-3.0 | LGPL notice and source offer for distributed object code. |
 | Node.js | 24.22.3 (sha256-verified tarball) | MIT (and bundled third-party licences) | Notice travels with the runtime. |
 | Yarn | 1.22.22 (sha512-verified npm tarball) | BSD-2-Clause | Notice travels with the runtime. |
 | Python base image (`python:3.14-slim-trixie`) | digest pinned in the Containerfile | PSF-2.0; the base image also carries GPL Debian packages | Debian package licences apply to the packages in the base image. |
+| chromium-headless-shell (Debian package; installed when `INSTALL_CHROMIUM` is not `false`, default `true`) | Version as apt resolves it at build; not pinned | Not restated here: confirm from the Debian package before any image is distributed | Headless browser package in the image. |
 | procps (`ps`, Debian package; used by flow-server's PID check) | Debian package as resolved at build | GPL-2.0-or-later | Debian package licence applies. |
 | NLTK data `taggers/averaged_perceptron_tagger_eng` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | MIT (per the index) | Used by Helpdesk search for POS tags. Notice travels with the data. |
-| NLTK data `tokenizers/punkt_tab` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | Not stated in the index | Used by Helpdesk search. Licence to be confirmed before any image is distributed. |
-| NLTK data `corpora/brown` (zip and extracted folder) | nltk_data commit `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`, sha256-verified zip | "May be used for non-commercial purposes" (per the index) | Used by Helpdesk search for noun phrases. Non-commercial terms need an owner or Council decision before any image is distributed. |
+| NLTK names `tokenizers/punkt_tab` and `corpora/brown` (placeholder zips only) | Written by the image build; not NLTK packages, not fetched, not pinned | Not stated here | The image holds no NLTK data for these two names. Helpdesk finds the names and downloads nothing, so its noun phrases are unavailable. |
 
 ## 3. Pulled by compose or CI, not in the image, not distributed by this repository
 

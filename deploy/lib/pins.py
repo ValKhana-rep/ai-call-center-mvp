@@ -112,12 +112,11 @@ def validate(data: Any) -> None:
         bool(SHA_RE.fullmatch(str(image.get("nltk_data_commit", "")))),
         "image.nltk_data_commit must be 40 lowercase hex",
     )
-    for key in (
-        "nltk_data_sha256_averaged_perceptron_tagger_eng",
-        "nltk_data_sha256_punkt_tab",
-        "nltk_data_sha256_brown",
-    ):
-        _require(bool(HEX64_RE.fullmatch(str(image.get(key, "")))), f"image.{key} must be 64 hex")
+    tagger_key = "nltk_data_sha256_averaged_perceptron_tagger_eng"
+    _require(
+        bool(HEX64_RE.fullmatch(str(image.get(tagger_key, "")))),
+        f"image.{tagger_key} must be 64 hex",
+    )
     for key in ("node_version", "yarn_version"):
         _require(bool(VERSION_RE.fullmatch(str(image.get(key, "")))), f"image.{key} must be X.Y.Z")
     for key in ("yarn_sha512_base64", "wkhtmltopdf_version", "wkhtmltopdf_distro", "tag"):
