@@ -687,6 +687,7 @@ class CallSupervisor:
         try:
             await self._ports.remove_participant(identity, self._ports.now_ms())
             confirmed = True
+            self._doubtful.discard(identity)
         except Exception as exc:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
@@ -735,7 +736,7 @@ class CallSupervisor:
                 self._ports.audit("floor.staff_unshown")
                 shown = False
                 continue
-            self._shown_silent(identity)
+            self._removed(identity)
         return shown
 
     def not_shown_silent(self, identity: str) -> None:
@@ -755,6 +756,11 @@ class CallSupervisor:
             self._unshown.discard(identity)
             self._granted.discard(identity)
             self._stop_removing(identity)
+
+    def _removed(self, identity: str) -> None:
+        """A removal was answered: silent, and no doubt left about a late grant."""
+        self._doubtful.discard(identity)
+        self._shown_silent(identity)
 
     def _keep_removing(self, identity: str) -> None:
         """Ask for the removal of ``identity`` until it is answered, they have left, they are
@@ -778,7 +784,7 @@ class CallSupervisor:
             except Exception as exc:
                 logger.warning("unwanted participant not removed (%s)", type(exc).__name__)
                 continue
-            self._shown_silent(identity)
+            self._removed(identity)
             return
 
     def gate_release(
@@ -901,12 +907,13 @@ class CallSupervisor:
             self._grant_open = False
             if identity is not None:
                 self._unshown.discard(identity)  # admitted again
+                self._doubtful.discard(identity)
             self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
             if identity is not None and identity != self._answered_out:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
-                self._shown_silent(identity)
+                self._removed(identity)
         elif head == "lk.remove_participants" and arg == "non_agent":
             # The flush removes the guest and any staff participant; the room stays (E01, E06).
             for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
@@ -1467,6 +1474,7 @@ class CallSupervisor:
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
         await self._ports.remove_participant(identity, self._ports.now_ms())
+        self._doubtful.discard(identity)
 
     async def capability(
         self, name: str, epoch: int, claims: str = "current"
