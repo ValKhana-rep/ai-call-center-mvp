@@ -894,3 +894,75 @@ async def test_without_an_open_window_written_digits_stay(wired: Wired) -> None:
     wired.sent.clear()
     await wired.tool("create_ticket", category="faq", issue="Order 12345", summary="Order 12345.")
     assert any("Order 12345" in body for _, body, _ in wired.sent)
+
+
+# --- P-446: only phone-like digit runs are hidden before a number is known ----------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Smoke in room 1204",
+        "Rooms 1204 1205 are noisy",
+        "Rooms 204, 205 and 1206",
+        "Arrives 2026-12-30",
+        "Arrives 30/12/2026",
+        "Arrives 30.12.2026",
+        "Arrives 30-12-2026",
+        "Arrives 2026-12-30 14:30",
+        "Booking HD-APT-00123 and HD-APT-1234567",
+        "Price $1500000, code 4821, mail guest@example.com",
+        "oh seven seven oh oh nine oh oh seven seven seven",  # words stay: digits only
+    ],
+)
+async def test_written_text_keeps_rooms_dates_and_references(wired: Wired, text: str) -> None:
+    await wired.callback_ticket()
+    assert wired.call.mask_written(text) == text
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        "07700 900777",
+        "07700900777",
+        "+44 7700 900777",
+        "0044 7700 900777",
+        "+44 (0)7700 900777",
+        "(07700) 900777",
+        "07700.900.777",
+        "07700-900-777",
+        "0 7 7 0 0 9 0 0 7 7 7",
+        "555 0101",
+    ],
+)
+async def test_written_text_hides_a_phone_number_in_any_spelling(wired: Wired, number: str) -> None:
+    await wired.callback_ticket()
+    masked = wired.call.mask_written(f"ring {number} please")
+    assert masked == "ring [redacted:number] please"
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("On 2026-12-30 07700 900777 rang", "On 2026-12-30 [redacted:number] rang"),
+        ("Ring 07700 900777 30/12/2026", "Ring [redacted:number] 30/12/2026"),
+    ],
+)
+async def test_a_date_next_to_a_phone_number_stays(wired: Wired, text: str, kept: str) -> None:
+    await wired.callback_ticket()
+    assert wired.call.mask_written(text) == kept
+
+
+async def test_an_emergency_ticket_keeps_the_room(wired: Wired) -> None:
+    await wired.callback_ticket()
+    wired.sent.clear()
+    await wired.tool(
+        "create_ticket", category="faq", issue="Smoke in room 1204", summary="Smoke, 1204."
+    )
+    assert any("Smoke in room 1204" in body for _, body, _ in wired.sent)
+
+
+async def test_a_number_is_still_hidden_after_only_a_name_was_given(wired: Wired) -> None:
+    await wired.callback_ticket()
+    await wired.tool(PROPOSE, name=NAME)
+    assert wired.call.mask_written(f"{NAME}: {NUMBER}") == "[redacted:code]: [redacted:number]"
