@@ -105,3 +105,28 @@ async def test_a_pause_still_running_when_the_shutdown_stops_waiting_is_cancelle
     assert ports._delete_late is not None and ports._delete_late.cancelled()
     await asyncio.sleep(5)
     assert len(api.times) == 1  # no further try after the cancel
+
+
+def test_the_shutdown_waits_for_both_pauses_and_both_late_tries() -> None:
+    needed = sum(room_adapter.DELETE_PAUSES_S) + (
+        len(room_adapter.DELETE_PAUSES_S) * room_adapter.DELETE_LIMIT_S
+    )
+    assert needed == room_adapter.LATE_TRIES_SETTLE_S == 13.0
+
+
+async def test_a_slow_second_try_leaves_the_shutdown_time_for_the_third() -> None:
+    """The first try fails at once, the second after 4.9 s, and the third succeeds after 0.3 s."""
+
+    class SlowApi(RoomApi):
+        waits = (0.0, 4.9, 0.3)
+
+        async def delete_room(self, request: Any) -> None:
+            await asyncio.sleep(self.waits[len(self.times)])
+            await super().delete_room(request)
+
+    api = SlowApi(["fail", "fail", "ok"])
+    ports = ports_over(api)
+    with pytest.raises(RuntimeError):
+        await ports.delete_room()
+    await ports.settle_late_tries()  # the shutdown's own limit
+    assert len(api.times) == 3 and ports._room_deleted
