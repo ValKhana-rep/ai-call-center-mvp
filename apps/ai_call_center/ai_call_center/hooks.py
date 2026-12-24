@@ -435,6 +435,8 @@ doc_events = {
 		"before_insert": "ai_call_center.upstream_guard.guard_user_invitation",
 		"validate": "ai_call_center.upstream_guard.guard_user_invitation",
 	},
+	# L-68: an export's filter is kept in Access Log past the callback retention; one on the name or number is masked.
+	"Access Log": {"before_insert": "ai_call_center.callback_details.mask_access_log"},
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},

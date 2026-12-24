@@ -17,6 +17,10 @@ the ticket is resolved, whichever is first. "Resolved" means the ticket's ``stat
 that is empty. The job selects by these conditions, not by the day it runs, so a missed run is caught by
 the next one. A reopened ticket does not get its values back: ``set_callback_details`` refuses a ticket
 with a committed save. Each ticket cleared gets one count-only ``AI Action Log`` row, in the same commit as the erasure.
+
+Access Log (L-68): Frappe keeps the filter of an export there, past the retention above. :func:`mask_access_log`
+replaces a filter that names the name or number field before the row is inserted; patch
+``mask_callback_access_log_filters`` does the same for older rows.
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ RESOLVED_CATEGORY = "Resolved"  # HD Ticket Status.category of Resolved and Clos
 NAME_MAX = 80
 NUMBER_DIGITS = (7, 15)
 NAME_PUNCTUATION = frozenset({"'", ".", "-", " "})
+FILTER_MARKER = "[removed: a filter on the callback name or number]"  # names neither field
 _NUMBER_SEPARATORS = re.compile(r"[ \-()]")
 _NUMBER = re.compile(rf"\+?[0-9]{{{NUMBER_DIGITS[0]},{NUMBER_DIGITS[1]}}}")
 
@@ -122,6 +127,24 @@ def digest(field: str, value: str) -> str:
 	"""Peppered HMAC-SHA256 of one normalised value, domain-separated by field name (the existing pepper)."""
 	message = f"ai-callback-detail:v1:{field}:{value}".encode()
 	return hmac.new(sessions._pepper(), message, hashlib.sha256).hexdigest()
+
+
+# --- Access Log (L-68) ---------------------------------------------------------------------------------
+
+
+def mask_access_log(doc: Any, method: str | None = None) -> None:
+	"""``Access Log`` ``before_insert``: replace the WHOLE ``filters`` text by :data:`FILTER_MARKER` when it names
+	``acc_callback_name`` or ``acc_callback_number``. ``filters`` may be text, a dict, a list or ``None``.
+
+	Never raises: the deferred insert swallows errors, so a raise would drop the audit row. When the check fails,
+	the text is replaced, not kept, and nothing that could hold it is logged."""
+	try:
+		text = str(doc.filters).casefold()  # the database compares column names without case
+		named = NAME_FIELD in text or NUMBER_FIELD in text
+	except Exception:
+		named = True
+	if named:
+		doc.filters = FILTER_MARKER
 
 
 # --- retention -----------------------------------------------------------------------------------------
