@@ -364,6 +364,8 @@ Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime check
 
 **A stop during a call may take up to 15 minutes, because the running call is allowed to finish; with no call it is immediate. Stop once and wait, and do not press Ctrl+C. A second stop or `docker kill` ends every running call at once.** Details and the check before a stop: *Stopping the worker* below.
 
+**Restart when no call is live: a call that outlasts the 780 s is ended and its room deleted, also when a guest and a staff member are talking.**
+
 The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
 
 - **Build:** `bash deploy/build-receptionist.sh` builds the image from [`compose/Containerfile.receptionist`](compose/Containerfile.receptionist) (context allowlist: `compose/Containerfile.receptionist.dockerignore`). Its pins (`receptionist.*`, and the shared `image.python_base`) are read through `lib/pins.py`. uv is the version `agent/pyproject.toml` requires, fetched by its pinned SHA-256. The script prints the value for `RECEPTIONIST_IMAGE`.

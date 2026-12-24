@@ -62,6 +62,26 @@ def _permissions(server: SocketServer) -> list[bool]:
     ]
 
 
+@pytest.fixture
+def from_arrival(server: SocketServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P-367/P-370: the limit covers the connect and the send too. One block of the loop longer
+    than these short limits, before the send, and the server never sees the request. So the real
+    limit starts once the request has arrived, and there is something to cancel."""
+    within = room_adapter._within
+
+    async def once_it_has_arrived(limit_s: float, call: Any) -> Any:
+        before = len(server.requests)
+        task = asyncio.ensure_future(call)
+        try:
+            await _until(lambda: len(server.requests) > before or task.done())
+        except asyncio.CancelledError:
+            task.cancel()  # cut off as the real limit's own call would be
+            raise
+        return await within(limit_s, task)
+
+    monkeypatch.setattr(room_adapter, "_within", once_it_has_arrived)
+
+
 def test_the_limits_are_the_specified_ones() -> None:
     assert (room_adapter.REVOKE_LIMIT_S, room_adapter.GRANT_LIMIT_S) == (2.0, 2.0)
     assert (room_adapter.GRANT_TRIES, room_adapter.REMOVE_LATE_TRIES) == (2, 3)
@@ -70,29 +90,16 @@ def test_the_limits_are_the_specified_ones() -> None:
     assert room_adapter.DELETE_TRIES == 3
 
 
-@pytest.mark.usefixtures("short_limits")
-async def test_a_stalled_revoke_is_cancelled_after_one_attempt(
-    server: SocketServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("short_limits", "from_arrival")
+async def test_a_stalled_revoke_is_cancelled_after_one_attempt(server: SocketServer) -> None:
     server.plan["UpdateParticipant"] = ["stall"]
-    within = room_adapter._within
-
-    async def once_it_has_arrived(limit_s: float, call: Any) -> Any:
-        # The limit covers the connect and the send too: one block of the loop longer than the
-        # 0.3 s of these tests, before the send, and the server never sees the request. The real
-        # limit starts here once it has arrived, so that there is something to cancel.
-        task = asyncio.ensure_future(call)
-        await _until(lambda: server.requests)
-        return await within(limit_s, task)
-
-    monkeypatch.setattr(room_adapter, "_within", once_it_has_arrived)
     ports = _ports(server)
     await _timed_out(ports.floor.set_permission(STAFF, permission_for("staff", publishing=False)))
     await _until(lambda: server.cancelled == ["UpdateParticipant"])  # cancelled, not left behind
     assert server.methods() == ["UpdateParticipant"]
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_stalled_grant_is_tried_twice_and_the_revoke_after_it_is_sent(
     server: SocketServer,
 ) -> None:
@@ -113,7 +120,7 @@ async def test_a_grant_that_fails_once_succeeds(server: SocketServer) -> None:
     assert _permissions(server) == [True, True]
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_no_second_grant_after_a_newer_step(server: SocketServer) -> None:
     server.plan["UpdateParticipant"] = ["stall"]
     ports = _ports(server)
@@ -150,7 +157,7 @@ async def test_a_late_answer_for_the_old_connection_is_not_remembered(
     assert len(server.requests) == 2
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_stalled_removal_is_tried_again_outside_the_caller(server: SocketServer) -> None:
     server.plan["RemoveParticipant"] = ["stall", "fail", "ok"]
     audits: list[str] = []
@@ -163,7 +170,7 @@ async def test_a_stalled_removal_is_tried_again_outside_the_caller(server: Socke
     assert "lk.remove_failed" not in audits
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_removal_that_keeps_failing_gets_three_more_tries(server: SocketServer) -> None:
     server.plan["RemoveParticipant"] = ["stall"]
     audits: list[str] = []
@@ -173,7 +180,7 @@ async def test_a_removal_that_keeps_failing_gets_three_more_tries(server: Socket
 
 
 @pytest.mark.parametrize("newer", ["admitted", "granted"])
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_no_late_removal_of_somebody_admitted_again(server: SocketServer, newer: str) -> None:
     server.plan["RemoveParticipant"] = ["stall"]
     ports = _ports(server)
@@ -191,7 +198,7 @@ async def test_no_late_removal_of_somebody_admitted_again(server: SocketServer, 
     assert server.methods().count("RemoveParticipant") == 2
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_stalled_metadata_is_cancelled_with_no_retry(server: SocketServer) -> None:
     server.plan["UpdateRoomMetadata"] = ["stall"]
     await _timed_out(_ports(server).write_metadata(b"{}"))
@@ -223,7 +230,7 @@ async def test_a_stalled_unpublish_is_given_up(server: SocketServer) -> None:
     assert audits == ["lk.unpublish_timeout"]
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_stalled_delete_gets_one_try_inline_and_two_more_after(
     server: SocketServer,
 ) -> None:
@@ -236,7 +243,7 @@ async def test_a_stalled_delete_gets_one_try_inline_and_two_more_after(
     assert server.methods() == ["DeleteRoom"] * 3
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_the_shutdown_cancels_the_tries_it_does_not_wait_for(server: SocketServer) -> None:
     server.plan["DeleteRoom"] = ["stall"]
     ports = _ports(server)
@@ -271,6 +278,7 @@ async def _staff_hold(
     return sup, ports
 
 
+@pytest.mark.usefixtures("from_arrival")
 async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -> None:
     """The resume with every LiveKit call stalled, with the real limits: two grants, then the
     revoke and the removal of the way out, then T54's removal. 10 s of limits."""
@@ -293,7 +301,7 @@ async def test_the_longest_row_under_the_lock_is_bounded(server: SocketServer) -
     await ports.settle_late_tries(0.1)
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_grant_that_fails_twice_on_resume_goes_back_to_the_ai_at_once(
     server: SocketServer,
 ) -> None:
@@ -310,7 +318,7 @@ async def test_a_grant_that_fails_twice_on_resume_goes_back_to_the_ai_at_once(
     await ports.settle_late_tries(0.1)
 
 
-@pytest.mark.usefixtures("short_limits")
+@pytest.mark.usefixtures("short_limits", "from_arrival")
 async def test_a_grant_that_fails_twice_during_admission_is_a_failed_admission(
     server: SocketServer,
 ) -> None:
@@ -329,3 +337,16 @@ async def test_a_grant_that_fails_twice_during_admission_is_a_failed_admission(
     assert "admission.released" in audits
     await sup.aclose()
     await ports.settle_late_tries(0.1)
+
+
+@pytest.mark.usefixtures("short_limits", "from_arrival")
+async def test_a_removal_asked_again_leaves_the_late_tries_running(server: SocketServer) -> None:
+    """P-364: the supervisor's repeated ask neither restarts nor cancels the late tries."""
+    server.plan["RemoveParticipant"] = ["stall", "fail", "fail"]
+    ports = _ports(server)
+    await _timed_out(ports.remove_participant(STAFF, 0))
+    late = ports.floor._late[STAFF]
+    server.plan["RemoveParticipant"] = ["ok"]
+    await ports.remove_again(STAFF, 0)
+    assert ports.floor._late[STAFF] is late and not late.cancelled()
+    await ports.settle_late_tries(1.0)

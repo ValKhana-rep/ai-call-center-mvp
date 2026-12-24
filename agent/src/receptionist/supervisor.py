@@ -73,6 +73,8 @@ AI_CLOSE_LIMIT_MS = 8_000
 ROOM_AWAY_LIMIT_MS = 60_000
 # The longest the shutdown waits for the step ahead of a noted room loss.
 ROOM_LOST_WAIT_S = 5.0
+# P-364: the pause before a failed removal of an unwanted person is asked for again.
+REMOVE_AGAIN_S = 1.0
 # The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
@@ -312,6 +314,8 @@ class CallSupervisor:
         self._owed_wanted: Callable[[], bool] = lambda: True
         # Identities whose failed grant was never undone for certain: it may still take effect.
         self._doubtful: set[str] = set()
+        self._ejecting: dict[str, asyncio.Task[None]] = {}
+        self._admissions: dict[str, int] = {}  # A01s per identity (see admission_mark)
         self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -684,6 +688,7 @@ class CallSupervisor:
         try:
             await self._ports.remove_participant(identity, self._ports.now_ms())
             confirmed = True
+            self._doubtful.discard(identity)
         except Exception as exc:
             logger.warning("ungranted staff not removed (%s)", type(exc).__name__)
             self._ports.audit("effect.failed")
@@ -700,22 +705,25 @@ class CallSupervisor:
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
             self._doubtful.add(identity)
+            self._keep_removing(identity)
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
         # later stamp would move the machine past a timer that fell due meanwhile, which is then
         # refused and dropped. It stays armed and runs right after this step.
         self._answered_out = identity if confirmed else None  # a second try would use up the
-        await self._dispatch(  # silence window of the row that follows
-            Event(
-                cc.EVENT_STAFF_DISCONNECTED,
-                at_ms=self._machine.ctx.now,
-                sid=sid,
-                reason=cc.REASON_CLIENT_INITIATED,
-                locked_out=True,
+        try:  # silence window of the row that follows
+            await self._dispatch(
+                Event(
+                    cc.EVENT_STAFF_DISCONNECTED,
+                    at_ms=self._machine.ctx.now,
+                    sid=sid,
+                    reason=cc.REASON_CLIENT_INITIATED,
+                    locked_out=True,
+                )
             )
-        )
-        self._answered_out = None
+        finally:  # whatever happened: no later removal of them is skipped
+            self._answered_out = None
         self._grant_open = False  # settled: the person is out, whatever the grant did
 
     async def _staff_shown_silent(self, but: str | None = None) -> bool:
@@ -723,15 +731,20 @@ class CallSupervisor:
         says nothing about a grant that may still take effect. A removal that is answered (not
         found counts) shows it; it is asked for again here. ``but`` is left alone."""
         shown = True
-        for identity in sorted(self._unshown - {but}):
+        marks = {identity: self.admission_mark(identity) for identity in self._unshown - {but}}
+        for identity, mark in sorted(marks.items()):
             try:
-                await self._ports.remove_participant(identity, self._ports.now_ms())
+                if mark == self.admission_mark(identity):  # not admitted since
+                    await self._ports.remove_participant(identity, self._ports.now_ms())
             except Exception as exc:
                 logger.warning("staff not shown silent (%s)", type(exc).__name__)
                 self._ports.audit("floor.staff_unshown")
                 shown = False
                 continue
-            self._shown_silent(identity)
+            if mark != self.admission_mark(identity):
+                shown = False  # admitted meanwhile: an old removal says nothing about them
+                continue
+            self._removed(identity)
         return shown
 
     def not_shown_silent(self, identity: str) -> None:
@@ -739,6 +752,7 @@ class CallSupervisor:
         be heard: no AI audio (release or recovery start) until a removal is answered."""
         if not self._closed:
             self._unshown.add(identity)
+            self._keep_removing(identity)
 
     def may_publish(self, identity: str) -> bool:
         """Whether the microphone of ``identity`` may be on: a mute can be undone at any moment."""
@@ -749,6 +763,43 @@ class CallSupervisor:
         if identity is not None:
             self._unshown.discard(identity)
             self._granted.discard(identity)
+            self._stop_removing(identity)
+
+    def _removed(self, identity: str) -> None:
+        """A removal was answered: silent, and no doubt left about a late grant."""
+        self._doubtful.discard(identity)
+        self._shown_silent(identity)
+
+    def admission_mark(self, identity: str) -> int:
+        """Changes with every A01 of ``identity``. Taken before a removal that is awaited outside
+        the lock: one that has changed since means the removal is about an older admission."""
+        return self._admissions.get(identity, 0)
+
+    def _keep_removing(self, identity: str) -> None:
+        """Ask for the removal of ``identity`` until it is answered, they have left, they are
+        admitted again or the call ends (P-364). Nothing is held or silenced for it."""
+        if identity not in self._ejecting and not self._closed:
+            mark = self.admission_mark(identity)
+            self._ejecting[identity] = self._spawn(self._remove_until_answered(identity, mark))
+
+    def _stop_removing(self, identity: str) -> None:
+        task = self._ejecting.pop(identity, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()  # a removal on its way is given up: it never runs a transition
+
+    async def _remove_until_answered(self, identity: str, mark: int) -> None:
+        while True:
+            await asyncio.sleep(REMOVE_AGAIN_S)
+            if self._closed or self._machine.ended or mark != self.admission_mark(identity):
+                return
+            remove = getattr(self._ports, "remove_again", self._ports.remove_participant)
+            try:
+                await remove(identity, self._ports.now_ms())
+            except Exception as exc:
+                logger.warning("unwanted participant not removed (%s)", type(exc).__name__)
+                continue
+            self._removed(identity)
+            return
 
     def gate_release(
         self, release: Callable[[], None], wanted: Callable[[], bool] = lambda: True
@@ -870,12 +921,13 @@ class CallSupervisor:
             self._grant_open = False
             if identity is not None:
                 self._unshown.discard(identity)  # admitted again
+                self._doubtful.discard(identity)
             self._call_hook(self._grant_confirmed)
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
             if identity is not None and identity != self._answered_out:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
-                self._shown_silent(identity)
+                self._removed(identity)
         elif head == "lk.remove_participants" and arg == "non_agent":
             # The flush removes the guest and any staff participant; the room stays (E01, E06).
             for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
@@ -887,7 +939,12 @@ class CallSupervisor:
                         logger.warning("participant not removed (%s)", type(exc).__name__)
                         self._ports.audit("effect.failed")
         elif head == "lk.delete_room":
-            await self._ports.delete_room()
+            if not self._lost:
+                await self._ports.delete_room()
+            else:  # the room is gone for us: the records do not wait for its deletion (B2)
+                deleting = asyncio.ensure_future(self._delete_unwaited())
+                self._closing.add(deleting)  # never cancelled, and referenced until done
+                deleting.add_done_callback(self._closing.discard)
         elif effect == cc.EFFECT_ABANDON_FINALIZATION:
             if self._finalizer is not None:
                 self._finalizer.cancel()
@@ -904,6 +961,13 @@ class CallSupervisor:
             self._done.set()
         else:
             await self._ports.effect(effect)
+
+    async def _delete_unwaited(self) -> None:
+        try:
+            await self._ports.delete_room()
+        except Exception as exc:  # tried again by the ports and by the shutdown
+            logger.warning("call effect failed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
 
     async def _verify_floor(self, role: str, check: int) -> None:
         ok = await self._floor.verify_silent(role, self._machine.settings.floor_verify_ms)
@@ -932,7 +996,8 @@ class CallSupervisor:
             if not await self._write_until_confirmed(effect, deadline):
                 logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])
                 self._ports.audit("finalization.write_lost")
-        await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+        # P-379: in its own task. Past the window the step also abandons the finalizer.
+        self._spawn(self.submit(self._event(cc.EVENT_FINALIZATION_DONE)))
 
     async def _settle_before_end(self, deadline: int) -> None:
         if self._before_finalize is None:
@@ -1307,14 +1372,19 @@ class CallSupervisor:
             )
         )
 
-    async def staff_token_request(self, identity: str) -> Transition | Refused | None:
+    async def staff_token_request(
+        self, identity: str, wanted: Callable[[], bool] = lambda: True
+    ) -> Transition | Refused | None:
         """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
         Only a request the state machine takes as A01 records the identity, for the current
         escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
         previous = self._admitted
-        result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
+        request = self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity)
+        result = await self.submit(request, when=wanted, recheck=True)
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            self._admissions[identity] = self.admission_mark(identity) + 1
+            self._stop_removing(identity)
             if identity in self._unshown:
                 # Admitted again: a release asked for before is void, and sends them no removal.
                 # The table holds the AI in the states that admit, and its rows release it.
@@ -1340,11 +1410,14 @@ class CallSupervisor:
         if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
+            mark = self.admission_mark(identity)
             try:
                 await self.unknown_participant(identity)
             except Exception:
-                if identity in self._doubtful:  # a late grant may have reached them
-                    self.not_shown_silent(identity)
+                if mark == self.admission_mark(identity):  # not admitted while it was tried
+                    self._keep_removing(identity)
+                    if identity in self._doubtful:  # a late grant may have reached them
+                        self.not_shown_silent(identity)
                 raise
             return
         # The first join of the admitted identity claims the escalation (T22, T32); after a claim
@@ -1421,7 +1494,10 @@ class CallSupervisor:
 
     async def unknown_participant(self, identity: str) -> None:
         self._ports.audit("participant.removed")
+        mark = self.admission_mark(identity)
         await self._ports.remove_participant(identity, self._ports.now_ms())
+        if mark == self.admission_mark(identity):
+            self._doubtful.discard(identity)
 
     async def capability(
         self, name: str, epoch: int, claims: str = "current"
@@ -1600,7 +1676,13 @@ class CallSupervisor:
     async def admit_staff(self, identity: str) -> bool:
         """Record the staff identity handoff.validate returned. True only when the machine took it
         as A01 (the admission of this escalation); the handoff runtime mints nothing otherwise."""
-        result = await self.staff_token_request(identity)
+        waiting = [True]  # P-378: the input outlives a caller who gives up, the admission does not
+        request = self._spawn(self.staff_token_request(identity, lambda: bool(waiting)))
+        try:
+            result = await asyncio.shield(request)  # a due timer's row is never cut off
+        except asyncio.CancelledError:
+            waiting.clear()
+            raise
         return isinstance(result, Transition) and result.row_id == "A01"
 
     async def aclose(self) -> None:

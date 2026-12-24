@@ -353,7 +353,9 @@ class GuestTokenEndpoint:
         enabled: bool = True,
         resolver: RealIpResolver | None = None,
         limiter: RateLimiter | None = None,
+        draining: Callable[[], bool] = lambda: False,
     ) -> None:
+        self._draining = draining  # read on the listener's thread
         self._settings = settings
         self.ledger = ledger
         self.store = store
@@ -431,6 +433,8 @@ class GuestTokenEndpoint:
             self._verify(admission)
             if not self._limiter.allow(key):
                 raise Reject(429, "rate_limited", retry_after=RETRY_AFTER_S)
+            if self._draining():  # no worker takes the job: refused before anything is reserved
+                raise Reject(503, "unavailable")
             block = self._context_block(history, dropped)
             reservation = await self._reserve_or_refuse(admission)
             return await self._mint_response(origin, reservation, block)
@@ -661,6 +665,7 @@ def build_guest_endpoint(
     handoff: HandoffSettings,
     *,
     clock: Callable[[], float] = time.time,
+    draining: Callable[[], bool] = lambda: False,
 ) -> GuestTokenEndpoint:
     """Open the ledger, reconcile it at worker start (RESERVED, DISPATCHED and ACTIVE rows become
     AMBIGUOUS), and make this the active endpoint. Called before the listener starts, so no request
@@ -682,6 +687,7 @@ def build_guest_endpoint(
         store=ContextStore(),
         minter=livekit_minter(handoff),
         clock=clock,
+        draining=draining,
     )
     activate(endpoint)
     return endpoint

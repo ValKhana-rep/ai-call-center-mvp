@@ -228,7 +228,9 @@ class RoomPresence:
             self._look()
         else:
             for identity, (gone, _) in list(self._held.items()):
-                self._wait(identity, gone, SETTLE_S)  # no timer while the worker is away
+                # No timer while the worker is away. Back and not yet subscribed, then lost
+                # again: they wait as somebody who was reported gone.
+                self._wait(identity, gone or identity in self._returning, SETTLE_S)
         self._emit("connection_state_changed", state)
 
     def _on_participant_connected(self, participant: Any) -> None:

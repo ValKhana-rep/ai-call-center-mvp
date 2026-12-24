@@ -93,14 +93,20 @@ class CallEventRecorder:
         self._queue.append(_Queued(event=event, params=params))
         return self._seq
 
-    async def flush(self) -> list[str]:
-        """Send every queued event in ``seq`` order. Returns the names given up on by this flush."""
+    async def flush(self, *, once: bool = False) -> list[str]:
+        """Send every queued event in ``seq`` order. Returns the names given up on by this flush.
+        ``once`` (the shutdown): one send per event, and the first one that is not confirmed stays
+        queued with all behind it."""
         given_up: list[str] = []
         if self._deadline is None:
             self._deadline = self._clock() + RETRY_WINDOW
         while self._queue:
-            item = self._queue.popleft()
-            if self._session_gone or not await self._deliver(item):
+            item = self._queue[0]  # removed only when its fate is known
+            sent = False if self._session_gone else await self._deliver(item, once)
+            if sent is None:
+                break
+            self._queue.popleft()
+            if not sent:
                 self.lost.append(item.event)
                 given_up.append(item.event)
                 logger.warning(
@@ -111,8 +117,9 @@ class CallEventRecorder:
     def _past_deadline(self) -> bool:
         return self._deadline is not None and self._clock() >= self._deadline
 
-    async def _deliver(self, item: _Queued) -> bool:
-        """Send one event until recorded (True), refused for good, or the window closes (False)."""
+    async def _deliver(self, item: _Queued, once: bool) -> bool | None:
+        """Send one event until recorded (True), refused for good, or the window closes (False).
+        None: with ``once``, the one send was not confirmed."""
         while True:
             if self._past_deadline():
                 return False  # the call's shared window is closed: the rest is given up unsent
@@ -130,4 +137,6 @@ class CallEventRecorder:
                 outcome.status in UNCERTAIN_STATUSES or outcome.retryable
             ):
                 return False  # a definitive refusal: retrying the same write cannot help
+            if once:
+                return None
             await self._sleep(self._retry_delay)

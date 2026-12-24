@@ -330,6 +330,15 @@ class LiveKitSupervisorPorts:
                 self.floor._late[identity] = asyncio.ensure_future(self._remove_late(request, step))
             raise
 
+    async def remove_again(self, identity: str, revoke_token_ts_ms: int) -> None:
+        """One more try beside whatever already runs for ``identity`` (P-364): it cancels no
+        late try and starts none."""
+        del revoke_token_ts_ms
+        request = RoomParticipantIdentity(
+            room=self._room_name, identity=identity, revoke_token_ts=int(time.time())
+        )
+        await self._remove_once(request)
+
     async def _remove_once(self, request: RoomParticipantIdentity) -> None:
         connection = self.floor.connection(request.identity)
         try:

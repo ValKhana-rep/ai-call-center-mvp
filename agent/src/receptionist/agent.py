@@ -1139,6 +1139,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript=transcript_writer,
         call_log=call_log,
         ports=ports,
+        escalations=escalations,
     )
     # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
     ctx.add_shutdown_callback(shutdown.__call__)
@@ -1240,6 +1241,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             may_complete=supervisor.may_complete,
             release_gate=supervisor.gate_release,
             on_unshown=supervisor.not_shown_silent,
+            admission_mark=supervisor.admission_mark,
             may_publish=supervisor.may_publish,
         )
         supervisor.watch_grants(
@@ -1302,7 +1304,9 @@ def check_handoff_port(env: Mapping[str, str]) -> None:
             )
     guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
-        endpoint = build_guest_endpoint(guest, settings) if guest is not None else None
+        endpoint = None
+        if guest is not None:
+            endpoint = build_guest_endpoint(guest, settings, draining=lambda: server.draining)
         start_worker_listener(settings, endpoint)
 
 

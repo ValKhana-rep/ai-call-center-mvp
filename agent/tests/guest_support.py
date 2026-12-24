@@ -128,6 +128,7 @@ def endpoint_for(
     enabled: bool = True,
     resolver: RealIpResolver | None = None,
     limiter: RateLimiter | None = None,
+    **extra: Any,
 ) -> GuestTokenEndpoint:
     return GuestTokenEndpoint(
         settings or make_settings(),
@@ -138,6 +139,7 @@ def endpoint_for(
         enabled=enabled,
         resolver=resolver,
         limiter=limiter or RateLimiter(clock=clock),
+        **extra,
     )
 
 

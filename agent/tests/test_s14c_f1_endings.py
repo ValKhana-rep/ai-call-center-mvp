@@ -525,8 +525,8 @@ def _fake_trigger(sup: _FakeSupervisor, shutdowns: list[str], window_ms: int) ->
     )
 
 
-def test_the_backstop_window_is_ten_seconds() -> None:
-    assert END_BACKSTOP_MS == 10_000
+def test_the_backstop_window_is_twenty_seconds() -> None:
+    assert END_BACKSTOP_MS == 20_000  # P-355
 
 
 async def test_a_submit_that_raises_shuts_the_job_down_when_the_call_has_not_ended() -> None:
