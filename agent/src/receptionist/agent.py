@@ -1139,6 +1139,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         transcript=transcript_writer,
         call_log=call_log,
         ports=ports,
+        escalations=escalations,
     )
     # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
     ctx.add_shutdown_callback(shutdown.__call__)

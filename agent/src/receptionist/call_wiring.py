@@ -221,6 +221,7 @@ class EscalationMap:
         # by settle_escalations, at the end of the call). None while the call is live: a reset
         # or mark is then retried until it is confirmed, so it never gives up before the window.
         self.until: float | None = None
+        self.one_try = False  # set by the shutdown: no client retry behind a write
 
     def record(self, ticket_id: str, n: int) -> EscalationEntry:
         entry = EscalationEntry(ticket_id=ticket_id, n=n)
@@ -1134,6 +1135,9 @@ def build_effects(
         # The T10 step has already incremented the epoch: this is the epoch the metadata carries.
         spawn_tracked(activations, activate(entry, supervisor.machine.ctx.epoch))
 
+    def one_try() -> dict[str, int]:
+        return {"max_attempts": 1} if escalations.one_try else {}
+
     async def call_live_clear(name: str) -> None:
         """Finalization: clear each activated escalation not yet cleared, with its ``-off`` key.
         Raises while an answer is unsettled, so the finalizer retries the same keys."""
@@ -1148,7 +1152,9 @@ def build_effects(
             params = {"ticket_id": entry.ticket_id, "live": False, "n": entry.n}
             key = f"live-{binding.call_key}-{entry.n}-off"
             try:
-                outcome = await trusted.call(CALL_LIVE_METHOD, params, idempotency_key=key)
+                outcome = await trusted.call(
+                    CALL_LIVE_METHOD, params, idempotency_key=key, **one_try()
+                )
             except Exception:
                 unsettled = True
                 continue
@@ -1298,6 +1304,7 @@ def build_effects(
             "call_notify.mark_unanswered",
             {"ticket_id": entry.ticket_id, "reason": reason, "n": entry.n},
             idempotency_key=f"unanswered-{binding.call_key}-{entry.n}",
+            **one_try(),
         )
         if outcome.status == "committed":
             entry.marked = True
@@ -1425,9 +1432,11 @@ class CallShutdown:
         transcript: Any,
         call_log: Any,
         ports: Any = None,
+        escalations: EscalationMap | None = None,
     ) -> None:
         self._supervisor = supervisor
         self._ports = ports
+        self._escalations = escalations
         self._transcript = transcript
         self._call_log = call_log
         self._silence = silence
@@ -1453,6 +1462,22 @@ class CallShutdown:
         async with asyncio.timeout(SHUTDOWN_WRITE_LIMIT_S):
             return await work
 
+    async def _escalation_writes(self) -> None:
+        """What the finalizer would have written about an escalation (it does not run past the
+        shutdown): the unanswered mark and the live-call clear, by the same handlers and so with
+        the same keys, one try each and at the same time. Each handler sends nothing when no
+        escalation needs it or its write is already confirmed."""
+        if self._ports is None or self._escalations is None:
+            return
+        self._escalations.one_try = True
+        self._escalations.until = None  # a cut-off finalizer's window is over
+        settle = settle_escalations(self._escalations, int(SHUTDOWN_WRITE_LIMIT_S * 1000))
+        await self._step("settle_marks", settle)
+        effects = ("frappe.mark_unanswered_if_pending", "frappe.call_live_clear")
+        await asyncio.gather(
+            *(self._step(e, self._bounded(self._ports.effect(e))) for e in effects)
+        )
+
     async def __call__(self) -> None:
         if self._ran:
             return
@@ -1476,6 +1501,7 @@ class CallShutdown:
             self._call_log.end_at_shutdown(disconnected=caller_left(self._supervisor)),
         )
         await self._step("flush", self._bounded(self._lifecycle.flush(once=True)))
+        await self._escalation_writes()
         # Last of the writes: afterwards the client refuses every one (session_ended).
         end = self._runtime.close(disconnected=caller_left(self._supervisor))
         await self._step("end_session", self._bounded(end))

@@ -32,6 +32,9 @@ STEPS = [
     "transcript",
     "call_log",
     "flush",
+    "settle_marks",  # R2b 2b-2: the writes about an escalation
+    "frappe.mark_unanswered_if_pending",
+    "frappe.call_live_clear",
     "end_session",
     "room",  # R2b: deleted when no step has done so, after every record is written
     "room_calls",  # R2b: the removals and the deletion still being tried outside the call's lock
