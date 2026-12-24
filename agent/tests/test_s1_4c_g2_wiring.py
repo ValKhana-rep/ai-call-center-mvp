@@ -845,3 +845,52 @@ async def test_one_tool_call_is_found_in_the_log(
     assert ("code=tool_error" if fails else "status=rejected code=policy_refused") in message
     assert "duration_ms=" in message
     no_canary("".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records), "log")
+
+
+# --- round 3 --------------------------------------------------------------------------------------
+
+
+async def test_another_callback_ticket_after_a_recovery_is_offered_nothing(wired: Wired) -> None:
+    """The collection belongs to the first ticket: an offer for a second one would save to it."""
+    await wired.callback_ticket()
+    wired.call.recovered()
+    second = await wired.tool("escalate", request_type="callback", summary="Another matter.")
+    assert cd.LINE_1 not in second["message"]
+    assert not wired.call.window.is_open
+
+
+async def test_more_words_under_an_id_heard_during_the_read_back_are_no_yes(wired: Wired) -> None:
+    await wired.held()
+    wired.transcribed("No,", "GI_over", final=False)  # said while the question is being read
+    wired.ai_says()
+    wired.transcribed("No, that is wrong", "GI_over")
+    assert (await wired.tool(CONFIRM))["reason"] == "same_turn"
+    assert wired.set_calls == []
+    wired.says_yes()  # a later turn has a new id
+    assert (await wired.tool(CONFIRM))["status"] == "saved"
+
+
+async def test_digits_are_masked_in_written_texts_until_a_value_is_proposed(wired: Wired) -> None:
+    await wired.callback_ticket()
+    wired.sent.clear()
+    await wired.tool(
+        "create_ticket", category="faq", issue=f"ring {NUMBER}", summary=f"Ring {NUMBER}."
+    )
+    await wired.tool(
+        "request_table",
+        outlet_code="the-cascade",
+        local_date="2026-12-30",
+        local_time="19:00",
+        party_size=2,
+        notes=f"mobile {NUMBER}",
+    )
+    bodies = [body for _, body, _ in wired.sent]
+    assert any("2026-12-30" in body for body in bodies)  # structured arguments stay whole
+    for body in bodies:
+        no_canary(body, "written before the proposal")
+
+
+async def test_without_an_open_window_written_digits_stay(wired: Wired) -> None:
+    wired.sent.clear()
+    await wired.tool("create_ticket", category="faq", issue="Order 12345", summary="Order 12345.")
+    assert any("Order 12345" in body for _, body, _ in wired.sent)

@@ -899,3 +899,30 @@ async def test_the_google_plugins_own_debug_logs_carry_no_value(
     logged = _everything(caplog.records)
     for value in CANARY:
         assert value not in logged, value
+
+
+# --- round 3 --------------------------------------------------------------------------------------
+
+
+async def test_line_1b_for_another_ticket_is_not_offered() -> None:
+    rig = Rig()
+    rig.call.committed(TICKET, unanswered=False)
+    rig.call.recovered()
+    escalations = EscalationMap()
+    escalations.record("HD-TKT-0002", 1).callback_saved = True
+    assert cc_mod.UnansweredOffer(rig.call, escalations).take() is None
+    assert not rig.call.window.is_open
+
+
+def test_the_rules_say_what_to_do_when_the_caller_asks_to_hear_them_again() -> None:
+    assert "hear the details again" in cc_mod.CALLBACK_INSTRUCTIONS
+
+
+@pytest.mark.parametrize("word", ["room", "mobile", "phone", "reception", "ask", "desk"])
+async def test_hotel_and_phone_words_are_no_part_of_a_name(word: str) -> None:
+    rig = Rig()
+    bound = rig.tools()
+    rig.call.committed(TICKET, unanswered=False)
+    await run(bound[cc_mod.PROPOSE_TOOL], name=f"Ilse {word.title()}")
+    said = f"the {word} for Ilse {word.title()}"
+    assert rig.call.mask(said) == f"the {word} for [redacted:code]"
