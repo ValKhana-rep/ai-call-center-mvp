@@ -6,9 +6,7 @@ docs/12 §3). The ``All`` role reads Public Events, so any portal guest could re
 that for a Website User (a user without Desk access, ``user_type`` ``Website User``), ``Guest`` included: no document
 read, also not of an Event they own or are a participant of, and an empty list. No portal page reads the native Event
 for a customer. A ``DocShare`` on an Event still reaches that one Event: the document read (Frappe applies shares past
-every ``has_permission`` hook) and lists built by the query engine, for example ``/api/v2/document/Event``
-(``frappe/database/query.py`` ORs the shared names past the query conditions). ``frappe.get_list``
-(``frappe/model/db_query.py``) adds shared rows only where user permissions or an if-owner rule apply.
+every ``has_permission`` hook) and lists (``frappe/database/query.py`` ORs the shared names past the query conditions).
 
 The hooks only deny (Frappe ANDs every ``has_permission`` and ``permission_query_conditions`` entry). Desk users,
 ``Administrator`` and System Manager keep their native rules.
