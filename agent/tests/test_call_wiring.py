@@ -404,11 +404,11 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
             steps.append("end_session")
 
     class Transcript:
-        async def store_at_shutdown(self, **_: Any) -> None:
+        async def store_at_shutdown(self) -> None:
             steps.append("transcript")
 
     class CallLog:
-        async def end_at_shutdown(self, *, disconnected: bool, **_: Any) -> None:
+        async def end_at_shutdown(self, *, disconnected: bool) -> None:
             steps.append("call_log")
 
     shutdown = CallShutdown(

@@ -11,7 +11,6 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Final
 
 from livekit.agents import llm
@@ -1452,7 +1451,6 @@ class CallShutdown:
         self._endpoint = endpoint
         self._ran = False
         self.closing = False
-        self._failed: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
 
     async def _step(self, label: str, work: Awaitable[Any]) -> None:
         try:
@@ -1463,27 +1461,6 @@ class CallShutdown:
     async def _bounded(self, work: Awaitable[Any]) -> Any:
         async with asyncio.timeout(SHUTDOWN_WRITE_LIMIT_S):
             return await work
-
-    async def _write(
-        self,
-        label: str,
-        first: Callable[[], Awaitable[Any]],
-        second: Callable[[], Awaitable[Any]] | None = None,
-    ) -> None:
-        """One write, bounded. One that raised, ran out of time or answered True is noted."""
-
-        async def attempt() -> None:
-            entry = (label, second or first)
-            self._failed.append(entry)
-            if await self._bounded(first()) is not True:
-                self._failed.remove(entry)
-
-        await self._step(label, attempt())
-
-    async def _end_session(self) -> None:
-        """Last of the writes: afterwards the client refuses every one (session_ended)."""
-        end = self._runtime.close(disconnected=caller_left(self._supervisor))
-        await self._step("end_session", self._bounded(end))
 
     async def _escalation_writes(self) -> None:
         """What the finalizer would have written about an escalation (it does not run past the
@@ -1497,7 +1474,9 @@ class CallShutdown:
         settle = settle_escalations(self._escalations, int(SHUTDOWN_WRITE_LIMIT_S * 1000))
         await self._step("settle_marks", settle)
         effects = ("frappe.mark_unanswered_if_pending", "frappe.call_live_clear")
-        await asyncio.gather(*(self._write(e, partial(self._ports.effect, e)) for e in effects))
+        await asyncio.gather(
+            *(self._step(e, self._bounded(self._ports.effect(e))) for e in effects)
+        )
 
     async def __call__(self) -> None:
         if self._ran:
@@ -1516,27 +1495,20 @@ class CallShutdown:
             "settle", self._usage_ledger.settle(self._binder, self._binding.reservation_id)
         )
         # S1-8w: one attempt at the transcript, only while pending and inside the retry window.
-        store = self._transcript.store_at_shutdown
-        await self._write("transcript", partial(store, again=True), store)
-        end_log = partial(
-            self._call_log.end_at_shutdown, disconnected=caller_left(self._supervisor)
+        await self._step("transcript", self._transcript.store_at_shutdown())
+        await self._step(
+            "call_log",
+            self._call_log.end_at_shutdown(disconnected=caller_left(self._supervisor)),
         )
-        await self._write("call_log", partial(end_log, again=True), end_log)
-        await self._write("flush", partial(self._lifecycle.flush, once=True))
+        await self._step("flush", self._bounded(self._lifecycle.flush(once=True)))
         await self._escalation_writes()
-        if not self._failed:
-            await self._end_session()
+        # Last of the writes: afterwards the client refuses every one (session_ended).
+        end = self._runtime.close(disconnected=caller_left(self._supervisor))
+        await self._step("end_session", self._bounded(end))
         # Nobody stays in the room, but only once every record is written: a deletion that
         # stalls holds up none of them. A no-op once a step has deleted it.
         if self._ports is not None:
             await self._step("room", self._ports.delete_room())
-        if self._failed:
-            # The second and last try, together so that a hung one holds up no other: every
-            # repeated write has the same key or sequence number as its first try.
-            await asyncio.gather(
-                *(self._step(f"{n}_again", self._bounded(work())) for n, work in self._failed)
-            )
-            await self._end_session()
         handoff = self._handoff()
         if handoff is not None:
             await self._step("handoff", handoff.aclose())
