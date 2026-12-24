@@ -1,19 +1,21 @@
-"""Records 16.64.0 behaviour for coordinator review; not a filter.
+"""ERPNext 16.64.0 adds the staff agent's ``Employee`` to a booking Event; the portal customer reads none of it (L-69).
 
 ERPNext 16.64.0 ``Appointment.get_event_participants`` adds an ``Employee`` participant for each assigned agent that has
-an Employee record. ``event_guard`` lets a portal customer read their booking's Event and its participant rows, so these
-tests write down what that customer now sees of the staff agent. A failure here means the exposure changed.
+an Employee record. ``event_guard`` gives a Website User no Event and no participant row, so the customer of the booking
+sees nothing of the staff agent: a document read is refused (403 ``PermissionError``) and a list is empty. Staff read the
+same routes as before, with both rows.
 
-The booking goes through the published AI booking tool. The customer is a Website User linked to the booking's Customer
-through a Contact (the L-21 setup). Every read is real HTTP with that user's API key.
+The first booking goes through the published AI booking tool; the second is made as the Desk makes it, by a staff user
+(the Event's ``owner``). The customer is a Website User linked to the booking's Customer through a Contact (the L-21
+setup). Every read is real HTTP with the reader's API key.
 
 Scope: the Desk ``savedocs`` cases live in ``test_erpnext_appointment_desk_save.py`` and call the savedocs handler
 in-process. They do not cover the HTTP request layer. This module's Desk read (``getdoc``) is HTTP, but no test here
 calls ``savedocs``.
 
-Recorded per participant row: the Employee row carries ``reference_doctype`` and ``reference_docname`` (the Employee ID)
-and no e-mail (no Contact is linked to the Employee). Both rows also carry the standard row fields (``owner`` and
-``modified_by`` name the user that wrote the row). The agent's user ID, e-mail and the Employee's name do not appear.
+Recorded per participant row, as staff see it: the Employee row carries ``reference_doctype`` and ``reference_docname``
+(the Employee ID) and no e-mail (no Contact is linked to the Employee). Both rows also carry the standard row fields
+(``owner`` and ``modified_by`` name the user that wrote the row).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from frappe.desk.doctype.notification_settings.notification_settings import crea
 
 from ai_call_center.tests.support import Principal, Response, http, unique
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
-from ai_call_center.tests.test_book03_capacity import set_pool
+from ai_call_center.tests.test_book03_capacity import insert_action, run_action, set_pool
 from ai_call_center.tests.test_sec02e_verification import SEED_CUSTOMER
 
 EVENT = "Event"
@@ -112,22 +114,120 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 		self.assertEqual(frappe.db.get_value("User", portal.user, "user_type"), "Website User")
 		return portal
 
-	def fetch(
-		self, portal: Principal, route: str, path: str, query: dict[str, str] | None = None
-	) -> Response:
-		headers = {"Accept": "application/json", **portal.auth, **self.residue.correlation("ep")}
-		response = http("GET", path, headers=headers, query=query)
-		self.assertEqual(response.status, 200, f"{route}: the customer's read is allowed: {response.body}")
-		text = frappe.as_json(response.body)
-		for label, secret in (
-			("agent user ID / e-mail", self.agent.user),
-			("Employee name", self.employee_name),
-			("Employee company_email", self.employee_email),
-		):
-			self.assertNotIn(secret, text, f"{route}: {label} must not appear anywhere in the response")
-		return response
+	def desk_booking(self) -> tuple[str, str, Principal]:
+		"""A booking a staff user makes through the native controller, as the Desk does: (Appointment, Event, staff)."""
+		staff = self.residue.user("ep-desk", ["Sales User"])
+		ok, name = run_action(insert_action(next(self.slots), "ep-desk"), user=staff.user)
+		self.assertTrue(ok, name)
+		frappe.db.rollback()
+		event = frappe.db.get_value("Appointment", name, "calendar_event")
+		self.assertTrue(event, "the Desk booking has a calendar Event")
+		self.addCleanup(self.drop_views, event)
+		return str(name), str(event), staff
 
-	def assert_rows(self, route: str, rows: list[dict[str, Any]], customer_email: str | None) -> None:
+	def get(self, reader: Principal, path: str, query: dict[str, str] | None = None) -> Response:
+		headers = {"Accept": "application/json", **reader.auth, **self.residue.correlation("ep")}
+		return http("GET", path, headers=headers, query=query)
+
+	@staticmethod
+	def event_routes(event: str) -> list[tuple[str, str, dict[str, str] | None, str]]:
+		"""The eight native read routes of one Event: (route, path, query, shape of the answer)."""
+		child_query = json.dumps(["name", {"event_participants": CHILD_FIELDS}])
+		by_name = json.dumps({"name": event})
+		return [
+			(
+				"desk getdoc",
+				"/api/method/frappe.desk.form.load.getdoc",
+				{"doctype": EVENT, "name": event},
+				"getdoc",
+			),
+			("v1 /api/resource/Event/<name>", f"/api/resource/Event/{event}", None, "data"),
+			("v2 /api/v2/document/Event/<name>", f"/api/v2/document/Event/{event}", None, "data"),
+			(
+				"frappe.client.get Event",
+				"/api/method/frappe.client.get",
+				{"doctype": EVENT, "name": event},
+				"message",
+			),
+			(
+				"frappe.client.get_list Event with event_participants",
+				"/api/method/frappe.client.get_list",
+				{"doctype": EVENT, "fields": child_query, "filters": by_name},
+				"message list",
+			),
+			(
+				"v1 list /api/resource/Event with event_participants",
+				"/api/resource/Event",
+				{"fields": child_query, "filters": by_name},
+				"data list",
+			),
+			(
+				"v2 list /api/v2/document/Event with event_participants",
+				"/api/v2/document/Event",
+				{"fields": child_query, "filters": by_name},
+				"data list",
+			),
+			(
+				"frappe.client.get_list Event Participants (child rows)",
+				"/api/method/frappe.client.get_list",
+				{
+					"doctype": PARTICIPANTS,
+					"parent": EVENT,
+					"filters": json.dumps({"parent": event, "parenttype": EVENT}),
+					"fields": json.dumps(["*"]),
+				},
+				"message rows",
+			),
+		]
+
+	def assert_customer_reads_nothing(self, portal: Principal, event: str) -> None:
+		for route, path, query, shape in self.event_routes(event):
+			with self.subTest(reader="portal customer", route=route):
+				response = self.get(portal, path, query)
+				body: Any = response.body
+				if shape in ("getdoc", "data", "message"):
+					self.assertEqual(response.status, 403, f"{route}: {body}")
+					self.assertEqual(body.get("exc_type"), "PermissionError", f"{route}: {body}")
+				else:
+					self.assertEqual(response.status, 200, f"{route}: {body}")
+					rows = body["data"] if shape == "data list" else response.message
+					self.assertEqual(rows, [], route)
+				text = frappe.as_json(body)
+				for label, secret in (
+					("agent user ID / e-mail", self.agent.user),
+					("Employee name", self.employee_name),
+					("Employee company_email", self.employee_email),
+					("Employee ID", self.employee),
+				):
+					self.assertNotIn(secret, text, f"{route}: {label} must not appear anywhere in the response")
+
+	def assert_staff_read(self, staff: Principal, event: str, customer: str) -> None:
+		customer_email = (
+			frappe.db.get_value(PARTICIPANTS, {"parent": event, "reference_doctype": "Customer"}, "email")
+			or None
+		)
+		for route, path, query, shape in self.event_routes(event):
+			with self.subTest(reader="staff", route=route):
+				response = self.get(staff, path, query)
+				self.assertEqual(response.status, 200, f"{route}: {response.body}")
+				body: Any = response.body
+				if shape == "getdoc":
+					rows = body["docs"][0]["event_participants"]
+				elif shape == "data":
+					rows = body["data"]["event_participants"]
+				elif shape == "message":
+					rows = response.message["event_participants"]
+				elif shape == "message rows":
+					rows = response.message
+				else:
+					found = body["data"] if shape == "data list" else response.message
+					self.assertEqual([row["name"] for row in found], [event], route)
+					rows = found[0]["event_participants"]
+				self.assert_rows(route, rows, customer, customer_email)
+
+	def assert_rows(
+		self, route: str, rows: list[dict[str, Any]], customer_name: str, customer_email: str | None
+	) -> None:
 		by_doctype = {row.get("reference_doctype"): row for row in rows}
 		self.assertEqual(len(rows), 2, f"{route}: event_participants has two rows: {rows}")
 		self.assertEqual(set(by_doctype), {"Customer", EMPLOYEE}, f"{route}: event_participants doctypes")
@@ -153,7 +253,7 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 		)
 		customer = by_doctype["Customer"]
 		self.assertEqual(
-			customer.get("reference_docname"), SEED_CUSTOMER, f"{route}: Customer row reference_docname"
+			customer.get("reference_docname"), customer_name, f"{route}: Customer row reference_docname"
 		)
 		self.assertEqual(customer.get("email") or None, customer_email, f"{route}: Customer row email")
 
@@ -199,71 +299,17 @@ class TestEmployeeEventParticipant(BookingToolsTestCase):
 		)
 
 	def test_what_the_portal_customer_sees_of_the_event_participants(self) -> None:
+		"""Nothing: not one of the eight routes gives the booking's customer the Event or a participant row."""
 		_name, event = self.ai_booking()
 		portal = self.portal_customer()
-		customer_email = (
-			frappe.db.get_value(PARTICIPANTS, {"parent": event, "reference_doctype": "Customer"}, "email")
-			or None
-		)
-		child_query = json.dumps(["name", {"event_participants": CHILD_FIELDS}])
-		by_name = json.dumps({"name": event})
+		self.assert_customer_reads_nothing(portal, event)
+		self.assert_staff_read(self.residue.user("ep-staff", ["Sales User"]), event, SEED_CUSTOMER)
 
-		route = "desk getdoc"
-		response = self.fetch(
-			portal,
-			route,
-			"/api/method/frappe.desk.form.load.getdoc",
-			{"doctype": EVENT, "name": event},
-		)
-		self.assert_rows(route, response.body["docs"][0]["event_participants"], customer_email)
-		self.assertNotIn(
-			f"{EMPLOYEE}::{self.employee}",
-			response.body.get("_link_titles") or {},
-			f"{route}: _link_titles has no title for the Employee",
-		)
-
-		route = "v1 /api/resource/Event/<name>"
-		response = self.fetch(portal, route, f"/api/resource/Event/{event}")
-		self.assert_rows(route, response.body["data"]["event_participants"], customer_email)
-
-		route = "v2 /api/v2/document/Event/<name>"
-		response = self.fetch(portal, route, f"/api/v2/document/Event/{event}")
-		self.assert_rows(route, response.body["data"]["event_participants"], customer_email)
-
-		route = "frappe.client.get Event"
-		response = self.fetch(
-			portal, route, "/api/method/frappe.client.get", {"doctype": EVENT, "name": event}
-		)
-		self.assert_rows(route, response.message["event_participants"], customer_email)
-
-		route = "frappe.client.get_list Event with event_participants"
-		response = self.fetch(
-			portal,
-			route,
-			"/api/method/frappe.client.get_list",
-			{"doctype": EVENT, "fields": child_query, "filters": by_name},
-		)
-		self.assertEqual([row["name"] for row in response.message], [event], route)
-		self.assert_rows(route, response.message[0]["event_participants"], customer_email)
-
-		for route, path in (
-			("v1 list /api/resource/Event with event_participants", "/api/resource/Event"),
-			("v2 list /api/v2/document/Event with event_participants", "/api/v2/document/Event"),
-		):
-			response = self.fetch(portal, route, path, {"fields": child_query, "filters": by_name})
-			self.assertEqual([row["name"] for row in response.body["data"]], [event], route)
-			self.assert_rows(route, response.body["data"][0]["event_participants"], customer_email)
-
-		route = "frappe.client.get_list Event Participants (child rows)"
-		response = self.fetch(
-			portal,
-			route,
-			"/api/method/frappe.client.get_list",
-			{
-				"doctype": PARTICIPANTS,
-				"parent": EVENT,
-				"filters": json.dumps({"parent": event, "parenttype": EVENT}),
-				"fields": json.dumps(["*"]),
-			},
-		)
-		self.assert_rows(route, response.message, customer_email)
+	def test_a_desk_made_booking_is_read_by_its_staff_owner_and_not_by_the_customer(self) -> None:
+		name, event, staff = self.desk_booking()
+		self.assertEqual(frappe.db.get_value(EVENT, event, "owner"), staff.user)
+		party = str(frappe.db.get_value("Appointment", name, "party"))
+		self.assertEqual(party, SEED_CUSTOMER)
+		portal = self.portal_customer()
+		self.assert_customer_reads_nothing(portal, event)
+		self.assert_staff_read(staff, event, party)

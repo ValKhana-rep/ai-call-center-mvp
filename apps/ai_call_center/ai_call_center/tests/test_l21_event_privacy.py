@@ -1,11 +1,12 @@
-"""L-21 Event privacy: a Website User reads only the Events they own or participate in (``event_guard``).
+"""L-21 / L-69 Event privacy: a Website User reads no ``Event`` at all (``event_guard``).
 
 ERPNext books every appointment as a Public ``Event`` whose only participant is the customer, and the ``All`` role
-reads Public Events, so a portal guest could read every booking Event natively. These tests pin the deny-by-default
-scope on the native read paths: ``frappe.has_permission`` (document level), ``Document.check_permission`` (what
-``frappe.get_doc`` callers hit) and ``frappe.get_list`` (the permission query conditions). A Desk user keeps the
-native rules. The matrix rows in ``tests/data/role_matrix.json`` (``guest_a`` on ``Event`` and ``Event Participants``)
-are evaluated by ``test_s3_4_role_matrix``.
+reads Public Events, so a portal guest could read every booking Event natively. These tests pin the deny on the
+native read paths: ``frappe.has_permission`` (document level), ``Document.check_permission`` (what
+``frappe.get_doc`` callers hit) and ``frappe.get_list`` (the permission query conditions), also for an Event the
+Website User owns or participates in. A Desk user keeps the native rules. The matrix rows in
+``tests/data/role_matrix.json`` (``guest_a`` on ``Event`` and ``Event Participants``) are evaluated by
+``test_s3_4_role_matrix``.
 
 The calendar method ``get_events`` and the Desk notification counter read Events outside the permission hooks, so
 they are pinned separately over real HTTP (``TestEventCalendarRoute``).
@@ -114,17 +115,18 @@ class TestEventPrivacy(FrappeTestCase):
 		with as_user(user):
 			return frappe.get_list("Event", filters={"name": ["in", names]}, pluck="name")
 
-	def test_owner_reads_their_event(self) -> None:
-		with as_user(self.guest_a):
-			self.assertTrue(frappe.has_permission("Event", "read", doc=self.owned, user=self.guest_a))
-			frappe.get_doc("Event", self.owned).check_permission("read")
-		self.assertEqual(self._listed(self.guest_a).count(self.owned), 1)
+	def _assert_denied(self, user: str, event: str) -> None:
+		with as_user(user):
+			self.assertFalse(frappe.has_permission("Event", "read", doc=event, user=user), event)
+			self.assertRaises(frappe.PermissionError, frappe.get_doc("Event", event).check_permission, "read")
 
-	def test_participant_reads_the_event(self) -> None:
-		with as_user(self.guest_a):
-			self.assertTrue(frappe.has_permission("Event", "read", doc=self.participated, user=self.guest_a))
-			frappe.get_doc("Event", self.participated).check_permission("read")
-		self.assertEqual(self._listed(self.guest_a).count(self.participated), 1)
+	def test_owner_is_denied_their_event(self) -> None:
+		self._assert_denied(self.guest_a, self.owned)
+		self.assertEqual(self._listed(self.guest_a), [])
+
+	def test_participant_is_denied_the_event(self) -> None:
+		self._assert_denied(self.guest_a, self.participated)
+		self.assertEqual(self._listed(self.guest_a), [])
 
 	def test_another_guest_is_denied_by_get_doc_has_permission_and_get_list(self) -> None:
 		for event in (self.owned, self.participated, self.stranger):
@@ -139,15 +141,23 @@ class TestEventPrivacy(FrappeTestCase):
 		self.assertEqual(self._listed(self.guest_a).count(self.stranger), 0)
 
 	def test_participant_rows_follow_their_event(self) -> None:
+		"""The guest may read neither Event, so neither row."""
 		row = frappe.db.get_value("Event Participants", {"parent": self.participated}, "name")
 		other_row = frappe.db.get_value("Event Participants", {"parent": self.stranger}, "name")
 		self.assertTrue(row and other_row)
 		with as_user(self.guest_a):
-			for name, expected in ((row, True), (other_row, False)):
+			for name in (row, other_row):
 				allowed = frappe.has_permission(
 					"Event Participants", "read", doc=name, parent_doctype="Event", user=self.guest_a
 				)
-				self.assertEqual(bool(allowed), expected, name)
+				self.assertFalse(allowed, name)
+			listed = frappe.get_list(
+				"Event Participants",
+				filters={"name": ["in", [row, other_row]]},
+				parent_doctype="Event",
+				pluck="name",
+			)
+		self.assertEqual(listed, [])
 
 	def test_desk_user_keeps_native_access(self) -> None:
 		with as_user(self.desk):
@@ -159,6 +169,8 @@ class TestEventPrivacy(FrappeTestCase):
 		self.assertEqual(event_guard.event_participant_query_conditions(user="Administrator"), "")
 		self.assertTrue(event_guard.event_has_permission(self.stranger, "read", user=self.desk))
 		self.assertTrue(event_guard.event_has_permission(self.stranger, "read", user="Administrator"))
+		# No document: the doctype-level check stays allowed; the list condition is what empties a list.
+		self.assertTrue(event_guard.event_has_permission(None, "read", user=self.guest_a))
 
 
 class TestEventCalendarRoute(FrappeTestCase):
