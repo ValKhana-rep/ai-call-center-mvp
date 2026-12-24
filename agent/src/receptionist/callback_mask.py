@@ -212,6 +212,35 @@ _WORDS: Final[dict[str, tuple[str, ...]]] = {
 _REPEATS: Final = ("double", "triple", "treble")
 
 
+# P-446, for the texts the model writes while no number is known. A date (with a time behind it) is
+# never part of a run. A run is 7 or more digits with spaces, dots, hyphens, brackets or a leading
+# plus, not joined to a letter (a booking reference) and not behind a currency sign. Two or three
+# groups of the same length (3 or 4), one space apart, are read as room numbers.
+_DATE: Final = re.compile(
+    r"(?<![\d+])(?:(?:19|20)\d\d-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])([-/.])(?:0?[1-9]|1[0-2])\1(?:19|20)\d\d)(?!\d)"
+    r"(?:[ T]\d{1,2}:\d\d(?::\d\d)?)?"
+)
+_PHONE_RUN: Final = re.compile(
+    r"(?<![A-Za-z0-9$\u00a3\u20ac])(?<![A-Za-z0-9]-)\+?\(?\d(?:[ .()\-]{0,3}\d){6,}"
+)
+_ROOMS: Final = re.compile(r"[1-9]\d\d(?: [1-9]\d\d){1,2}|[1-9]\d{3}(?: [1-9]\d{3}){1,2}")
+
+
+def hide_phone_runs(text: str) -> str:
+    """``text`` without its phone-like digit runs. Digits said as words stay."""
+
+    def hide(run: re.Match[str]) -> str:
+        return run[0] if _ROOMS.fullmatch(run[0]) else PLACEHOLDER.format(kind="number")
+
+    parts: list[str] = []
+    at = 0
+    for date in _DATE.finditer(text):
+        parts += [_PHONE_RUN.sub(hide, text[at : date.start()]), date[0]]
+        at = date.end()
+    return "".join([*parts, _PHONE_RUN.sub(hide, text[at:])])
+
+
 class MaskError(Exception):
     """The held values could not be masked. The message names no value."""
 
