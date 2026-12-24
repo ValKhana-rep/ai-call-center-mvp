@@ -1508,7 +1508,9 @@ test("worker call log watcher: tails synthetic log for committed calls.end_call_
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /worker_call_log_written/);
   assert.match(src, /call log written; safe to stop the worker/);
-  assert.match(src, /call log NOT seen; do not stop the worker yet/);
+  // The not-seen text moved to the pure builder in stoprules.mjs (P-315 a): run-call.mjs calls it, and the text stays there word for word.
+  assert.match(src, /callLogNotSeenMessage\(\{/);
+  assert.match(readFileSync(join(HARNESS, "lib", "stoprules.mjs"), "utf8"), /call log NOT seen; do not stop the worker yet/);
   assert.match(src, /if \(stopRule\)[\s\S]*call log wait skipped/);
 });
 
@@ -2115,4 +2117,72 @@ test("R2-1: the real session.end_session record (status ok) is the session end; 
   assert.equal(w.committed, false);
   w.record(realSessionEnd);
   assert.equal(w.committed, true);
+});
+
+// P-315 (a): the wait message names the record the watcher still misses. The builder is read through a dynamic import, so the rest of
+// this file still loads while the builder does not exist yet.
+test("call end: the not-seen message names the missing record, and names none when the wait ended early", async () => {
+  const stop = await import("../lib/stoprules.mjs");
+  assert.equal(typeof stop.callLogNotSeenMessage, "function", "the message builder is exported from stoprules.mjs");
+  const msg = (o) => stop.callLogNotSeenMessage(o);
+
+  const both = msg({ endedEarly: false, sawLogEnd: false, sawSessionEnd: false });
+  assert.match(both, /^call log NOT seen; do not stop the worker yet/);
+  assert.match(both, /calls\.end_call_log committed/);
+  assert.match(both, /session\.end_session ok/);
+
+  const logMissing = msg({ endedEarly: false, sawLogEnd: false, sawSessionEnd: true });
+  assert.match(logMissing, /^call log NOT seen; do not stop the worker yet/);
+  assert.match(logMissing, /calls\.end_call_log committed/);
+  assert.doesNotMatch(logMissing, /session\.end_session/, "the session end was seen, so it is not named");
+
+  const sessionMissing = msg({ endedEarly: false, sawLogEnd: true, sawSessionEnd: false });
+  assert.doesNotMatch(sessionMissing, /call log NOT seen|call log was not seen/, "the call log end was seen: the call log is not reported as missing");
+  assert.match(sessionMissing, /do not stop the worker yet/);
+  assert.match(sessionMissing, /session\.end_session ok/);
+  assert.doesNotMatch(sessionMissing, /calls\.end_call_log/);
+
+  // A wait ended by a stop rule or a log failure checked nothing it can name: no record is named, whatever the watcher holds.
+  for (const flags of [{ sawLogEnd: false, sawSessionEnd: false }, { sawLogEnd: true, sawSessionEnd: false }, { sawLogEnd: false, sawSessionEnd: true }]) {
+    const early = msg({ endedEarly: true, ...flags });
+    assert.match(early, /^call log NOT seen; do not stop the worker yet/);
+    assert.match(early, /ended early/);
+    assert.doesNotMatch(early, /missing:|calls\.end_call_log|session\.end_session/);
+  }
+});
+
+test("call end: the watcher reports which of its two records it has seen (read only, bound room only)", () => {
+  const w = createCallLogWatcher(() => {});
+  w.bindRoom("r1");
+  assert.equal(w.sawLogEnd, false);
+  assert.equal(w.sawSessionEnd, false);
+  w.record('{"ai_method": "calls.end_call_log", "status": "committed", "room": "r1"}');
+  assert.equal(w.sawLogEnd, true);
+  assert.equal(w.sawSessionEnd, false);
+  w.record('{"ai_method": "session.end_session", "status": "ok", "room": "other"}');
+  assert.equal(w.sawSessionEnd, false, "a record of another room is not counted");
+  w.record('{"ai_method": "session.end_session", "status": "ok", "room": "r1"}');
+  assert.equal(w.sawSessionEnd, true);
+  assert.equal(w.committed, true);
+});
+
+test("call end: run-call builds the not-seen message from the watcher flags and from whether the wait ended early", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /callLogWritten\s*\?\s*"call log written; safe to stop the worker"\s*:\s*callLogNotSeenMessage\(\{/);
+  assert.match(src, /endedEarly: Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\)/);
+  assert.match(src, /sawLogEnd: callLogWatcher\.sawLogEnd,\s*sawSessionEnd: callLogWatcher\.sawSessionEnd/);
+});
+
+// P-315 (b): the session end record is `ok`, never `committed`. These comments and docs said "committed" for both records.
+test("call end: comments and the record-check doc call the session end ok, not committed", () => {
+  const files = [
+    join(HARNESS, "test", "campaign.test.mjs"),
+    join(HARNESS, "lib", "stoprules.mjs"),
+    join(HARNESS, "RECORD-CHECKS-AND-CLEANUP.md"),
+  ];
+  for (const file of files) {
+    const text = readFileSync(file, "utf8");
+    assert.doesNotMatch(text, /BOTH committed records/, `${file}: the session end is ok, not committed`);
+    assert.doesNotMatch(text, /session\.end_session\) are committed/, `${file}: the session end is ok, not committed`);
+  }
 });
