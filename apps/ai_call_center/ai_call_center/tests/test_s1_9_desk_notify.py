@@ -28,7 +28,7 @@ import frappe
 from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.utils import add_to_date, now_datetime
 
-from ai_call_center import boundary, handoff, journal, nod_mcp, ticket_rules, ticket_setup
+from ai_call_center import boundary, handoff, journal, nod_mcp, sessions, ticket_rules, ticket_setup
 from ai_call_center.api import call_panel, calls
 from ai_call_center.tests.kb_tkt2_support import email_queue_count
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
@@ -376,6 +376,25 @@ class TestCustomerOnTheLine(DeskNotifyTestCase):
 			frappe.db.exists(
 				"AI Action Log", {"reason": calls.LIVE_STALE_REASON, "target_name": ticket}
 			)
+		)
+
+	def test_a_fresh_flag_of_an_ended_session_is_cleared_and_each_clear_is_logged(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		sessions.end_session(frappe.get_doc("AI Session", self.session_name(session)), outcome="escalated")
+		# Set again after the end, with the flag's own key: fresh, so only the ended session makes it stale.
+		frappe.db.set_value(
+			TICKET,
+			ticket,
+			{"acc_call_live": 1, "acc_call_live_since": now_datetime()},
+			update_modified=False,
+		)
+		frappe.db.commit()
+		self.assertTrue(frappe.db.get_value(TICKET, ticket, "acc_call_live_key"))
+		self.assertGreaterEqual(calls.clear_stale_live(), 1)
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
+		self.assertTrue(
+			frappe.db.exists("AI Action Log", {"reason": calls.LIVE_STALE_REASON, "target_name": ticket})
 		)
 
 	def test_a_fresh_flag_of_an_active_call_is_not_cleared(self) -> None:
