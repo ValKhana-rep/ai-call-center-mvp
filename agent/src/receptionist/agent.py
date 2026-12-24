@@ -1244,14 +1244,11 @@ async def receptionist_session(ctx: JobContext) -> None:
         call_log=call_log,
         ports=ports,
         escalations=escalations,
+        # S1-4c G2: nothing more is saved or said while the call is closed
+        before=lambda: callback.stop(End.CALL_END),
     )
-
     # The bound method: the SDK reads the callback's __code__, which the object itself lacks.
-    async def shut_down() -> None:
-        callback.stop(End.CALL_END)  # nothing more is saved or said while the call is closed
-        await shutdown()
-
-    ctx.add_shutdown_callback(shut_down)
+    ctx.add_shutdown_callback(shutdown.__call__)
     if not await runtime.start():
         logger.warning("ai session could not be started; session-bound tools are disabled")
     if runtime.state == "active":
