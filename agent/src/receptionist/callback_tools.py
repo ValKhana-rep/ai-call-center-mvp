@@ -84,6 +84,8 @@ CONFIRM_DESCRIPTION: Final = (
     "Save the name and number that were read back, after the caller said yes in a later turn. It "
     "takes no values. Use it only after propose_callback_details said both are held and the caller "
     "then agreed. After a saved result, use it only after the caller said yes to a team message. "
+    "A no, a doubt or a changed value is not a yes: then call propose_callback_details again, "
+    "or decline_callback_details. "
     "Never repeat a value in another tool, in a summary or in a ticket."
 )
 
@@ -101,7 +103,9 @@ def _refused(reason: str) -> str:
 # Words that describe the shape of a wrongly typed argument ({"kind": "guest"}), not a name.
 _STRUCTURE_WORDS: Final = frozenset(
     {"caller", "first", "guest", "kind", "last", "name", "none", "null", "number", "phone", "text"}
-    | {"false", "title", "true", "type", "unknown", "value"}
+    | {"false", "title", "true", "type", "unknown", "value", "same", "before", "again"}
+    | {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+    | {"double", "triple", "treble"}
 )
 
 
@@ -369,6 +373,13 @@ class CallbackTools:
         number_ok, checked_number = _as_number(number)
         # a value said is kept for the mask before the type check or any gate can refuse it
         self.collection.remember(name=checked_name, number=checked_number)
+        # text in the wrong field (a number as the name, a name as the number) is kept too
+        if isinstance(name, str):
+            for text in numbers_in(name):
+                self.collection.remember(number=text)
+        if isinstance(number, str):
+            for text in names_in(number):
+                self.collection.remember(name=text)
         if not name_ok:
             for text in names_in(name):
                 self.collection.remember(name=text)
@@ -420,15 +431,17 @@ class CallbackTools:
             return _out("held_both", instruction=READ_BACK_INSTRUCTION)
         return _out("number_held", instruction=NUMBER_HELD_INSTRUCTION)
 
-    async def confirm_callback_details(self) -> str:
+    async def confirm_callback_details(self, *, spent: float = 0.0) -> str:
+        """``spent`` is the time the caller has already waited for this call: it comes off the
+        time the save or the message may take."""
         if self.collection.result is cd.Result.SAVED:
-            return await self._message()
+            return await self._message(spent)
         if self._window_closed_before_result():
             return _refused("window_closed")
         reply = self.collection.confirm()
         if reply.refused is not None:
             return _refused(reply.refused)
-        return await self._save()
+        return await self._save(spent)
 
     # --- the save ---------------------------------------------------------------------------------
 
@@ -463,7 +476,7 @@ class CallbackTools:
         remaining = deadline - asyncio.get_running_loop().time()
         await self._sleep(min(self._backoff_s, max(0.0, remaining)))
 
-    async def _save(self) -> str:
+    async def _save(self, spent: float) -> str:
         self.collection.begin_send()
         body = self._make_body()
         key = self._save_key
@@ -474,7 +487,7 @@ class CallbackTools:
         if self.window is not None:
             self.window.mark_sent()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._budget_s
+        deadline = loop.time() + self._budget_s - spent
         reply = cd.Reply()
         sends = 0  # the sends of this save so far: an earlier one may have landed
         try:
@@ -525,7 +538,7 @@ class CallbackTools:
 
     # --- the one message --------------------------------------------------------------------------
 
-    async def _message(self) -> str:
+    async def _message(self, spent: float) -> str:
         reply = self.collection.confirm_message()
         if reply.refused is not None:
             return _refused(reply.refused)
@@ -536,7 +549,7 @@ class CallbackTools:
                 self.frappe,
                 self.ledger,
                 self.ticket_id,
-                budget_s=self._message_budget_s,
+                budget_s=self._message_budget_s - spent,
                 backoff_s=self._backoff_s,
                 sleep=self._sleep,
                 halted=lambda: self._halted,
