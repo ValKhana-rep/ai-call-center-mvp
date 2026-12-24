@@ -235,6 +235,14 @@ class LiveKitFloorPorts:
         down = down or presence.stands_in(self._room, identity)
         return down and sent is not None and not sent.can_publish
 
+    def microphone_gone(self, identity: str) -> bool:
+        """Absent, or with no microphone track at all."""
+        participant = presence.heard_in(self._room, identity)
+        return participant is None or not any(
+            pub.kind == rtc.TrackKind.KIND_AUDIO and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+            for pub in participant.track_publications.values()
+        )
+
     def ai_silent(self) -> bool:
         """True when the agent has no local audio publication left, or ``held_silent`` shows that
         the held AI is silent on the ones it has."""

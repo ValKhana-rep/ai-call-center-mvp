@@ -77,9 +77,11 @@ class FloorController:
         self,
         ports: FloorPorts,
         identity_for: Callable[[str], str | None],
+        may_publish: Callable[[str], bool] = lambda _identity: False,
     ) -> None:
         self._ports = ports
         self._identity_for = identity_for
+        self._may_publish = may_publish
 
     def _identity(self, role: str) -> str:
         identity = self._identity_for(role)
@@ -102,7 +104,11 @@ class FloorController:
     def silent(self, role: str) -> bool:
         if role == cc.FLOOR_AI:
             return self._ports.ai_silent()
-        return self._ports.staff_silent(self._identity(role))
+        identity = self._identity(role)
+        if self._may_publish(identity):  # a mute can be undone: muted is not silent
+            gone = getattr(self._ports, "microphone_gone", None)  # ports without it: no
+            return gone is not None and bool(gone(identity))
+        return self._ports.staff_silent(identity)
 
     async def verify_silent(self, role: str, timeout_ms: int) -> bool:
         """True once the role is silent; False when ``timeout_ms`` passes first. Polling only:

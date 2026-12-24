@@ -274,7 +274,7 @@ class CallSupervisor:
         self._admitted: tuple[int, str] | None = None
         self._hold_since: int | None = None
         self._machine = CallStateMachine(settings)
-        self._floor = FloorController(ports.floor, self._identity_for)
+        self._floor = FloorController(ports.floor, self._identity_for, self.may_publish)
         self._lock = asyncio.Lock()
         self._ai: AISession | None = None
         # S1-4c F2: started sessions the machine has not accepted yet. Each leaves this table
