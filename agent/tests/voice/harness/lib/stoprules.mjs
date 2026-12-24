@@ -245,8 +245,8 @@ export function createCallLogWatcher(onCommitted) {
   let committed = false;
   let boundRoom = null;
   let foreignCount = 0;
-  // Safe to stop only after BOTH committed records of the bound room: the call log end
-  // (calls.end_call_log) and the AI session end (session.end_session). Either order is accepted.
+  // Safe to stop only after BOTH records of the bound room: the committed call log end
+  // (calls.end_call_log) and the ok AI session end (session.end_session). Either order is accepted.
   let sawLogEnd = false;
   let sawSessionEnd = false;
   const accept = (line) => {
@@ -285,8 +285,25 @@ export function createCallLogWatcher(onCommitted) {
       return accept(line);
     },
     get committed() { return committed; },
+    // Read only: which of the bound room's two records have been accepted so far (P-315 a).
+    get sawLogEnd() { return sawLogEnd; },
+    get sawSessionEnd() { return sawSessionEnd; },
     get foreignCount() { return foreignCount; },
   };
+}
+
+// The message for a call-end wait that ended without both records (run-call.mjs prints it). It names only the records the watcher
+// has NOT seen, and only when the wait ran to its own timeout. A wait ended by a stop rule or a log failure checks nothing it can
+// name, so it names no record.
+export function callLogNotSeenMessage({ endedEarly = false, sawLogEnd = false, sawSessionEnd = false } = {}) {
+  if (endedEarly || (sawLogEnd && sawSessionEnd)) {
+    return "call log NOT seen; do not stop the worker yet (the wait ended early, at a stop rule or a log failure; which records are missing is not known)";
+  }
+  if (!sawLogEnd && !sawSessionEnd) {
+    return "call log NOT seen; do not stop the worker yet (missing: calls.end_call_log committed and session.end_session ok)";
+  }
+  if (!sawLogEnd) return "call log NOT seen; do not stop the worker yet (missing: calls.end_call_log committed)";
+  return "session end NOT seen; do not stop the worker yet (missing: session.end_session ok)";
 }
 
 // Fans out feed() and flush() across multiple line watchers on one createLogTail stream.

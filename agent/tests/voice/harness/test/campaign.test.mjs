@@ -416,7 +416,7 @@ const fakeDockerChild = () => {
 };
 // The dispatched room the commit record names (S2-7 Sol r12 finding 3): the call-log watcher accepts only this room.
 const TEST_ROOM = "acc-test-room";
-// The worker is safe to stop after BOTH committed records of the room: the call log end and the session end.
+// The worker is safe to stop after BOTH records of the room: the committed call log end and the ok session end.
 const COMMIT_LINE = [
   JSON.stringify({ ai_method: "calls.end_call_log", status: "committed", room: TEST_ROOM }),
   JSON.stringify({ ai_method: "session.end_session", status: "ok", room: TEST_ROOM }),
