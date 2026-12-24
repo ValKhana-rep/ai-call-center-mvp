@@ -33,7 +33,7 @@ import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
 import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
-  waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
+  waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText, callLogNotSeenMessage,
 } from "./lib/stoprules.mjs";
 import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, startTeardownNow, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
@@ -719,7 +719,13 @@ async function main(args) {
       } else {
         // The post-hangup wait is part of the reserved interval: it is bounded by the call deadline, never beyond it.
         callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) || Boolean(stopWatch && stopWatch.failure()) });
-        callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
+        callLogMsg = callLogWritten
+          ? "call log written; safe to stop the worker"
+          : callLogNotSeenMessage({
+            endedEarly: Boolean(stopRule) || Boolean(stopWatch && stopWatch.failure()),
+            sawLogEnd: callLogWatcher.sawLogEnd,
+            sawSessionEnd: callLogWatcher.sawSessionEnd,
+          });
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
       console.log(callLogMsg);

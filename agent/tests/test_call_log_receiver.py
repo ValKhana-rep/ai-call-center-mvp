@@ -1,6 +1,7 @@
 """S1-4c PR C review R2-P2: the call log's receiver across a real second handoff, and a diverged
 completion. The receiver is the staff user of the last committed handoff.complete, so it is the
-second staff member after a second transfer, and no one after a divergence."""
+second staff member after a second transfer, and after a diverged completion the staff user
+of the consumed grant."""
 
 from __future__ import annotations
 
