@@ -34,7 +34,8 @@ APP = APPS_ROOT / "ai_call_center"  # bind-mounted release (read-only)
 MODULE = APP / "ai_call_center" / "ai_call_center"
 SEED = APP / "ai_call_center" / "seed"
 
-SYNTHETIC_DOMAIN = "example.test"
+# Synthetic recipients only: the reserved example domains (RFC 2606 example.com, RFC 6761 example.test).
+SYNTHETIC_DOMAINS = ("example.com", "example.test")
 REQUIRED_DOCTYPES = ("AI Handoff Grant", "AI Event Delivery", "AI Automation Settings")
 REQUIRED_ROLES = ("AI Automation", "AI Operations Manager", "AI Team Supervisor")  # Nod role: int/p7b-nod-read
 REQUIRED_REPORTS = ("AI Team Queue",)  # Nod report: int/p7b-nod-read
@@ -67,6 +68,14 @@ CHECK_RT_SITE_UNKNOWN = "realtime: site socketio_port not checked (published HTT
 CHECK_RT_SITE_DEFAULT = "realtime: site socketio_port not needed (published HTTP port 80 or 443)"
 
 CHECKS = []
+
+
+def is_synthetic_address(address):
+    """True when the text after the last "@" is exactly a synthetic domain, in any case. A longer domain that
+    merely ends in one (example.com.evil.org, sub.example.com) is not synthetic, and neither is an address without
+    a local part or without "@"."""
+    local, sep, domain = str(address or "").rpartition("@")
+    return bool(sep and local and domain.lower() in SYNTHETIC_DOMAINS)
 
 
 def check(name, ok, detail=""):
@@ -236,9 +245,9 @@ def runtime_checks(state):
     )
 
     users = frappe.get_all("User", filters={"name": ["not in", ["Administrator", "Guest"]]}, pluck="name")
-    bad_users = [u for u in users if not u.endswith("@" + SYNTHETIC_DOMAIN)]
+    bad_users = [u for u in users if not is_synthetic_address(u)]
     contacts = frappe.get_all("Contact Email", pluck="email_id")
-    bad_contacts = [c for c in contacts if not (c or "").endswith("@" + SYNTHETIC_DOMAIN)]
+    bad_contacts = [c for c in contacts if not is_synthetic_address(c)]
     check("synthetic recipients only: user e-mails", not bad_users, f"non-synthetic={len(bad_users)} of {len(users)}")
     check(
         "synthetic recipients only: contact e-mails",
