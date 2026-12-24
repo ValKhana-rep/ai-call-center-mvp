@@ -887,7 +887,12 @@ class CallSupervisor:
                         logger.warning("participant not removed (%s)", type(exc).__name__)
                         self._ports.audit("effect.failed")
         elif head == "lk.delete_room":
-            await self._ports.delete_room()
+            if not self._lost:
+                await self._ports.delete_room()
+            else:  # the room is gone for us: the records do not wait for its deletion (B2)
+                deleting = asyncio.ensure_future(self._delete_unwaited())
+                self._closing.add(deleting)  # never cancelled, and referenced until done
+                deleting.add_done_callback(self._closing.discard)
         elif effect == cc.EFFECT_ABANDON_FINALIZATION:
             if self._finalizer is not None:
                 self._finalizer.cancel()
@@ -904,6 +909,13 @@ class CallSupervisor:
             self._done.set()
         else:
             await self._ports.effect(effect)
+
+    async def _delete_unwaited(self) -> None:
+        try:
+            await self._ports.delete_room()
+        except Exception as exc:  # tried again by the ports and by the shutdown
+            logger.warning("call effect failed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
 
     async def _verify_floor(self, role: str, check: int) -> None:
         ok = await self._floor.verify_silent(role, self._machine.settings.floor_verify_ms)
