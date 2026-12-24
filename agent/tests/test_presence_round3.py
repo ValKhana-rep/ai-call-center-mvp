@@ -49,10 +49,13 @@ async def _commit_across(sup: Any, ports: Any, timer: str) -> bool:
     return taken
 
 
+@pytest.mark.parametrize("admitting", [False, True], ids=["in_the_hold", "admitting"])
 @pytest.mark.parametrize(
     ("timer", "reason"), [("max_call", "max_duration"), ("guest_grace", "guest_lost")]
 )
-async def test_a_due_timer_is_not_dropped_by_a_queued_late_commit(timer: str, reason: str) -> None:
+async def test_a_due_timer_is_not_dropped_by_a_queued_late_commit(
+    timer: str, reason: str, admitting: bool
+) -> None:
     ports = _Wired()
     sup = _supervisor(ports, **({"max_call_ms": 60_000} if timer == "max_call" else {}))
     await _connected(sup, ports)
@@ -60,6 +63,8 @@ async def test_a_due_timer_is_not_dropped_by_a_queued_late_commit(timer: str, re
     await _at(sup, ports, 13, cc.EVENT_AI_LINE_DONE)
     if timer == "guest_grace":
         await _at(sup, ports, 14, cc.EVENT_GUEST_DISCONNECTED, sid="g1", reason="transient")
+    if admitting:  # the commit then goes through T43 first
+        await _at(sup, ports, 15, cc.EVENT_STAFF_CLAIMED, sid="s1", identity="staff-1")
     assert await _commit_across(sup, ports, timer)
     assert (sup.machine.state, sup.machine.ctx.end_reason) == ("ended", reason)
     assert ports.audits.count("call.ended") == 1 and "timer.dropped" not in ports.audits
@@ -112,6 +117,18 @@ async def test_a_staff_microphone_back_but_not_subscribed_is_not_silent(
     await until(lambda: call.sup.machine.ended, 5)
     assert "ai.session_start" not in call.log  # never the AI beside live staff
     await call.close()
+
+
+async def test_a_republished_microphone_in_a_healthy_room_waits_for_nothing() -> None:
+    """Only the return from a reconnect waits for the subscription; here it stays as on main."""
+    real = RealRoom()
+    real.join(STAFF, "s1")
+    presence = RoomPresence(real.room)
+    presence.on("track_unsubscribed", lambda *_: None)
+    real.unpublish(STAFF)
+    real.publish(STAFF)
+    (publication,) = presence.heard(STAFF).track_publications.values()
+    assert not publication.subscribed
 
 
 # --- D2: a staff button while the guest's unexplained leave waits -----------------------------
