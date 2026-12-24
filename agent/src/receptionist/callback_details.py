@@ -237,6 +237,24 @@ def digits_of(text: str) -> str:
     return "".join(out)
 
 
+_UK_NUMBER: Final = re.compile(r"(?:\+|00)?440?([0-9]{9,10})")
+
+
+def _one_form(number: str) -> str:
+    """A UK number in one form (0...), so that its two forms compare equal, as the mask treats
+    them."""
+    found = _UK_NUMBER.fullmatch(number)
+    return "0" + found.group(1) if found else number
+
+
+def _says_a_number(value: object) -> bool:
+    """Number text without a digit ("same number") is no number. Spoken digit words count only
+    from the length of a number, so "the same one" is none either."""
+    if not isinstance(value, str):
+        return value is not None
+    return any(c.isdigit() for c in value) or len(digits_of(value)) >= MIN_REFUSED_DIGITS
+
+
 class CallbackCollection:
     """One per call. The values are held only as :class:`Secret`; they are not carried into a new
     AI session (:meth:`recovered` clears them). Counts are per call."""
@@ -363,16 +381,16 @@ class CallbackCollection:
 
     def _differs(self, name: object, number: object) -> bool:
         """True when a value given is not the one held. A value of a wrong type or shape differs."""
-        for value, held, check in (
-            (name, self._name, check_name),
-            (number, self._number, check_number),
-        ):
-            if not _is_given(value):
-                continue
-            checked = check(value)
+        if _is_given(name):
+            checked = check_name(name)
+            held = self._name
             if checked is None or held is None or checked.casefold() != held.reveal().casefold():
                 return True
-        return False
+        if not _says_a_number(number):
+            return False
+        checked = check_number(number)
+        held = self._number
+        return checked is None or held is None or _one_form(checked) != _one_form(held.reveal())
 
     def note_correction(self, name: object, number: object) -> None:
         """While the save is on its way, a different value is a correction; the same values again
@@ -459,6 +477,8 @@ class CallbackCollection:
         """Line 9 only for a value that differs from the saved one; an unusable name is not one. The
         saved values again give the saved answer: with line 5 only in the session that saved them,
         when there was no stop and no correction."""
+        if not _says_a_number(number):
+            number = None
         named = _is_given(name) and check_name(name) is not None
         if (named and self._differs(name, None)) or self._differs(None, number):
             return self._after_save()

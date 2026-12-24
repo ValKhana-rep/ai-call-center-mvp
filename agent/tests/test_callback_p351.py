@@ -50,7 +50,8 @@ async def test_a_split_number_of_the_wrong_type_is_masked(number: Any) -> None:
 async def test_a_spelled_name_in_a_list_is_one_name_and_single_letters_stay() -> None:
     tools = make(CallbackSite())
     await offered(tools)
-    await tools.propose_callback_details(["I", "l", "s", "e"], None)
+    spelled: Any = ["I", "l", "s", "e"]
+    await tools.propose_callback_details(spelled, None)
     assert masked(tools, "I think Ilse is here") == f"I think {PLACE} is here"
     assert masked(tools, "I said so") == "I said so"
 
@@ -58,7 +59,8 @@ async def test_a_spelled_name_in_a_list_is_one_name_and_single_letters_stay() ->
 async def test_structure_words_of_an_object_are_not_masked() -> None:
     tools = make(CallbackSite())
     await offered(tools)
-    await tools.propose_callback_details({"kind": "guest", "name": "Ilse Varga"}, None)
+    wrong: Any = {"kind": "guest", "name": "Ilse Varga"}
+    await tools.propose_callback_details(wrong, None)
     text = "the guest of this kind is Varga"
     assert masked(tools, text) == f"the guest of this kind is {PLACE}"
 
@@ -107,6 +109,7 @@ async def test_a_spoken_number_is_still_a_correction() -> None:
 async def test_number_text_without_a_digit_during_the_save_is_not_a_correction() -> None:
     tools = make(CallbackSite())
     await confirmed(tools)
+    tools.collection.confirm()
     tools.collection.begin_send()
     tools.collection.note_correction(None, "same number")
     assert tools.collection.sent(cd.COMMITTED).line == cd.LINE_5

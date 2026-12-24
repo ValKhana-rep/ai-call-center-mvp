@@ -24,10 +24,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Final
 
 from receptionist import callback_details as cd
+from receptionist.callback_mask import COMMON_PART_WORDS
 from receptionist.callback_message import MESSAGE_BUDGET_S as MESSAGE_BUDGET_S
 from receptionist.callback_message import MESSAGE_TEXT as MESSAGE_TEXT
 from receptionist.callback_message import send_message
@@ -96,21 +98,62 @@ def _refused(reason: str) -> str:
     return _out("refused", reason=reason)
 
 
-def _spoken(value: object) -> list[str]:
-    """What an argument of the wrong type carries, for the mask only. A whole number of seven or
-    more digits is kept as it is and with a leading 0 (an integer has lost its zero)."""
+# Words that describe the shape of a wrongly typed argument ({"kind": "guest"}), not a name.
+_STRUCTURE_WORDS: Final = frozenset(
+    {"caller", "first", "guest", "kind", "last", "name", "none", "null", "number", "phone", "text"}
+    | {"false", "title", "true", "type", "unknown", "value"}
+)
+
+
+def _pieces(value: object) -> list[tuple[str, bool]]:
+    """The texts inside an argument of the wrong type, in order; True marks a whole number."""
     if isinstance(value, str):
-        return [value]
+        return [(value, False)]
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     if isinstance(value, int) and not isinstance(value, bool):
-        digits = str(abs(value))
-        return [digits, "0" + digits] if len(digits) >= cd.MIN_REFUSED_DIGITS else []
+        return [(str(abs(value)), True)]
     if isinstance(value, dict):
         value = list(value.values())
     if isinstance(value, list | tuple):
-        return [text for item in value for text in _spoken(item)]
+        return [piece for item in value for piece in _pieces(item)]
     return []
+
+
+def _numbers_in(value: object) -> list[str]:
+    """What an argument of the wrong type carries as a number, for the mask only: each piece, and
+    all pieces joined (a number can be split into a list). A whole number of seven or more digits
+    is kept as it is and with a leading 0 (an integer has lost its zero)."""
+    pieces = _pieces(value)
+    found = [text for text, whole in pieces if not whole]
+    wholes = [text for text, whole in pieces if whole and len(text) >= cd.MIN_REFUSED_DIGITS]
+    joined = cd.digits_of(" ".join(text for text, _ in pieces))
+    if len(pieces) > 1 and len(joined) >= cd.MIN_REFUSED_DIGITS:
+        found.append(joined)
+        if any(whole for _, whole in pieces):
+            wholes.append(joined)
+    return found + [form for digits in wholes for form in (digits, "0" + digits)]
+
+
+def _is_name_like(text: str) -> bool:
+    """A word of three letters or more that is not a common or structure word."""
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    skipped = COMMON_PART_WORDS | _STRUCTURE_WORDS
+    return any(len(word) >= 3 and word not in skipped for word in words)
+
+
+def _names_in(value: object) -> list[str]:
+    """What an argument of the wrong type carries as a name, for the mask only. Single letters in a
+    row are one spelled name; a single letter or a common word on its own is never masked."""
+    found: list[str] = []
+    letters = ""
+    for text, _ in [*_pieces(value), ("", False)]:
+        if len(text.strip()) == 1 and text.strip().isalpha():
+            letters += text.strip()
+            continue
+        found.extend(name for name in (letters, text) if _is_name_like(name))
+        letters = ""
+    return found
 
 
 def _as_name(value: object) -> tuple[bool, str | None]:
@@ -327,10 +370,12 @@ class CallbackTools:
         # a value said is kept for the mask before the type check or any gate can refuse it
         self.collection.remember(name=checked_name, number=checked_number)
         if not name_ok:
-            for text in _spoken(name):
-                self.collection.remember(name=text, number=text)
+            for text in _names_in(name):
+                self.collection.remember(name=text)
+            for text in _numbers_in(name):
+                self.collection.remember(number=text)
         if not number_ok:
-            for text in _spoken(number):
+            for text in _numbers_in(number):
                 self.collection.remember(number=text)
         if not (name_ok and number_ok):
             wrong = [which for which, ok in (("name", name_ok), ("number", number_ok)) if not ok]
