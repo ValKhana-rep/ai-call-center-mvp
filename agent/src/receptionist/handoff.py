@@ -1049,7 +1049,9 @@ class HandoffRuntime:
                 return  # the AI stays held: nothing is told to the model
             if capped:
                 await self._give_up(admission)
-        self._tell(verdict)
+        # P-365: a refusal of an admission that a newer one has followed meanwhile is not told.
+        if verdict != "refused" or self._admission is None:
+            self._tell(verdict)
 
     async def _attempt_completion(self, admission: Admission) -> str:
         key = completion_key(admission.grant_id)
@@ -1138,7 +1140,7 @@ class HandoffRuntime:
     def _tell(self, verdict: str) -> None:
         """The status to the model, once the AI can speak: while it is held the note waits (the
         caller-side guard would drop it)."""
-        self._note = STATUS_INSTRUCTIONS.get(verdict)
+        self._note = STATUS_INSTRUCTIONS.get(verdict, self._note)  # "stale" has no text
         if not self._ai_held:
             self._tell_note()
 
