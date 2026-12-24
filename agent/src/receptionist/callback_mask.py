@@ -212,13 +212,13 @@ _WORDS: Final[dict[str, tuple[str, ...]]] = {
 _REPEATS: Final = ("double", "triple", "treble")
 
 
-# P-446, for the texts the model writes while no number is known. A date (with a time behind it) is
+# P-446, for the texts the model writes while the window is open. A date (with a time behind it) is
 # never part of a run. A run is 7 or more digits with spaces, dots, hyphens, brackets or a leading
 # plus, not joined to a letter (a booking reference) and not behind a currency sign. Two or three
 # groups of the same length (3 or 4), one space apart, are read as room numbers.
 _DATE: Final = re.compile(
-    r"(?<![\d+])(?:(?:19|20)\d\d-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])"
-    r"|(?:0?[1-9]|[12]\d|3[01])([-/.])(?:0?[1-9]|1[0-2])\1(?:19|20)\d\d)(?!\d)"
+    r"(?<![\d+])(?:(?:19|20)\d\d([-.])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])([-/.])(?:0?[1-9]|1[0-2])\2(?:19|20)\d\d)(?!\d)"
     r"(?:[ T]\d{1,2}:\d\d(?::\d\d)?)?"
 )
 _PHONE_RUN: Final = re.compile(
