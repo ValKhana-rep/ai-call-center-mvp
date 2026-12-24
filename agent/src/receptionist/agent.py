@@ -943,6 +943,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     binding = admit_call(ctx.room.name, await call_binder.bind(ctx.room.name, ctx.job.metadata))
     if binding is None:
         logger.error("job refused: no guest reservation")
+        ctx.shutdown(reason="job refused")
         return
     settings = load_settings()
     # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
