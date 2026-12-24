@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -31,16 +31,28 @@ async def _until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
 
 
 _HELD: list[FakeStart] = []
+_ENTRIES: list[asyncio.Task[None]] = []
 
 
 @pytest.fixture(autouse=True)
-def _release_held_starts() -> Iterator[None]:
-    """A stubborn start that ignores its cancel is released when its test ends, so that no loop
-    teardown waits for it."""
+async def _settle_when_the_test_ends() -> AsyncIterator[None]:
+    """When a test ends, its entry task is cancelled and a stubborn start is released, both bounded,
+    so that a failing test cannot leave the loop waiting on them."""
     yield
+    for task in _ENTRIES:
+        task.cancel()
     for start in _HELD:
         start.release.set()
+    if _ENTRIES:
+        await asyncio.wait(_ENTRIES, timeout=5)
+    _ENTRIES.clear()
     _HELD.clear()
+
+
+def _begin(call: Entry) -> asyncio.Task[None]:
+    task = call.start()
+    _ENTRIES.append(task)
+    return task
 
 
 class FakeStart:
@@ -124,7 +136,7 @@ async def test_a_first_start_that_does_not_come_back_ends_as_one_that_raises(
 ) -> None:
     FakeStart(monkeypatch, how)
     call = Entry(monkeypatch, "none", present=present)
-    task = call.start()
+    task = _begin(call)
     await call.finished(task)
     await _shut_down(call)
     _ended_once(call, *_expected_end(present))
@@ -143,7 +155,7 @@ async def test_a_start_that_ignores_its_cancel_is_silent_and_charged_at_the_limi
     charged = _count_charges_at_settlement(monkeypatch, call)
     loop = asyncio.get_running_loop()
     began = loop.time()
-    task = call.start()
+    task = _begin(call)
     await _until(lambda: bool(call.ends))
     # the limit, then the cleanup's own limit: the call ends within both
     assert loop.time() - began < LIMIT_S + CLEANUP_S + 1.0
@@ -166,7 +178,7 @@ async def test_a_start_that_returns_after_its_limit_is_closed_and_never_adopted(
     call = Entry(monkeypatch, "none", present=False)
     charged = _count_charges_at_settlement(monkeypatch, call)
     cleanups_before = set(model_session._cleanups)
-    task = call.start()
+    task = _begin(call)
     await _until(lambda: bool(call.ends))
     assert call.sup.ai_session is None and call.channels == []
     if when == "before":
@@ -192,7 +204,7 @@ async def test_a_start_that_is_just_in_time_is_adopted_and_charges_nothing(
 ) -> None:
     start = FakeStart(monkeypatch, "quick")
     call = Entry(monkeypatch, "none", present=False)
-    task = call.start()
+    task = _begin(call)
     await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None)
     assert call.ends == [] and call.guard._unfinished == []
     assert call.sup.ai_session.session is start.sessions[0]
@@ -208,7 +220,7 @@ async def test_a_job_cancelled_during_the_first_start_is_cleaned_missing_and_cha
     start = FakeStart(monkeypatch, "hangs")
     call = Entry(monkeypatch, "none", present=False)
     charged = _count_charges_at_settlement(monkeypatch, call)
-    task = call.start()
+    task = _begin(call)
     await asyncio.wait_for(start.entered.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
