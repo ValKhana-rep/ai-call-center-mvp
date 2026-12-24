@@ -64,6 +64,12 @@ class FakeStart:
                 await self.release.wait()
 
 
+async def _shut_down(call: Entry) -> None:
+    """The job's shutdown, bounded: a start that is never given up must fail a test, not hang it."""
+    async with asyncio.timeout(10):
+        await call.shut_down()
+
+
 def _record_factories(monkeypatch: pytest.MonkeyPatch) -> list[ModelSessionFactory]:
     made: list[ModelSessionFactory] = []
 
@@ -106,7 +112,7 @@ async def test_a_first_start_that_does_not_come_back_ends_as_one_that_raises(
     call = Entry(monkeypatch, "none", present=present)
     task = call.start()
     await call.finished(task)
-    await call.shut_down()
+    await _shut_down(call)
     _ended_once(call, *_expected_end(present))
     if present:
         assert GUEST in call.removed() and call.effects.count("frappe.call_log_end") == 1
@@ -130,7 +136,7 @@ async def test_a_start_that_ignores_its_cancel_is_silent_and_charged_at_the_limi
     (failed,) = start.sessions
     assert failed.input.audio_enabled is False and failed.output.audio_enabled is False
     await call.finished(task)
-    await call.shut_down()
+    await _shut_down(call)
     _ended_once(call, *_expected_end(present))
     assert charged == [1]  # charged once, and before the call settled
     assert len(call.guard._unfinished) == 1
@@ -153,10 +159,10 @@ async def test_a_start_that_returns_after_its_limit_is_closed_and_never_adopted(
         start.release.set()
         await _until(lambda: not model_session._cleanups - cleanups_before)
         await call.finished(task)
-        await call.shut_down()
+        await _shut_down(call)
     else:
         await call.finished(task)
-        await call.shut_down()
+        await _shut_down(call)
         start.release.set()
         await _until(lambda: not model_session._cleanups - cleanups_before)
     _ended_once(call, "T03", "ai_unavailable")
@@ -176,7 +182,7 @@ async def test_a_start_that_is_just_in_time_is_adopted_and_charges_nothing(
     await _until(lambda: hasattr(call, "sup") and call.sup.ai_session is not None)
     assert call.ends == [] and call.guard._unfinished == []
     assert call.sup.ai_session.session is start.sessions[0]
-    await call.shut_down()
+    await _shut_down(call)
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
@@ -193,7 +199,7 @@ async def test_a_job_cancelled_during_the_first_start_is_cleaned_missing_and_cha
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await call.shut_down()
+    await _shut_down(call)
     (failed,) = start.sessions
     assert start.cancelled  # the start itself was cancelled, not only reported
     assert failed.input.audio_enabled is False and failed.output.audio_enabled is False
