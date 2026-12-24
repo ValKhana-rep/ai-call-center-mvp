@@ -9,18 +9,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
-from livekit.agents import Agent, AgentSession, llm
+from google.genai import types
+from livekit import rtc
+from livekit.agents import Agent, AgentSession, llm, utils
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm import utils as llm_utils
+from livekit.plugins.google.realtime import realtime_api
 
 from receptionist import callback_call as cc_mod
 from receptionist import callback_details as cd
+from receptionist import callback_tools as ct
 from receptionist import say_lines
 from receptionist import tools as receptionist_tools
 from receptionist.call_wiring import EscalationMap
@@ -38,7 +44,9 @@ from tests.callback_server_fake import (
     receptionist_credential,
     trusted_credential,
 )
+from tests.fake_io import FakeAudioOutput
 from tests.fake_llm import FakeLLM, FakeLLMResponse
+from tests.fake_realtime import FakeRealtimeModel, fake_capabilities
 from tests.test_callback_window import FakeClock
 
 TICKET = "HD-TKT-0001"
@@ -61,6 +69,7 @@ class Rig:
         )
         self.said: list[str] = []
         self.session: object = object()
+        self.items = 0
         self.call = cc_mod.CallbackCall(
             trusted=self.trusted,
             frappe=self.frappe,
@@ -78,8 +87,10 @@ class Rig:
         self.call.agent_state("listening", "speaking")
         self.call.agent_state("speaking", "listening")
 
-    def caller(self) -> None:
+    def caller(self, text: str = "yes") -> None:
         self.call.user_state("listening", "speaking")
+        self.items += 1
+        self.call.transcribed(f"GI_{self.items}", text)
         self.call.user_state("speaking", "listening")
 
 
@@ -176,15 +187,17 @@ async def test_the_real_gemini_order_the_replys_own_start_is_not_the_yes() -> No
     assert rig.site.attempts == []
 
 
-async def test_a_start_after_the_spoken_question_confirms_before_any_transcript() -> None:
+async def test_a_start_after_the_spoken_question_is_no_yes_without_a_transcription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cc_mod, "EVIDENCE_WAIT_S", 0.05, raising=False)
     rig = Rig()
     bound = await held(rig)
-    rig.call.user_state("listening", "speaking")
     rig.spoken()
-    rig.call.user_state("speaking", "listening")
-    rig.call.user_state("listening", "speaking")  # the reply to the yes begins
-    assert (await run(bound[cc_mod.CONFIRM_TOOL]))["status"] == "saved"
-    assert len(rig.site.attempts) == 1
+    rig.call.user_state("listening", "speaking")  # the reply that carries the confirm call
+    reply = await run(bound[cc_mod.CONFIRM_TOOL])
+    assert reply["reason"] == "same_turn" and "Nothing was sent" in reply["instruction"]
+    assert rig.site.attempts == []
 
 
 async def test_a_speech_that_was_already_running_at_the_result_does_not_arm() -> None:
@@ -197,6 +210,10 @@ async def test_a_speech_that_was_already_running_at_the_result_does_not_arm() ->
 
 
 class _Events:
+    def hear(self, text: str) -> None:
+        event = SimpleNamespace(transcript=text, item_id=text, is_final=True)
+        self.handlers["user_input_transcribed"](event)
+
     def __init__(self) -> None:
         self.handlers: dict[str, Callable[[Any], None]] = {}
 
@@ -216,11 +233,11 @@ async def test_only_the_current_sessions_events_stamp_a_turn() -> None:
     bound = await held(rig)
     new.emit("agent_state_changed", "listening", "speaking")
     new.emit("agent_state_changed", "speaking", "listening")
-    old.emit("user_state_changed", "listening", "speaking")
+    old.hear("yes")
     assert (await run(bound[cc_mod.CONFIRM_TOOL]))["reason"] == "same_turn"
     new.emit("agent_state_changed", "listening", "speaking")
     new.emit("agent_state_changed", "speaking", "listening")
-    new.emit("user_state_changed", "listening", "speaking")
+    new.hear("yes, right")
     assert (await run(bound[cc_mod.CONFIRM_TOOL]))["status"] == "saved"
 
 
@@ -556,3 +573,240 @@ async def test_line_1b_replaces_the_no_promise_line_only_when_offered(
     offer = _Offer(cd.LINE_1B)
     promised = await spoken_line(monkeypatch, effect, offer, promised=True)
     assert cd.LINE_1B not in promised and offer.taken == 0
+
+
+# --- the points of the review before the wiring ---------------------------------------------------
+
+
+async def test_values_in_the_wrong_field_are_masked_and_plain_words_are_not() -> None:
+    rig = Rig()
+    bound = rig.tools()
+    rig.call.committed(TICKET, unanswered=False)
+    await run(bound[cc_mod.PROPOSE_TOOL], name="07700 900777", number="Ilse Varga")
+    assert rig.call.mask("Ilse Varga, 07700900777") == "[redacted:code], [redacted:code]"
+    await run(bound[cc_mod.PROPOSE_TOOL], number="same number")
+    await run(bound[cc_mod.PROPOSE_TOOL], number="oh seven seven five")
+    assert rig.call.mask("the same number at seven") == "the same number at seven"
+
+
+async def test_a_late_save_of_an_old_session_does_not_disarm_the_new_one() -> None:
+    rig = Rig()
+    rig.site.plan = ["hold"]
+    old = await held(rig)
+    rig.spoken()
+    rig.caller()
+    save = asyncio.ensure_future(run(old[cc_mod.CONFIRM_TOOL]))
+    while not rig.site.attempts:
+        await asyncio.sleep(0)
+    rig.tools()  # the new session
+    rig.spoken()
+    rig.site.release.set()
+    await save
+    assert rig.call._armed
+
+
+async def test_line_1b_that_cannot_be_asked_closes_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig()
+    escalations = EscalationMap()
+    escalations.record(TICKET, 1).callback_saved = True
+
+    def broken(**_: Any) -> Any:
+        raise RuntimeError("no reply")
+
+    session = SimpleNamespace(generate_reply=broken)
+    monkeypatch.setattr(say_lines, "agent_session_of", lambda _ai: session)
+
+    async def done() -> None:
+        return None
+
+    speaker = say_lines.LineSpeaker(
+        current_ai=lambda: session,
+        submit_line_done=done,
+        reason_of=lambda: "unanswered",
+        floor_is_ai=lambda: True,
+        audit=lambda _name: None,
+        offer=cc_mod.UnansweredOffer(rig.call, escalations),
+    )
+    await speaker("ai.say:no_recipients")
+    while rig.call.tools is None:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    assert not rig.call.window.is_open
+
+
+def test_a_no_is_not_a_yes_says_the_confirm_tool() -> None:
+    assert "a changed value is not a yes" in ct.CONFIRM_DESCRIPTION
+
+
+# --- the SDK's own loggers ------------------------------------------------------------------------
+
+
+def _everything(records: list[logging.LogRecord]) -> str:
+    return "".join(f"{r.getMessage()} {r.args!r} {r.__dict__!r}" for r in records)
+
+
+async def test_the_real_realtime_events_and_no_value_in_any_sdk_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A real AgentSession on a realtime model: the SDK's events drive the turn stamps, in the
+    order the Google plugin gives them, and every SDK logger runs at DEBUG."""
+    install_log_redaction()
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(cc_mod, "EVIDENCE_WAIT_S", 0.3, raising=False)
+    rig = Rig()
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        rig.session = session
+        rig.call.attach_session(session)
+        agent_ = Agent(instructions="test", tools=list(rig.call.bind_session()))
+        await session.start(agent_)
+        rig.call.committed(TICKET, unanswered=False)
+        live = model.active_session
+        states: list[str] = []
+        session.on("agent_state_changed", lambda e: states.append(e.new_state))
+        outputs: list[str] = []
+        session.on(
+            "function_tools_executed",
+            lambda e: outputs.extend(o.output for o in e.function_call_outputs if o),
+        )
+
+        def hear(item: str, text: str, *, final: bool = False) -> None:
+            live.emit(
+                "input_audio_transcription_completed",
+                llm.InputTranscriptionCompleted(item_id=item, transcript=text, is_final=final),
+            )
+
+        hear("GI_1", f"{NAME}, {NUMBER}", final=True)
+        arguments = json.dumps({"name": NAME, "number": NUMBER})
+        await generation(live, call=(cc_mod.PROPOSE_TOOL, arguments))
+        await until(lambda: len(outputs) == 1)
+        read_back = f"I have {NAME}, and the number {NUMBER}. Is that right?"
+        await generation(live, text=read_back)
+        await until(lambda: rig.call._armed)
+        await generation(live, call=(cc_mod.CONFIRM_TOOL, "{}"))  # the model's own turn
+        await until(lambda: len(outputs) == 2)
+        assert json.loads(outputs[1])["reason"] == "same_turn" and rig.site.attempts == []
+        await generation(live, text=read_back)
+        await until(lambda: rig.call._armed)
+        await generation(live, call=(cc_mod.CONFIRM_TOOL, "{}"))
+        await asyncio.sleep(0.05)
+        hear("GI_2", "yes")  # the transcription comes after the tool call it caused
+        await until(lambda: len(outputs) == 3)
+        assert json.loads(outputs[2])["status"] == "saved" and "speaking" in states
+    logged = _everything(caplog.records)
+    for value in CANARY:
+        assert value not in logged, value
+
+
+async def until(predicate: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+async def generation(live: Any, *, text: str = "", call: tuple[str, str] | None = None) -> None:
+    """One model turn as the Google plugin reports an unasked one: speech started, then the
+    generation with its words or its tool call."""
+    live.emit("input_speech_started", llm.InputSpeechStartedEvent())
+    messages: Any = utils.aio.Chan()
+    functions: Any = utils.aio.Chan()
+    if text:
+        words: Any = utils.aio.Chan()
+        audio: Any = utils.aio.Chan()
+        modalities: Any = asyncio.get_running_loop().create_future()
+        modalities.set_result(["audio", "text"])
+        messages.send_nowait(
+            llm.MessageGeneration(
+                message_id=f"m{len(live.pushed_audio)}{time.time()}",
+                text_stream=words,
+                audio_stream=audio,
+                modalities=modalities,
+            )
+        )
+        words.send_nowait(text)
+        words.close()
+        audio.send_nowait(
+            rtc.AudioFrame(
+                data=b"\x00\x01" * 2400,
+                sample_rate=24000,
+                num_channels=1,
+                samples_per_channel=2400,
+            )
+        )
+        audio.close()
+    if call is not None:
+        functions.send_nowait(
+            llm.FunctionCall(call_id=f"c{time.time()}", name=call[0], arguments=call[1])
+        )
+    messages.close()
+    functions.close()
+    live.emit(
+        "generation_created",
+        llm.GenerationCreatedEvent(
+            message_stream=messages,
+            function_stream=functions,
+            user_initiated=False,
+            response_id=f"r{time.time()}",
+        ),
+    )
+    live.emit(
+        "input_speech_stopped",
+        llm.InputSpeechStoppedEvent(user_transcription_enabled=False),
+    )
+
+
+@pytest.mark.parametrize("tree", ["livekit.agents", "livekit.plugins.google"])
+def test_nested_extras_of_the_sdk_trees_carry_no_value(
+    tree: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    install_log_redaction()
+    caplog.set_level(logging.DEBUG, logger=tree)
+    log = logging.getLogger(tree)
+    log.debug("<<< received response", extra={"lk.pii.response": {"a": [{"b": NAME}]}})
+    log.warning("x", extra={"lk.pii.content": NUMBER, "lk.pii.generation": repr([NAME])})
+    logged = _everything(caplog.records)
+    for value in CANARY:
+        assert value not in logged, value
+
+
+async def test_the_google_plugins_own_debug_logs_carry_no_value(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The plugin's own message handlers, its debug switch on, with no connection."""
+    install_log_redaction()
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(realtime_api, "lk_google_debug", 1)
+    live = MagicMock()
+    live._chat_ctx = llm.ChatContext.empty()
+    live._open_call_ids, live._synthetic_call_ids = set(), set()
+    live._current_generation = realtime_api._ResponseGeneration(
+        message_ch=utils.aio.Chan(),
+        function_ch=utils.aio.Chan(),
+        input_id="GI_1",
+        response_id="GR_1",
+        text_ch=utils.aio.Chan(),
+        audio_ch=utils.aio.Chan(),
+        _created_timestamp=time.time(),
+    )
+    session_class = realtime_api.RealtimeSession
+    live._mark_current_generation_done = lambda: session_class._mark_current_generation_done(live)
+    session_class._handle_server_content(
+        live,
+        types.LiveServerContent(
+            input_transcription=types.Transcription(text=f"{NAME} {NUMBER}"),
+            output_transcription=types.Transcription(text=f"I have {NAME}"),
+        ),
+    )
+    session_class._handle_tool_calls(
+        live,
+        types.LiveServerToolCall(
+            function_calls=[types.FunctionCall(id="1", name="f", args={"name": NAME})]
+        ),
+    )
+    assert any(r.name.startswith("livekit.plugins.google") for r in caplog.records)
+    logged = _everything(caplog.records)
+    for value in CANARY:
+        assert value not in logged, value
