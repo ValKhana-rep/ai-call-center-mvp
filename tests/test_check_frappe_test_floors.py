@@ -180,7 +180,8 @@ def _module(*methods: str, cls: str = TEST_CLASS) -> str:
 
 def _frappe_file(module: str) -> str:
     """Repo-relative path of a Frappe test module (the planner's own layout)."""
-    return (check.APP_REL.parent / (module.replace(".", "/") + ".py")).as_posix()
+    path: str = (check.APP_REL.parent / (module.replace(".", "/") + ".py")).as_posix()
+    return path
 
 
 def _commit_tree(repo: Path, files: dict[str, str | None], message: str) -> str:
@@ -574,9 +575,7 @@ def test_class_method_in_an_agent_test_fails(
 ) -> None:
     base_src = _agent_class("TestVoice", "test_a", "test_b")
     base = _agent_base(repo, {_agent_path(AGENT_MOD): base_src})
-    _commit_tree(
-        repo, {_agent_path(AGENT_MOD): _agent_class("TestVoice", "test_a")}, "drop test_b"
-    )
+    _commit_tree(repo, {_agent_path(AGENT_MOD): _agent_class("TestVoice", "test_a")}, "drop test_b")
     out = _check(base, capsys, passes=False)
     assert f"{AGENT_MOD}::TestVoice.test_b: defined at the base, missing at HEAD" in out
 
