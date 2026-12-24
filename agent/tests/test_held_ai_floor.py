@@ -23,6 +23,7 @@ from livekit import rtc
 from livekit.agents import llm, utils
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
+from livekit.agents.voice.speech_handle import SpeechHandle
 
 from receptionist import agent, model_session
 from receptionist import call_contract as cc
@@ -68,6 +69,18 @@ class _Provider(FakeRealtimeSession):  # type: ignore[misc]
         audio, event = self._generation(asked=False)
         self.emit("generation_created", event)
         return audio
+
+    def call_tool(self, name: str, arguments: str) -> None:
+        """A turn of the provider that says nothing and calls one tool."""
+        messages = utils.aio.Chan[llm.MessageGeneration]()
+        messages.close()
+        calls = utils.aio.Chan[llm.FunctionCall]()
+        calls.send_nowait(llm.FunctionCall(call_id="c1", name=name, arguments=arguments))
+        calls.close()
+        event = llm.GenerationCreatedEvent(
+            message_stream=messages, function_stream=calls, user_initiated=False
+        )
+        self.emit("generation_created", event)
 
     def _generation(self, *, asked: bool) -> tuple[Any, llm.GenerationCreatedEvent]:
         text = utils.aio.Chan[str]()
@@ -384,9 +397,25 @@ def _not_held(rig: Rig) -> None:
     rig.hold._on = False
 
 
-def _interrupt_runs(rig: Rig) -> None:
-    rig.session.interrupt = lambda **_kwargs: asyncio.get_running_loop().create_future()
-    rig.hold.hold()
+def _interrupt_failed(rig: Rig) -> None:
+    def fails(**_kwargs: Any) -> None:
+        raise RuntimeError("synthetic: not interrupted")
+
+    rig.session.interrupt = fails
+    rig.hold.hold()  # nothing plays and no speech is left: only the failure says so
+
+
+def _cut_speech(rig: Rig, *, generation_done: bool) -> None:
+    speech = SpeechHandle.create()
+    speech._authorize_generation()
+    speech._cancel()
+    if generation_done:
+        speech._mark_generation_done()
+    rig.session._activity._current_speech = speech  # not done: its tool is still open
+
+
+def _interrupted_speech_still_generating(rig: Rig) -> None:
+    _cut_speech(rig, generation_done=False)
 
 
 def _foreign_track(rig: Rig) -> None:
@@ -417,7 +446,8 @@ def _name_gone(rig: Rig) -> None:
         _source_queue,
         _output_on,
         _not_held,
-        _interrupt_runs,
+        _interrupt_failed,
+        _interrupted_speech_still_generating,
         _foreign_track,
         _no_session,
         _publish_unanswered,
@@ -523,6 +553,48 @@ async def test_every_private_name_that_cannot_be_read_is_not_silent(rig: Rig, ho
         assert silent() is True
 
 
+async def test_an_interrupted_speech_whose_generation_is_done_is_over(rig: Rig) -> None:
+    await rig.up()
+    await rig.escalate("T32")
+    _cut_speech(rig, generation_done=True)
+    await rig.staff_join()
+    await rig.decided()
+    assert rig.floor == cc.FLOOR_STAFF and rig.sup.machine.ctx.end_reason is None
+
+
+@pytest.mark.parametrize("row", ["T22", "T32"])
+async def test_a_tool_still_open_does_not_end_the_call_and_its_result_makes_no_sound(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    """P-450: the tool began before the hold and is open 3 s after the join."""
+    asked, answer = asyncio.Event(), asyncio.Event()
+    call = FrappeClient.call
+
+    async def slow(self: FrappeClient, method: str, *args: Any, **kwargs: Any) -> Any:
+        if method == "kb.search_kb":
+            asked.set()
+            await answer.wait()
+        return await call(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(FrappeClient, "call", slow)
+    await rig.up()
+    rig.provider.call_tool("search_kb", '{"query": "waiting time"}')
+    await asyncio.wait_for(asked.wait(), 5)
+    await rig.sup.escalate(live=True, recipients=1)
+    if row == "T32":
+        await rig.sup.submit(rig.sup.event(cc.EVENT_AI_LINE_DONE))
+    await rig.staff_join()
+    await asyncio.sleep(3)
+    assert rig.sup.machine.ctx.end_reason is None
+    assert rig.floor == cc.FLOOR_STAFF and rig.events.count("grant") == 1
+    answer.set()  # the late result, and a turn the provider starts after it
+    later = rig.provider.speak()
+    later.send_nowait(_audio_frame(0.2))
+    later.close()
+    await asyncio.sleep(0.3)
+    assert rig.events[-1] == "grant" and rig.output._audio_source.queued_duration == 0
+
+
 # --- 3. the order, with real frames -------------------------------------------------------------
 
 
@@ -603,6 +675,7 @@ async def test_the_private_sdk_names_the_floor_check_relies_on_are_still_there(r
     assert rig.session._room_io._audio_output is rig.output
     for name in OUTPUT_NAMES:
         assert name in rig.output.__dict__, name
+    assert isinstance(SpeechHandle.create()._generations, list)
     assert rig.output._audio_buf.empty() is True
     assert rig.output._audio_bstream.buffered_duration == 0
     assert rig.output._forwarding_idle.is_set() is True

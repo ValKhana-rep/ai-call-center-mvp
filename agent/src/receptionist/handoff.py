@@ -1283,6 +1283,7 @@ class ConversationHold:
         self._session = session
         self._tasks: set[asyncio.Task[None]] = set()
         self._on = False
+        self._delivered = False  # the newest hold's interrupt was delivered without an error
         # True once the call's stop has begun (S1-4c F1, P8): a release that runs after it does
         # not switch the conversation on again.
         self._stopped = stopped
@@ -1293,8 +1294,9 @@ class ConversationHold:
 
     @property
     def settled(self) -> bool:
-        """Held, and no interrupt of this hold still runs."""
-        return self._on and all(task.done() for task in self._tasks)
+        """Held, and this hold's interrupt was delivered. A tool of the interrupted speech may still
+        run: it makes no sound, and the floor check reads the speech and the playout itself."""
+        return self._on and self._delivered
 
     def __call__(self, held: bool) -> None:
         if held:
@@ -1304,6 +1306,7 @@ class ConversationHold:
 
     def hold(self) -> None:
         self._on = True
+        self._delivered = False
         self._session.input.set_audio_enabled(False)
         self._session.output.set_audio_enabled(False)
         task = asyncio.ensure_future(self._interrupt())
@@ -1333,9 +1336,17 @@ class ConversationHold:
             except Exception as exc:
                 logger.warning("hold: %s not switched off (%s)", name, type(exc).__name__)
 
+    def _note_delivery(self, interrupted: asyncio.Future[Any]) -> None:
+        if not interrupted.cancelled() and (not interrupted.done() or not interrupted.exception()):
+            self._delivered = True
+
     async def _interrupt(self) -> None:
         try:
-            await asyncio.wait_for(self._session.interrupt(force=True), FINISH_SAY_TIMEOUT)
+            interrupted = asyncio.ensure_future(self._session.interrupt(force=True))
+            # Queued behind the first step of a coroutine (``CurrentSession.interrupt``), so the
+            # SDK's call, which cuts every speech, has been made and a refusal of it is known.
+            asyncio.get_running_loop().call_soon(self._note_delivery, interrupted)
+            await asyncio.wait_for(interrupted, FINISH_SAY_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # nothing to interrupt, or the session is closing
