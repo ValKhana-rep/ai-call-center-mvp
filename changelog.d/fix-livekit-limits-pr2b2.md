@@ -2,7 +2,7 @@
 
 - The backstop of a spend stop or a provider error now waits 20 s (was 10 s), longer than the
   longest steps of a healthy call. A stuck call may live up to 10 s longer after a spend stop.
-- The shutdown settles the call first, tries each write once with a limit, and now also sends the
+- The shutdown settles the call first, tries each write once, and now also sends the
   unanswered mark and the live-flag clear, also after a lost room.
 - A lost room's stalled deletion delays no record.
 - While the worker drains, a new guest call is refused (503).
