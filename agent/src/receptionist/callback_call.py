@@ -33,7 +33,13 @@ from receptionist import callback_details as cd
 from receptionist import callback_tools as ct
 from receptionist.call_state import Transition
 from receptionist.call_wiring import CALLBACK_CONFIRM_WAIT_MS, FIRST_SEED_PREAMBLE, EscalationMap
-from receptionist.callback_mask import HeldValues, MaskError, mask_text, mask_turns
+from receptionist.callback_mask import (
+    HeldValues,
+    MaskError,
+    hide_phone_runs,
+    mask_text,
+    mask_turns,
+)
 from receptionist.callback_window import (
     MARKER,
     CallbackWindow,
@@ -47,7 +53,7 @@ from receptionist.guest_context import PLACEHOLDER
 from receptionist.recovery import RECOVERY_PREAMBLE
 from receptionist.secrets import Secret
 from receptionist.tools import KeyLedger
-from receptionist.transcript import IssuedCodes, redact_text
+from receptionist.transcript import IssuedCodes
 from receptionist.verification import COMPLETE_METHOD
 
 logger = logging.getLogger("receptionist.callback_call")
@@ -85,7 +91,7 @@ CALLBACK_INSTRUCTIONS: Final = (
     "- A status saved is not a promise of a call. Promise a call back only when the result of the "
     "save holds in its instruction the exact sentence that promises it, and say that sentence.\n"
     "- Never repeat the name or the number in another tool, a summary or a ticket, and never say "
-    "them again except in the one read-back.\n"
+    "them again except in a read-back.\n"
     "- An emergency or a request for a person comes first: act on it at once and drop these "
     "questions."
 )
@@ -396,11 +402,11 @@ class CallbackCall:
             return _MASKED
 
     def mask_written(self, text: str) -> str:
-        """A text the model wrote for the server. While the window is open and nothing has been
-        proposed, no value is known: the transcript's general rules apply meanwhile."""
+        """A text the model wrote for the server. While the window is open, phone-like digit runs
+        are hidden too: also a number other than the ones given."""
         masked = self.mask(text)
-        if self.window.is_open and not any(self.masking_values()):
-            masked = redact_text(masked, IssuedCodes())[0]
+        if self.window.is_open:
+            masked = hide_phone_runs(masked)
         return masked
 
     def filter_history(self, history: llm.ChatContext) -> llm.ChatContext:
