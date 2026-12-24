@@ -1303,7 +1303,9 @@ def check_handoff_port(env: Mapping[str, str]) -> None:
             )
     guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
-        endpoint = build_guest_endpoint(guest, settings) if guest is not None else None
+        endpoint = None
+        if guest is not None:
+            endpoint = build_guest_endpoint(guest, settings, draining=lambda: server.draining)
         start_worker_listener(settings, endpoint)
 
 
