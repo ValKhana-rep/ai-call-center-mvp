@@ -95,6 +95,10 @@ _EVERYTHING: Final = re.compile(r"(?s).+")
 _AI_STATES: Final = frozenset({cc.STATE_CONNECTING, cc.STATE_AI_ACTIVE}) | cc.RECOVERY_STATES
 
 
+def _marker(created_at: float) -> llm.ChatMessage:
+    return llm.ChatContext.empty().add_message(role="user", content=MARKER, created_at=created_at)
+
+
 def _reply(status: str, reason: str) -> str:
     return json.dumps({"status": status, "reason": reason})
 
@@ -412,7 +416,9 @@ class CallbackCall:
             return self._filtered(history)
         except Exception as exc:
             logger.warning("callback history filter failed (%s)", type(exc).__name__)
-            return llm.ChatContext([llm.ChatMessage(role="user", content=[MARKER])])
+            dropped = llm.ChatContext.empty()
+            dropped.add_message(role="user", content=MARKER)
+            return dropped
 
     def _filtered(self, history: llm.ChatContext) -> llm.ChatContext:
         seeds: list[llm.ChatItem] = []
@@ -443,9 +449,7 @@ class CallbackCall:
             text = MARKER if drop else next(masked)
             if text == MARKER:
                 if not in_run:
-                    items.append(
-                        llm.ChatMessage(role="user", content=[MARKER], created_at=turn.created_at)
-                    )
+                    items.append(_marker(turn.created_at))
                 in_run = True
                 continue
             in_run = False
