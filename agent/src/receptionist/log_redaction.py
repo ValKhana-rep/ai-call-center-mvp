@@ -283,7 +283,7 @@ def redact_record(record: logging.LogRecord) -> logging.LogRecord:
     if not _in_trees(record.name):
         return record
     for key in [key for key in record.__dict__ if key.startswith(PII_PREFIX)]:
-        del record.__dict__[key]
+        record.__dict__.pop(key, None)  # another thread may handle the same record
     args = record.args
     already_redacted = record.msg == _SAFE_MESSAGE and isinstance(args, tuple) and len(args) == 3
     if already_redacted and isinstance(args, tuple) and record.__dict__.get("error") == args[1]:
