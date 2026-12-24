@@ -15,7 +15,7 @@ from livekit import rtc
 from receptionist.config import ApiCredential
 from receptionist.handoff import ConversationHold
 from tests.contract_fake import FakeSite
-from tests.grant_support import Call, grants, server, until
+from tests.grant_support import Call, grants, quick_rounds, server, until
 from tests.handoff_support import (
     OTHER_STAFF,
     STAFF_USER,
@@ -26,7 +26,7 @@ from tests.handoff_support import (
 from tests.livekit_socket import SocketServer
 from tests.test_grant_completion import _wired
 
-__all__ = ["server"]
+__all__ = ["quick_rounds", "server"]
 
 
 class _Session:
@@ -91,7 +91,7 @@ async def test_the_hold_is_back_on_after_a_failed_admission_grant(
     revoke: str,
 ) -> None:
     """The person is live and the AI held; a mute or a reconnect asks for a release, before the
-    grant (released at once) or during its tries (S5: it waits); then the grant and the removal
+    grant or during its tries (in the table's hold it waits); then the grant and the removal
     (and here the revoke) go unanswered."""
     async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, ses):
         server.plan["UpdateParticipant"] = ["ok", "stall", "stall", revoke]
@@ -107,8 +107,7 @@ async def test_the_hold_is_back_on_after_a_failed_admission_grant(
         if when == "before_the_grant":
             await until(lambda: hold.held)
             lose()
-            # A mute releases at once; a reconnecting worker shows nobody silent (B1).
-            assert hold.held == (fault == "reconnect")
+            assert hold.held  # neither ends the table's hold
         await call.sup.staff_joined(STAFF_USER, "s1")
         if when == "during_the_grant":
             await until(lambda: True in grants(server) and hold.held)
@@ -162,6 +161,7 @@ async def test_a_release_waiting_from_before_the_withdrawal_is_void(
         assert hold.held
 
 
+@pytest.mark.usefixtures("quick_rounds")
 @pytest.mark.parametrize("then", ["hold_limit", "new_admission"])
 async def test_the_hold_that_was_put_back_is_released_by_the_normal_rows(
     server: SocketServer,
@@ -170,9 +170,7 @@ async def test_the_hold_that_was_put_back_is_released_by_the_normal_rows(
     trusted_credential: ApiCredential,
     then: str,
 ) -> None:
-    async with _held_call(
-        server, site, credential, trusted_credential, initial_hold_max_ms=10_000
-    ) as (call, h, hold, ses):
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, ses):
         server.plan["UpdateParticipant"] = ["ok", "stall", "stall", "ok"]
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
@@ -180,7 +178,7 @@ async def test_the_hold_that_was_put_back_is_released_by_the_normal_rows(
         assert hold.held
         h.room.leave(STAFF_USER)
         if then == "hold_limit":
-            call.sup.arm_timers()  # T31
+            await call.past_the_hold_limit()  # T31
         else:
             ticket = await h.escalate()
             assert await h.handoff.present(await request_grant(site, ticket)) is not None
@@ -189,6 +187,9 @@ async def test_the_hold_that_was_put_back_is_released_by_the_normal_rows(
             await h.settle()
             assert hold.held
             _mic(h, STAFF_USER, muted=True)  # this admission ends without a completion
+            await asyncio.sleep(0.2)
+            assert hold.held
+            await call.past_the_hold_limit()  # T31
         await until(lambda: not hold.held, 15)
         assert ses.on == {"input": True, "output": True}
 

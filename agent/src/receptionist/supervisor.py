@@ -85,14 +85,11 @@ class StartRefused(Exception):
     """The session starter found, right before the SDK start, that it is no longer wanted."""
 
 
-# The states in which the handoff runtime's late release of its hold is still right. Elsewhere the
-# staff have the call, a recovery releases by its own row, or the call has ended.
-RELEASE_STATES = (
-    cc.STATE_AI_ACTIVE,
-    cc.STATE_ESCALATION_REQUESTED,
-    cc.STATE_INITIAL_HOLD,
-    cc.STATE_STAFF_ADMITTING,
-)
+# The states in which the table has the AI live: only there a release of the handoff runtime counts.
+RELEASE_STATES = (cc.STATE_AI_ACTIVE, cc.STATE_ESCALATION_REQUESTED)
+# The states in which only the table's rows release (T31, T61): the runtime's release waits for the
+# AI to be live. In all others the staff have the call or it has ended, and the release is void.
+TABLE_HOLD_STATES = cc.RECOVERY_STATES | {cc.STATE_INITIAL_HOLD, cc.STATE_STAFF_ADMITTING}
 # The admitted states: leaving them (or ending) revokes every capability of the call (HC section 5).
 STATE_STAFF_HOLD = "staff_hold"
 ADMITTED_STATES = (cc.STATE_TRANSFERRED, STATE_STAFF_HOLD)
@@ -804,11 +801,12 @@ class CallSupervisor:
     def gate_release(
         self, release: Callable[[], None], wanted: Callable[[], bool] = lambda: True
     ) -> None:
-        """The handoff runtime's release of its hold on the AI: at once, unless a grant is not
-        settled (the microphone may be on without an answer) or somebody is not shown to be
-        silent. Then it stays owed, the newest one, until both are over or ``wanted`` says it is
-        void."""
-        if not self._unshown and not self._granting:
+        """The handoff runtime's release of its hold on the AI: at once where the table has the AI
+        live, unless a grant is not settled (the microphone may be on without an answer) or
+        somebody is not shown to be silent. Otherwise it stays owed, the newest one, until all of
+        that is over or ``wanted`` says it is void."""
+        live = self._machine.state in RELEASE_STATES
+        if live and not self._unshown and not self._granting:
             self._owed_release = None
             release()
         elif not self._closed:
@@ -834,8 +832,8 @@ class CallSupervisor:
             shown = await self._staff_shown_silent() and not self._unshown
             if self._granting:
                 continue
-            # A recovery releases by its own row first; this one (and its note) waits for it.
-            if shown and self._machine.state not in cc.RECOVERY_STATES:
+            # The table releases by its own row first; this one (and its note) waits for it.
+            if shown and self._machine.state not in TABLE_HOLD_STATES:
                 release, self._owed_release = self._owed_release, None
                 in_time = not self._closed and self._machine.state in RELEASE_STATES
                 if release is not None and in_time:

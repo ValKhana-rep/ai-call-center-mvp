@@ -1151,6 +1151,10 @@ class HandoffRuntime:
         self._note = STATUS_INSTRUCTIONS.get(verdict, self._note)  # "stale" has no text
         if not self._ai_held:
             self._tell_note()
+        elif self._note is not None and self._release_gate is not None:
+            # After a withdrawal no release is owed that would tell it: asked for here.
+            self._release_owed = True
+            self._release_if_free()
 
     def _tell_note(self) -> None:
         note, self._note = self._note, None
