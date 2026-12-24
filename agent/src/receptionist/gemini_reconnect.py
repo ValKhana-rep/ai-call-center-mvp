@@ -52,22 +52,31 @@ def _drop(entering: asyncio.Task[Any], connection: Any) -> None:
     entering.add_done_callback(close_late)
 
 
-async def _reconnect(connect: Any, **kwargs: Any) -> tuple[Any, Any]:
+async def _reconnect(connect: Any, stopped: asyncio.Event, **kwargs: Any) -> tuple[Any, Any]:
     loop = asyncio.get_running_loop()
     end = loop.time() + RECONNECT_DEADLINE_S
     number = 0
     while True:
+        if stopped.is_set():  # no try, and no error: parked until the plugin's close cancels it
+            await loop.create_future()
         number += 1
         connection = connect(**kwargs)
         entering = asyncio.ensure_future(connection.__aenter__())
         limit = max(min(TRY_LIMIT_S, end - loop.time()), 0)
+        stopping = asyncio.ensure_future(stopped.wait())
+        either = {entering, stopping}
         try:
-            done, _ = await asyncio.wait({entering}, timeout=limit)
+            await asyncio.wait(either, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             _drop(entering, connection)
             raise
+        finally:
+            stopping.cancel()
+        if stopped.is_set():
+            _drop(entering, connection)
+            continue
         try:
-            if not done:
+            if not entering.done():
                 _drop(entering, connection)
                 raise TimeoutError("Gemini Live reconnect try timed out")
             session = entering.result()
@@ -77,7 +86,8 @@ async def _reconnect(connect: Any, **kwargs: Any) -> tuple[Any, Any]:
                 raise
             if loop.time() + PAUSES_S[number - 1] >= end:
                 raise
-            await asyncio.sleep(PAUSES_S[number - 1])
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stopped.wait(), PAUSES_S[number - 1])
         else:
             logger.info("call audit gemini.reconnected:%d", number)
             return connection, session
@@ -88,7 +98,7 @@ async def _reconnect(connect: Any, **kwargs: Any) -> tuple[Any, Any]:
 class ReconnectingSession(realtime_api.RealtimeSession):
     """The plugin's session; only its connect call is replaced, and only for reconnects."""
 
-    def __init__(self, model: realtime_api.RealtimeModel) -> None:
+    def __init__(self, model: ReconnectingRealtimeModel) -> None:
         super().__init__(model)  # its main task has not run yet
         live = self._client.aio.live
         connect = live.connect
@@ -98,7 +108,7 @@ class ReconnectingSession(realtime_api.RealtimeSession):
         async def retrying(**kwargs: Any) -> AsyncIterator[Any]:
             nonlocal connected
             if connected:
-                connection, session = await _reconnect(connect, **kwargs)
+                connection, session = await _reconnect(connect, model.stopped, **kwargs)
             else:  # the call's first connect is the plugin's alone
                 connection = connect(**kwargs)
                 session = await connection.__aenter__()
@@ -111,6 +121,16 @@ class ReconnectingSession(realtime_api.RealtimeSession):
 
 
 class ReconnectingRealtimeModel(realtime_api.RealtimeModel):
+    """One per AI session, so a stop never reaches a newer one."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.stopped = asyncio.Event()
+
+    def stop_retrying(self) -> None:
+        """Final: our AI session is being closed or given up. An open connection is untouched."""
+        self.stopped.set()
+
     def session(self, *, turn_detection_disabled: bool = False) -> ReconnectingSession:
         session = ReconnectingSession(self)
         self._sessions.add(session)

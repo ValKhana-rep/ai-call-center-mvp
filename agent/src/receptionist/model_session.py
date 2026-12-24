@@ -209,10 +209,17 @@ class ModelSession:
             return "none"
         return cast(BookingRecord, self._agent.booking_record())
 
+    def stop_retrying(self) -> None:
+        """This session is being closed or given up: its model connects no more (P-441)."""
+        stop = getattr(getattr(self._agent, "llm", None), "stop_retrying", None)
+        if stop is not None:  # the Gemini model only
+            stop()
+
     def silence(self) -> None:
         """Input and output off (S1-4c F1, P-309): no audio goes in or out of this session. Used
         only when its close went past the limit; the close itself goes on. Both are switched off
         even if one fails; the first error is raised after both (review P5)."""
+        self.stop_retrying()
         first: BaseException | None = None
         for side in (self._session.input, self._session.output):
             try:
@@ -226,6 +233,7 @@ class ModelSession:
         if self._closed:
             return
         self._closed = True
+        self.stop_retrying()
         if self._history_sink is not None:
             # Before the close, so the sink sees the session's own turns (S1-5 recovery seed).
             try:
@@ -282,6 +290,7 @@ class ModelSessionFactory:
         self.starts = 0
         self.started: list[ModelSession] = []
         self._given_up: list[AgentSession[Any]] = []
+        self._starting: dict[AgentSession[Any], ModelSession] = {}
 
     async def start(
         self,
@@ -289,6 +298,8 @@ class ModelSessionFactory:
         *,
         before_start: Callable[[AgentSession[None]], None] | None = None,
     ) -> ModelSession:
+        for older in self._starting.values():  # superseded while its start still runs
+            older.stop_retrying()
         model = self._new_model()
         session: AgentSession[None] = AgentSession(**self._session_options)
         self._attach_usage(session)
@@ -299,6 +310,7 @@ class ModelSessionFactory:
         # The room options (audio only, pinned guest identity, no delete on close) are applied by
         # the same policy function as the first session.
         model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
+        self._starting[session] = model
         try:
             await start_session(session, agent, self._room, guest_identity=self._guest_identity)
             if any(item is session for item in self._given_up):  # back after its limit
@@ -309,6 +321,8 @@ class ModelSessionFactory:
             self.started.append(model)
             await self._discard(session)
             raise
+        finally:
+            self._starting.pop(session, None)
         self.starts += 1
         self.started.append(model)
         return model
@@ -343,9 +357,12 @@ class ModelSessionFactory:
     async def discard(self, model: ModelSession) -> None:
         """A session that started but may not run (its spend guard could not be bound): the same
         cleanup as a start that raised. Its usage is missing, and its bookings stay unsettled."""
+        model.stop_retrying()
         await self._discard(model.session)
 
     def _report_failed(self, session: AgentSession[Any]) -> None:
+        if session in self._starting:
+            self._starting[session].stop_retrying()
         silent = silence_failed_start(session)
         if self._on_start_failed is not None:
             try:
