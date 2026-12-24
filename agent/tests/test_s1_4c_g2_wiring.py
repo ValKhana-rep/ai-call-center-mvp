@@ -29,6 +29,7 @@ from receptionist import callback_details as cd
 from receptionist.agent import Receptionist
 from receptionist.call_binding import CallBinding
 from receptionist.call_state import CallStateSettings
+from receptionist.call_wiring import CallEndTrigger
 from receptionist.callback_window import MARKER, End
 from receptionist.caller_channel import RPC_CODE
 from receptionist.config import ApiCredential
@@ -229,6 +230,11 @@ def handoff() -> bool:
 
 
 @pytest.fixture
+def web_chat() -> str | None:
+    return None
+
+
+@pytest.fixture
 def hold_ms() -> int | None:
     return None  # the production time limit of the hold
 
@@ -241,6 +247,7 @@ async def wired(
     trusted_credential: ApiCredential,
     handoff: bool,
     hold_ms: int | None,
+    web_chat: str | None,
 ) -> Any:
     seed_contacts(site)
     holder = Wired(site)
@@ -330,7 +337,7 @@ async def wired(
     monkeypatch.setattr(agent, "Receptionist", ClockedReceptionist)
     monkeypatch.setattr(agent, "call_binder", _Binder(binding))
     monkeypatch.setattr(agent, "keep_rpc_untraced", lambda room: None)
-    monkeypatch.setattr(agent, "take_guest_context", lambda *args: None)
+    monkeypatch.setattr(agent, "take_guest_context", lambda *args: web_chat)
     monkeypatch.setattr(agent, "load_spend_settings", lambda provider: None)
     monkeypatch.setattr(
         agent,
@@ -352,7 +359,6 @@ async def wired(
             info=object(), new_model=lambda: None, session_options={}
         ),
     )
-    monkeypatch.setattr(callback_call, "EVIDENCE_WAIT_S", 0.2, raising=False)
     monkeypatch.setattr(agent, "SilenceKeepalive", lambda: SilenceKeepalive(interval_s=0.001))
     holder.task = asyncio.ensure_future(agent.receptionist_session(holder.ctx))  # type: ignore[arg-type]
     await _until(lambda: holder.sup is not None and holder.factory is not None)
@@ -372,7 +378,8 @@ async def test_a_committed_callback_offers_line_1_and_keeps_the_guidance(wired: 
     result = await wired.callback_ticket()
     assert cd.LINE_1 in result["message"]
     assert "Your callback request was recorded." in result["message"]
-    assert cd.LINE_5 in result["message"]  # the rules travel with the offer
+    assert "# Name and number for a callback" in result["message"]  # the rules travel with it
+    assert cd.LINE_5 not in result["message"]  # line 5 comes only with a committed save
     assert wired.call.window.is_open
 
 
@@ -613,15 +620,136 @@ async def test_a_transcription_that_only_repeats_an_earlier_one_is_no_yes(wired:
     assert wired.set_calls == []
 
 
-async def test_a_yes_transcribed_after_the_confirm_call_is_waited_for(wired: Wired) -> None:
+async def test_a_confirm_without_the_callers_words_is_refused_at_once(wired: Wired) -> None:
     await wired.held()
     wired.ai_says()
-    save = asyncio.ensure_future(wired.tool(CONFIRM))
-    await asyncio.sleep(0.02)
-    assert not save.done()
-    wired.transcribed("yes, that is right", final=False)
-    assert (await save)["status"] == "saved"
-    assert len(wired.set_calls) == 1
+    async with asyncio.timeout(0.5):  # no wait for a transcription
+        refused = await wired.tool(CONFIRM)
+    assert refused["reason"] == "same_turn" and "Nothing was sent" in refused["instruction"]
+    wired.transcribed("No, that is wrong")  # what comes afterwards releases nothing
+    await asyncio.sleep(0.05)
+    assert wired.set_calls == []
+    wired.says_yes()  # asked again, and the answer is there before the tool call
+    assert (await wired.tool(CONFIRM))["status"] == "saved"
+
+
+# --- refused again and again: the existing limits end it and the call goes on ----------------------
+
+
+async def _the_call_goes_on(wired: Wired) -> None:
+    assert not wired.call.window.is_open
+    assert wired.set_calls == []
+    assert wired.sup.machine.state == cc.STATE_AI_ACTIVE and not wired.sup.machine.ended
+    later = await wired.tool("create_ticket", category="faq", issue="Parking", summary="Parking.")
+    assert later["status"] == "committed"
+    assert (await wired.tool(CONFIRM))["status"] == "refused"
+
+
+async def test_confirms_without_words_and_new_read_backs_end_with_line_7(wired: Wired) -> None:
+    """The third read-back is not asked for: line 7 (the existing limit of two)."""
+    await wired.held()
+    wired.ai_says()
+    assert (await wired.tool(CONFIRM))["reason"] == "same_turn"
+    assert (await wired.tool(PROPOSE, name=NAME, number=NUMBER))["status"] == "held_both"
+    wired.ai_says()
+    assert (await wired.tool(CONFIRM))["reason"] == "same_turn"
+    given_up = await wired.tool(PROPOSE, name=NAME, number=NUMBER)
+    assert given_up["status"] == "given_up" and given_up["instruction"].startswith(cd.LINE_7)
+    assert wired.call.window.end is End.GIVEN_UP
+    await _the_call_goes_on(wired)
+
+
+async def test_repeated_confirms_without_a_new_read_back_end_at_the_time_limit(
+    wired: Wired,
+) -> None:
+    """No count limits these: only the window's total time does (3 minutes), which says line 7."""
+    await wired.held()
+    for _ in range(10):
+        wired.ai_says()
+        assert (await wired.tool(CONFIRM))["reason"] == "same_turn"
+    assert wired.call.window.is_open
+    wired.call.window._total_limit()  # the 3 minute timer fires
+    assert wired.call.window.end is End.TIME_LIMIT
+    assert cd.LINE_7 in wired.session.told[-1]
+    await _the_call_goes_on(wired)
+
+
+@pytest.mark.parametrize("noise", [".", "...", "<noise>", " <noise> . ", "?!"])
+async def test_noise_is_not_the_callers_words(wired: Wired, noise: str) -> None:
+    await wired.held()
+    wired.ai_says()
+    wired.transcribed(noise)
+    assert (await wired.tool(CONFIRM))["reason"] == "same_turn"
+    assert wired.set_calls == []
+
+
+async def test_line_7_starts_no_reply_while_the_call_is_stopping(
+    wired: Wired, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await wired.callback_ticket()
+    told = len(wired.session.told)
+    monkeypatch.setattr(CallEndTrigger, "stopping", property(lambda _self: True))
+    wired.call.window._total_limit()
+    assert len(wired.session.told) == told
+
+
+async def test_a_refusal_before_any_offer_says_nothing_was_saved(wired: Wired) -> None:
+    refused = await wired.tool(CONFIRM)
+    assert refused["reason"] == "not_offered" and "claim nothing" in refused["instruction"]
+
+
+# --- the masks the first tests did not catch ------------------------------------------------------
+
+
+@pytest.mark.parametrize("web_chat", [f"Guest: I am {NAME}, {NUMBER}"])
+async def test_the_stored_web_chat_holds_no_value(wired: Wired) -> None:
+    wired.turn("assistant", "Hello.")
+    await wired.saved()
+    await wired.end()
+    await wired.shutdown()
+    (stored,) = wired.site.transcripts.values()
+    assert stored["chat_context"].startswith("Guest: I am ")
+    no_canary(stored["chat_context"], "chat context")
+
+
+@pytest.mark.parametrize("handoff", [True])
+async def test_a_value_given_after_an_escalation_summary_is_not_in_the_seed(wired: Wired) -> None:
+    wired.turn("assistant", "Hello.")
+    await wired.tool("escalate", request_type="callback", summary=f"{NAME} wants a call.")
+    wired.turn("assistant", "What name should I note?")
+    await wired.tool(PROPOSE, name=NAME, number=NUMBER)
+    recovered = await _staff_segment(wired)
+    seed = str(recovered.agent.chat_ctx.items[0].text_content)
+    assert "wants a call" in seed
+    no_canary(seed, "recovery seed")
+
+
+async def test_table_notes_and_a_cancel_reason_are_masked(
+    wired: Wired, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await wired.held()
+    wired.sent.clear()
+    await wired.tool(
+        "request_table",
+        outlet_code="the-cascade",
+        local_date="2026-12-30",
+        local_time="19:00",
+        party_size=2,
+        notes=f"ask for {NAME} on {NUMBER}",
+    )
+    bodies = [body for _, body, _ in wired.sent]
+    assert any("ask for" in body for body in bodies)  # the notes reached the server
+    for body in bodies:
+        no_canary(body, "table notes")
+    reasons: list[str] = []
+
+    async def cancel(appointment_id: str, expected_version: str, reason: str) -> str:
+        reasons.append(reason)
+        return json.dumps({"status": "refused"})
+
+    monkeypatch.setattr(wired.agent._booking.tools, "cancel", cancel)
+    await wired.tool("cancel", appointment_id="APT-1", expected_version="1", reason=NAME)
+    assert reasons == ["[redacted:code]"]
 
 
 async def test_no_callback_offer_without_a_requested_or_queued_status(wired: Wired) -> None:
