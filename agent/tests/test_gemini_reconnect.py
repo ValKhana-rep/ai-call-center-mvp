@@ -145,7 +145,7 @@ class Attempt:
         self.gemini, self.what = gemini, what
         self.conn = Conn()
         self.at = asyncio.get_running_loop().time()
-        self.entering = self.socket = self.entered = self.closed = False
+        self.entering = self.socket = self.entered = self.closed = self.closing = False
         self.over = 0.0
 
     async def __aenter__(self) -> Conn:
@@ -161,6 +161,17 @@ class Attempt:
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.sleep(what.seconds)
                 await asyncio.sleep(0.01)
+            elif isinstance(what, Lingering):
+                self.socket = True
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:  # no longer connecting: its socket is closing
+                    self.entering, self.closing = False, True
+                    await asyncio.sleep(what.seconds)
+                    self.closing = False
+                    raise
+            elif callable(what):
+                what()
             elif isinstance(what, Hang):
                 self.socket = what.socket
                 await asyncio.Event().wait()
@@ -182,6 +193,13 @@ class Attempt:
 class Hang:
     def __init__(self, *, socket: bool) -> None:
         self.socket = socket
+
+
+class Lingering:
+    """Never answers, and once given up its closing handshake takes ``seconds``."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
 
 
 class Stubborn:
@@ -594,6 +612,8 @@ class GeminiRig(Rig):
             await capture(frame)
 
         source.capture_frame = recorded
+        # The opening reply has been asked for and is over: nothing a test sends can overtake it.
+        await _until(lambda: self.gemini.conn.turns and self.quiet)
 
     async def speaks(self) -> None:
         before = self.events.count("frame")
@@ -825,3 +845,22 @@ async def test_a_late_close_that_fails_logs_none_of_the_providers_text(
     monkeypatch.undo()  # the close below is an ordinary one again
     await call.session.aclose()
     assert unretrieved == [], [c["message"] for c in unretrieved]
+
+
+@pytest.mark.virtual_time
+async def test_a_dropped_try_still_closing_does_not_touch_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P-476: the old socket may still be in its closing handshake when the next try connects."""
+    gemini = Gemini(monkeypatch, "ok", Lingering(10.0))
+    call = await _call(gemini)
+    gemini.conn.go_away()
+    await _until(lambda: gemini.n == 3 and gemini.attempts[2].entered, 30)
+    old = gemini.attempts[1]
+    assert old.closing and old.socket  # the overlap happened
+    call.session.push_audio(_frame())
+    await _until(lambda: gemini.conn.audio)
+    assert gemini.conn is gemini.attempts[2].conn
+    await _until(lambda: not old.closing, 30)
+    assert old.conn.sent == 0 and call.errors == []
+    await call.session.aclose()

@@ -4,6 +4,7 @@ the SDK from closing the realtime session. Same stand-ins as test_gemini_reconne
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -11,8 +12,9 @@ from typing import Any
 import pytest
 from livekit.agents import Agent, llm
 
-from receptionist import agent
+from receptionist import agent, model_session
 from receptionist import call_contract as cc
+from receptionist.gemini_reconnect import ReconnectingRealtimeModel
 from receptionist.model_session import ModelSession
 from tests.contract_fake import FakeSite
 from tests.test_gemini_reconnect import (
@@ -22,12 +24,14 @@ from tests.test_gemini_reconnect import (
     GeminiRig,
     Hang,
     Talk,
+    _call,
     _paths,
 )
 from tests.test_gemini_reconnect import (
     make as base_make,
 )
 from tests.test_held_ai_floor import GUEST, _until
+from tests.virtual_time import event_loop_policy  # noqa: F401
 
 make = base_make  # the fixture
 
@@ -139,3 +143,71 @@ async def test_a_tool_open_at_a_transfer_or_hang_up_gets_no_further_try(
         assert rig.sup.machine.ctx.end_reason == "guest_hangup"
         assert _paths(site, CALL_END) == 1 and _paths(site, SESSION_END) == 1
     assert writes == ["write"] and rig.gemini.n == 2
+
+
+async def test_a_start_past_its_limit_is_stopped(
+    make: Callable[..., GeminiRig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make()
+    await rig.up()
+    release = asyncio.Event()
+
+    async def stuck(*_args: Any, **_kwargs: Any) -> None:  # ignores its cancel
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    models: list[Any] = []
+    new_model = rig.factory._new_model
+
+    def recorded() -> Any:
+        models.append(new_model())
+        return models[-1]
+
+    monkeypatch.setattr(rig.factory, "_new_model", recorded)
+    monkeypatch.setattr(model_session, "start_session", stuck)
+    monkeypatch.setattr(model_session, "FIRST_START_LIMIT_S", 0.05)
+    monkeypatch.setattr(model_session, "START_CLEANUP_LIMIT_S", 0.05)
+    with pytest.raises(TimeoutError):
+        await rig.factory.start_first()
+    stopped = models[0].stopped.is_set()  # while the start is still stuck
+    release.set()
+    await _until(lambda: not rig.factory._starting)
+    assert stopped
+
+
+def _stop(session: Any) -> None:
+    model = session.realtime_model
+    assert isinstance(model, ReconnectingRealtimeModel)
+    model.stop_retrying()
+
+
+@pytest.mark.virtual_time
+async def test_a_stop_during_the_third_try_reports_no_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fault = OSError("synthetic")
+    gemini = Gemini(monkeypatch, "ok", fault, fault, Hang(socket=True))
+    call = await _call(gemini)
+    gemini.conn.go_away()
+    await _until(lambda: gemini.n == 4, 30)
+    await asyncio.sleep(0.1)
+    _stop(call.session)
+    await asyncio.sleep(30)
+    assert call.errors == [] and gemini.n == 4 and not gemini.attempts[3].socket
+    await call.session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_try_that_completes_as_the_stop_lands_is_closed_and_never_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    gemini = Gemini(monkeypatch, "ok", lambda: _stop(calls[0].session))
+    calls.append(await _call(gemini))
+    gemini.conn.go_away()
+    await _until(lambda: gemini.n == 2 and gemini.attempts[1].entered, 30)
+    await asyncio.sleep(1)
+    late = gemini.attempts[1]
+    assert late.closed and late.conn.sent == 0 and calls[0].errors == []
+    await calls[0].session.aclose()
