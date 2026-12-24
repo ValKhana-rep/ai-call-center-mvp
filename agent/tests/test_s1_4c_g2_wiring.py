@@ -966,3 +966,38 @@ async def test_a_number_is_still_hidden_after_only_a_name_was_given(wired: Wired
     await wired.callback_ticket()
     await wired.tool(PROPOSE, name=NAME)
     assert wired.call.mask_written(f"{NAME}: {NUMBER}") == "[redacted:code]: [redacted:number]"
+
+
+# --- P-446, after review: the rule holds for as long as the window is open ------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("no, ring 07700 900888", "no, ring [redacted:number]"),
+        (f"{NUMBER} or 07700 900888", "[redacted:code] or [redacted:number]"),
+        (f"room 1204, ring {NUMBER}", "room 1204, ring [redacted:code]"),
+        (f"{NUMBER} 1204", "[redacted:code] 1204"),
+        (f"{NAME} {NUMBER} 2026-12-30", "[redacted:code] [redacted:code] 2026-12-30"),
+    ],
+)
+async def test_another_number_is_hidden_once_one_is_known(
+    wired: Wired, text: str, kept: str
+) -> None:
+    await wired.held()
+    assert wired.call.window.is_open
+    assert wired.call.mask_written(text) == kept
+
+
+@pytest.mark.parametrize(
+    "date", ["2026.12.30", "2026.12.30 14:30", "Arrives 2026.1.5.", "2026.12.30, 07:05"]
+)
+async def test_a_dotted_date_with_the_year_first_stays(wired: Wired, date: str) -> None:
+    await wired.callback_ticket()
+    assert wired.call.mask_written(date) == date
+
+
+async def test_a_dotted_date_next_to_a_dotted_phone_number(wired: Wired) -> None:
+    await wired.callback_ticket()
+    masked = wired.call.mask_written("on 2026.12.30 ring 07700.900.888")
+    assert masked == "on 2026.12.30 ring [redacted:number]"
