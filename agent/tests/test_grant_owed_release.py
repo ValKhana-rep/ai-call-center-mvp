@@ -18,12 +18,12 @@ from receptionist.call_wiring import route_left
 from receptionist.config import ApiCredential
 from receptionist.handoff import COMPLETE_METHOD, MAX_COMPLETION_CYCLES, STATUS_INSTRUCTIONS
 from tests.contract_fake import FakeSite
-from tests.grant_support import GUEST, Call, server, short_limits, until
+from tests.grant_support import GUEST, Call, quick_rounds, server, short_limits, until
 from tests.handoff_support import STAFF_USER, Harness, handoff_call, live_mic, request_grant
 from tests.livekit_socket import SocketServer
 from tests.test_grant_withdraw import _held_call, _mic
 
-__all__ = ["server", "short_limits"]
+__all__ = ["quick_rounds", "server", "short_limits"]
 
 
 async def _leaves(call: Call, h: Harness) -> None:
@@ -38,25 +38,24 @@ def _refuse(site: FakeSite) -> None:
         grant.status = "revoked"
 
 
+@pytest.mark.usefixtures("quick_rounds")
 @pytest.mark.parametrize("then", ["leaves", "mutes"])
-async def test_a_release_the_gate_cannot_make_is_asked_again_until_it_can(
+async def test_a_release_the_gate_cannot_make_waits_for_the_end_of_the_hold(
     server: SocketServer,
     site: FakeSite,
     credential: ApiCredential,
     trusted_credential: ApiCredential,
     then: str,
 ) -> None:
-    """A refused completion, removals that fail for 3.5 s, and the person leaves or mutes at 3 s:
-    the AI is back soon after the fault heals, not at the hold limit (30 s here)."""
-    async with _held_call(
-        server, site, credential, trusted_credential, initial_hold_max_ms=30_000
-    ) as (call, h, hold, _):
-        h.handoff._retry = 0.5
+    """A refused completion, removals that fail for 1 s; the person leaves or mutes during it:
+    the fault heals and the AI stays held for the next staff member, until the hold limit."""
+    async with _held_call(server, site, credential, trusted_credential) as (call, h, hold, _):
+        h.handoff._retry = 0.1
         _refuse(site)
-        server.down(3.5, only="RemoveParticipant")
+        server.down(1.0, only="RemoveParticipant")
         h.room.join(STAFF_USER, live_mic())
         await call.sup.staff_joined(STAFF_USER, "s1")
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(0.8)
         assert hold.held
         if then == "leaves":
             await _leaves(call, h)
@@ -64,6 +63,10 @@ async def test_a_release_the_gate_cannot_make_is_asked_again_until_it_can(
             _mic(h, STAFF_USER, muted=True)
             await h.settle(0.1)
             assert hold.held  # the grant may be live: a mute proves nothing
+        await until(lambda: not call.sup._unshown)
+        await asyncio.sleep(0.2)  # healed, and some rounds
+        assert hold.held and not call.sup._unshown
+        await call.past_the_hold_limit()
         await until(lambda: not hold.held, 5)
 
 
@@ -160,6 +163,10 @@ async def test_after_the_last_cycle_the_person_is_removed_before_the_ai_speaks(
         h.handoff._on_hold = told
         log = _recording(call, h)
         spy = await _sending(call, h, site, 4 * MAX_COMPLETION_CYCLES, 0.05)
+        await until(lambda: ("removed",) in log, 10)
+        await h.settle()
+        assert ("hold", False) not in log and h.notes == []
+        await call.past_the_hold_limit()
         await until(lambda: ("hold", False) in log, 10)
         await h.settle()
         assert len(spy.at) == 4 * MAX_COMPLETION_CYCLES

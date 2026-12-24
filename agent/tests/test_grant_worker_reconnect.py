@@ -18,7 +18,7 @@ from receptionist.call_wiring import route_joined, route_left
 from receptionist.config import ApiCredential
 from receptionist.handoff import COMPLETE_METHOD, STATUS_INSTRUCTIONS, ConversationHold
 from tests.contract_fake import FakeSite
-from tests.grant_support import GUEST, STAFF, Call, server, short_limits, until
+from tests.grant_support import GUEST, STAFF, Call, quick_rounds, server, short_limits, until
 from tests.handoff_support import (
     OTHER_STAFF,
     STAFF_USER,
@@ -31,7 +31,7 @@ from tests.handoff_support import (
 from tests.livekit_socket import SocketServer
 from tests.test_grant_withdraw import _held_call, _Session
 
-__all__ = ["server", "short_limits"]
+__all__ = ["quick_rounds", "server", "short_limits"]
 UP = rtc.ConnectionState.CONN_CONNECTED
 DOWN = rtc.ConnectionState.CONN_RECONNECTING
 
@@ -124,6 +124,7 @@ async def test_a_commit_that_arrives_while_reconnecting_waits_for_the_connection
         await until(lambda: h.handoff.transferred, 5)
 
 
+@pytest.mark.usefixtures("quick_rounds")
 async def test_an_expiry_while_reconnecting_removes_before_it_releases(
     server: SocketServer,
     site: FakeSite,
@@ -134,11 +135,14 @@ async def test_an_expiry_while_reconnecting_removes_before_it_releases(
         h.handoff._hold = 30
         await _join(call, h)
         await until(lambda: hold.held)
-        server.plan["RemoveParticipant"] = [0.8, "ok"]
+        server.plan["RemoveParticipant"] = [0.2, "ok"]
         _worker(call, h, DOWN)
         site.now += timedelta(minutes=6)
         await until(lambda: "RemoveParticipant" in server.methods())
+        await until(lambda: not h.handoff._dropping)
+        await asyncio.sleep(0.2)  # the removal is answered, and some rounds
         assert hold.held
+        await call.past_the_hold_limit()
         await until(lambda: not hold.held, 5)
 
 
@@ -210,10 +214,10 @@ async def test_a_reopened_call_does_not_release_inside_the_next_hold(
 
 
 async def _gated(server: SocketServer) -> tuple[Call, list[str]]:
-    """A call in the hold with one person nobody can show to be silent."""
+    """A call with the AI live and one person nobody can show to be silent."""
     server.plan["RemoveParticipant"] = ["fail"]
     call = Call(server)
-    await call.escalated()
+    await call.connecting()
     call.sup._unshown = {"staff-9"}
     return call, []
 

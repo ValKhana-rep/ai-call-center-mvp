@@ -4,6 +4,7 @@ real ``HandoffRuntime`` and the real supervisor over the real ``LiveKitAPI`` on 
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -13,7 +14,7 @@ import pytest
 from receptionist import call_contract as cc
 from receptionist.config import ApiCredential
 from tests.contract_fake import FakeSite
-from tests.grant_support import Call, server, short_limits, until
+from tests.grant_support import Call, quick_rounds, server, short_limits, until
 from tests.handoff_support import (
     COMPLETE,
     OTHER_STAFF,
@@ -26,7 +27,7 @@ from tests.handoff_support import (
 )
 from tests.livekit_socket import SocketServer
 
-__all__ = ["server", "short_limits"]
+__all__ = ["quick_rounds", "server", "short_limits"]
 
 
 def _completions(site: FakeSite) -> int:
@@ -210,6 +211,7 @@ async def test_the_withdrawn_admission_keeps_the_ai_held_and_the_next_one_holds_
         assert h.holds == [True, True]  # this runtime holds again for the new admission
 
 
+@pytest.mark.usefixtures("quick_rounds")
 @pytest.mark.usefixtures("short_limits")
 async def test_the_handoff_releases_no_hold_while_somebody_is_not_shown_silent(
     server: SocketServer,
@@ -242,13 +244,18 @@ async def test_the_handoff_releases_no_hold_while_somebody_is_not_shown_silent(
         await until(lambda: "floor.staff_unshown" in call.audits)
         await h.settle()
         assert h.holds == [True]
-        # Answered at last: the next release goes through.
+        # Answered at last: the release goes through once the table has the AI live (T31).
         server.plan["RemoveParticipant"] = ["ok"]
         h.room.participants[OTHER_STAFF].track_publications["TR_0"].muted = False
         h.room.touch("track_unmuted")
         h.room.participants[OTHER_STAFF].track_publications["TR_0"].muted = True
         h.room.touch("track_muted")
+        await until(lambda: not call.sup._unshown)
+        await asyncio.sleep(0.2)
+        assert False not in h.holds
+        await call.past_the_hold_limit()
         await until(lambda: h.holds[-1] is False)
+        assert call.state == cc.STATE_AI_ACTIVE
     await call.close()
 
 
