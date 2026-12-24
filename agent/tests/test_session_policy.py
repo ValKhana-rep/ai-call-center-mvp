@@ -225,7 +225,7 @@ def test_the_worker_binds_then_connects_then_starts_the_first_session() -> None:
             "await runtime.start()",
             "await ctx.connect()",
             "keep_rpc_untraced(",
-            "await factory.start(",
+            "await factory.start_first(",  # the first start, within its limit (P-426)
             "route.register(",
         )
     )

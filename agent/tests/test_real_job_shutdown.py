@@ -62,6 +62,9 @@ class _Factory:
         self.starts += 1
         return _ModelSession()
 
+    async def start_first(self, seed: Any) -> _ModelSession:  # the entrypoint's first start (P-426)
+        return await self.start(seed)
+
 
 class Call:
     """One call of the real entrypoint, the guest already in the room."""

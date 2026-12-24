@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, llm
@@ -28,8 +28,16 @@ if TYPE_CHECKING:
 
 # The time the cleanup of a start that raised may take before the call goes on (S1-4c F1, round 6).
 START_CLEANUP_LIMIT_S = 3.0
+# The first start's limit (P-426): one attempt, where a later start has two. Not measured yet.
+FIRST_START_LIMIT_S: Final = 20.0
 # Cleanups that outlived their limit and are still running.
-_cleanups: set[asyncio.Task[bool]] = set()
+_cleanups: set[asyncio.Future[Any]] = set()
+
+
+def _settled(task: asyncio.Future[Any]) -> None:
+    _cleanups.discard(task)
+    if not task.cancelled():
+        task.exception()  # read here: a start given up has no caller to raise it
 
 
 def silence_failed_start(session: AgentSession[Any]) -> bool:
@@ -235,6 +243,7 @@ class ModelSessionFactory:
         self._history_sink = history_sink
         self.starts = 0
         self.started: list[ModelSession] = []
+        self._given_up: list[AgentSession[Any]] = []
 
     async def start(
         self,
@@ -254,6 +263,8 @@ class ModelSessionFactory:
         model = ModelSession(session, self._usage_sink, self._history_sink, agent=agent)
         try:
             await start_session(session, agent, self._room, guest_identity=self._guest_identity)
+            if any(item is session for item in self._given_up):  # back after its limit
+                raise TimeoutError("the first start came back after its limit")
         except BaseException:  # a raise, or the shutdown's cancel
             # S1-4c F2: an action it sent cannot be ruled out. Its close never finishes, so its
             # bookings read as "unsettled" for the rest of the call. F1's cleanup still runs.
@@ -264,20 +275,50 @@ class ModelSessionFactory:
         self.started.append(model)
         return model
 
+    async def start_first(self, seed: llm.ChatContext | None = None) -> ModelSession:
+        """The first start within FIRST_START_LIMIT_S; a start given up is never adopted."""
+        began: list[AgentSession[Any]] = []
+        task = asyncio.ensure_future(self.start(seed, before_start=began.append))
+        _cleanups.add(task)
+        task.add_done_callback(_settled)
+        try:
+            await asyncio.wait({task}, timeout=FIRST_START_LIMIT_S)
+        except asyncio.CancelledError:
+            await self._give_up(task, began)
+            raise
+        if task.done():
+            return task.result()
+        await self._give_up(task, began)
+        raise TimeoutError("the first AI session did not start in time")
+
+    async def _give_up(self, task: asyncio.Task[Any], began: list[Any]) -> None:
+        if task.done():  # it came back while this call was cancelled: closed, never adopted
+            if not task.cancelled() and task.exception() is None:
+                await self.discard(task.result())
+            return
+        for session in began:  # none when the start never reached the SDK
+            self._given_up.append(session)
+            self._report_failed(session)  # missing and silent before anything settles the call
+        task.cancel()
+        await asyncio.wait({task}, timeout=START_CLEANUP_LIMIT_S)
+
     async def discard(self, model: ModelSession) -> None:
         """A session that started but may not run (its spend guard could not be bound): the same
         cleanup as a start that raised. Its usage is missing, and its bookings stay unsettled."""
         await self._discard(model.session)
 
-    async def _discard(self, session: AgentSession[None]) -> None:
-        """A start that raised (round 6): silenced and recorded at once, then closed. The session
-        is reported gone only when the cleanup finished within its limit."""
+    def _report_failed(self, session: AgentSession[Any]) -> None:
         silent = silence_failed_start(session)
         if self._on_start_failed is not None:
             try:
                 self._on_start_failed(session, silent)
             except Exception as exc:  # the cleanup still runs, and the start's error is kept
                 logger.warning("failed start not recorded (%s)", type(exc).__name__)
+
+    async def _discard(self, session: AgentSession[None]) -> None:
+        """A start that raised (round 6): silenced and recorded at once, then closed. The session
+        is reported gone only when the cleanup finished within its limit."""
+        self._report_failed(session)
         if await close_failed_start(session) and self._on_start_gone is not None:
             self._on_start_gone(session)
 

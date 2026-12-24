@@ -130,3 +130,60 @@ def test_nothing_replaces_the_entrypoint_or_the_stop_signal() -> None:
     assert not re.search(r"^STOPSIGNAL\b", containerfile, re.M), "no STOPSIGNAL in Containerfile"
     entrypoints = re.findall(r"^ENTRYPOINT (.*)$", containerfile, re.M)
     assert entrypoints == ['["/usr/local/bin/acc-receptionist-entrypoint.sh"]']
+
+
+# --- the worker's connect retries (P-426) -------------------------------------------------------
+# WORKER_MAX_RETRY is derived from three limits: the connect timeout, the longest call and the
+# finalize window. The SDK pauses min(2 n, 10) s before each retry and gives up after max_retry
+# tries (livekit-agents 1.8.12, worker.py _connection_task; agent/tests checks that formula).
+
+AGENT_PY = ROOT / "agent" / "src" / "receptionist" / "agent.py"
+DERIVE_AGAIN = "derive WORKER_MAX_RETRY again (agent.py) from the three limits"
+
+
+def _int_const(path: Path, name: str) -> int:
+    match = re.search(rf"^{name}: Final = (\d[\d_]*)\b", _text(path), re.M)
+    assert match, f"{name} not found in {path.name}"
+    return _int_literal(match.group(1))
+
+
+def _contract_ms(name: str) -> int:
+    match = re.search(rf'"{name}": (\d[\d_]*)', _text(CALL_CONTRACT))
+    assert match, f"{name} not found in call_contract.py"
+    return _int_literal(match.group(1))
+
+
+def _global_max_call_s() -> int:
+    return _int_const(GUEST_CONTRACT, "GLOBAL_MAX_CALL_S")
+
+
+def _finalize_window_s() -> int:
+    return _contract_ms("finalize_window_ms") // 1000
+
+
+def _sdk_pauses_s(tries: int) -> int:
+    """Seconds the SDK pauses over ``tries`` tries: min(2 n, 10) before the try n + 1."""
+    return sum(min(2 * n, 10) for n in range(tries))
+
+
+def test_the_server_is_given_the_retry_limit_constant() -> None:
+    assert "server = AgentServer(max_retry=WORKER_MAX_RETRY)" in _text(AGENT_PY)
+
+
+def test_the_pauses_cover_connect_the_longest_call_and_the_finalize_window() -> None:
+    tries = _int_const(AGENT_PY, "WORKER_MAX_RETRY")
+    needed = _connect_timeout_s() + _global_max_call_s() + _finalize_window_s()
+    assert _sdk_pauses_s(tries) >= needed, (
+        f"{tries} tries pause {_sdk_pauses_s(tries)} s, below connect {_connect_timeout_s()} s "
+        f"+ longest call {_global_max_call_s()} s + finalize window {_finalize_window_s()} s "
+        f"= {needed} s: {DERIVE_AGAIN}"
+    )
+
+
+def test_the_longest_call_limit_is_the_global_one() -> None:
+    assert _contract_ms("max_call_ms") == _global_max_call_s() * 1000
+
+
+def test_the_three_limits_are_the_ones_the_retry_limit_was_derived_from() -> None:
+    limits = (_connect_timeout_s(), _global_max_call_s(), _finalize_window_s())
+    assert limits == (130, 900, 600), f"the limits are {limits}: {DERIVE_AGAIN}"
