@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -1862,3 +1863,114 @@ def test_create_site_adds_the_wren_overlay_on_opt_in(tmp_path: Path) -> None:
     assert lines[-1].endswith("deploy/compose/compose.wren-frontend.yaml"), lines
     # The compose args carry the full path by design; the log lines before them must not.
     assert tmp_path.as_posix() not in "\n".join(lines[: lines.index("docker")])
+
+
+# ---- P-124: the release tree is readable by the container user, also when an old tree is reused --
+
+
+def _git_release_repo(root: Path) -> tuple[Path, str]:
+    """A throwaway repository with an apps/ai_call_center tree, and the sha of its only commit."""
+    repo = root / "repo"
+    app = repo / "apps" / "ai_call_center" / "ai_call_center"
+    app.mkdir(parents=True)
+    (app / "__init__.py").write_text("__version__ = '0'\n", encoding="utf-8")
+    (app / "hooks.py").write_text("def on_install():\n    return None\n", encoding="utf-8")
+    git = ["git", "-C", repo.as_posix()]
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.test"]
+    subprocess.run([*git, "init", "-q"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [*git, *identity, "commit", "-q", "-m", "fixture"], check=True, capture_output=True
+    )
+    head = subprocess.run(  # noqa: S603
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    )
+    return repo, head.stdout.strip()
+
+
+def _container_unreadable(rel: Path) -> list[str]:
+    """Paths under the release tree that other users cannot read (files) or search (directories)."""
+    bad: list[str] = []
+    for path in [rel, *rel.rglob("*")]:
+        need = (stat.S_IROTH | stat.S_IXOTH) if path.is_dir() else stat.S_IROTH
+        if path.stat().st_mode & need != need:
+            bad.append(path.relative_to(rel).as_posix() or ".")
+    return bad
+
+
+def _simulate_old_build_modes(rel: Path) -> None:
+    """Owner-only modes, as a tree built under umask 077 is left."""
+    for path in [rel, *rel.rglob("*")]:
+        os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+
+@needs_bash
+@needs_git
+def test_release_tree_built_under_umask_077_is_container_readable(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    result = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n'
+        'printf "caller umask %s\\n" "$(umask)"\n'
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "caller umask 0077" in result.stdout, "the build must not change the caller's umask"
+    assert _container_unreadable(rel) == []
+    revision = (rel / "apps" / "ai_call_center" / "REVISION").read_text(encoding="utf-8")
+    assert revision.strip() == sha
+
+
+@needs_bash
+@needs_git
+def test_a_reused_tree_with_owner_only_modes_is_made_readable_and_still_verifies(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    _simulate_old_build_modes(rel)
+    assert _container_unreadable(rel), "precondition: the old tree is not readable"
+    reused = sandbox.run(
+        f'build_release_tree "{sha}" "{rel.as_posix()}"\n'
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+    )
+    assert reused.returncode == 0, reused.stderr
+    assert "already built and verified" in reused.stdout
+    assert _container_unreadable(rel) == []
+
+
+@needs_bash
+@needs_git
+def test_releases_folder_others_cannot_search_is_refused_before_any_change(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    _simulate_old_build_modes(rel)
+    releases = sandbox.acc / "releases"
+    os.chmod(releases, 0o700)
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert result.returncode != 0
+    assert "REFUSED" in result.stderr
+    assert "releases" in result.stderr
+    assert _container_unreadable(rel), "refusing must not change the tree"
+
+
+def test_readability_is_proven_in_step_b_before_the_backup_and_recreate() -> None:
+    proof = TEXT.index('release_tree_readable "$REL"')
+    assert proof < TEXT.index("# ---- c) NEW pre-refresh backup")
+    assert proof < TEXT.index("# ---- d) repoint the overlay")

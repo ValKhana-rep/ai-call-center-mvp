@@ -730,6 +730,41 @@ PY
   chmod 600 "$ev"
 }
 
+build_release_tree() {  # build_release_tree <FULL> <REL>: keep a verified tree, else build it (step b)
+  local full="$1" rel="$2" src="$2/apps/ai_call_center"
+  if [ -f "$rel/MANIFEST.sha256" ] && (cd "$src" && sha256sum --check --quiet "$rel/MANIFEST.sha256") 2>/dev/null; then
+    say "   release already built and verified; skipping"
+    return 0
+  fi
+  rm -rf "$rel.partial"
+  (
+    # umask 022 for this tree only, in its own subshell: the container's user must be able to read it (P-124).
+    # The caller's umask (077) stays for the backup, the snapshots and the evidence.
+    umask 022
+    mkdir -p "$rel.partial"
+    git -C "$REPO" archive --format=tar "$full" apps/ai_call_center | tar -x -C "$rel.partial"
+    printf '%s\n' "$full" > "$rel.partial/apps/ai_call_center/REVISION"
+    (cd "$rel.partial/apps/ai_call_center" && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum | sed 's#  \./#  #') > "$rel.partial/MANIFEST.sha256"
+  )
+  rm -rf "$rel"
+  mv "$rel.partial" "$rel"
+  (cd "$src" && sha256sum --check --quiet "$rel/MANIFEST.sha256")
+  say "   built and verified: $(wc -l < "$rel/MANIFEST.sha256") files"
+}
+
+release_tree_readable() {  # release_tree_readable <REL>: set u=rwX,go=rX on the tree and prove it (P-124), before any recreate
+  local rel="$1" releases bad
+  releases="$(dirname "$rel")"
+  if [ -n "$(find "$releases" -maxdepth 0 ! -perm -o=x)" ]; then
+    die "the releases folder $releases is not searchable by other users, so the container user cannot reach the release tree. Make it searchable (chmod o+x) and rerun. Nothing has been changed yet."
+  fi
+  chmod -R u=rwX,go=rX "$rel" || die "cannot set readable modes on $rel. Nothing has been changed yet."
+  bad="$(find "$rel" \( -type d ! -perm -o=rx \) -o \( ! -type d ! -perm -o=r \) -print)"
+  if [ -n "$bad" ]; then
+    die "release tree $rel has entries the container user cannot read or search (first: $(printf '%s\n' "$bad" | sed -n 1p)). Nothing has been changed yet."
+  fi
+}
+
 # Test hook: ACC_REFRESH_SOURCE_ONLY=1 stops here, after the function definitions, so tests can call the helpers.
 if [ "${ACC_REFRESH_SOURCE_ONLY:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
@@ -819,19 +854,11 @@ NEW_SRC="$REL/apps/ai_call_center"
 warn_if_prev_is_target
 say "b) release tree $REL (git archive, REVISION marker, sha256 manifest)"
 if [ "$DRY" = 1 ]; then
-  printf '  [dry-run] git archive %s apps/ai_call_center | tar -x -C %s.partial; write REVISION and MANIFEST.sha256; move to %s\n' "$FULL" "$REL" "$REL"
-elif [ -f "$REL/MANIFEST.sha256" ] && (cd "$NEW_SRC" && sha256sum --check --quiet "$REL/MANIFEST.sha256") 2>/dev/null; then
-  say "   release already built and verified; skipping"
+  printf '  [dry-run] git archive %s apps/ai_call_center | tar -x -C %s.partial (umask 022); write REVISION and MANIFEST.sha256; move to %s; chmod -R u=rwX,go=rX and prove it readable\n' "$FULL" "$REL" "$REL"
 else
-  rm -rf "$REL.partial"
-  mkdir -p "$REL.partial"
-  git -C "$REPO" archive --format=tar "$FULL" apps/ai_call_center | tar -x -C "$REL.partial"
-  printf '%s\n' "$FULL" > "$REL.partial/apps/ai_call_center/REVISION"
-  (cd "$REL.partial/apps/ai_call_center" && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum | sed 's#  \./#  #') > "$REL.partial/MANIFEST.sha256"
-  rm -rf "$REL"
-  mv "$REL.partial" "$REL"
-  (cd "$NEW_SRC" && sha256sum --check --quiet "$REL/MANIFEST.sha256")
-  say "   built and verified: $(wc -l < "$REL/MANIFEST.sha256") files"
+  build_release_tree "$FULL" "$REL"
+  release_tree_readable "$REL"
+  say "   release tree readable by the container user (u=rwX,go=rX)"
 fi
 
 # ---- c) NEW pre-refresh backup and pre-state ----------------------------------------------------------------------
