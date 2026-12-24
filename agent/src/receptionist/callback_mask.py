@@ -7,7 +7,7 @@ ticket text and the summaries (the caller of this module decides where). The rul
   "disgrace" or "Gracey". Its letters may be spelled out with one to three separator characters
   (spaces, dots, commas or hyphens) between two letters, and nothing else.
 - The parts of a name of up to four words are masked as whole words too (three letters or more).
-  Limitation L-GZ (written, the number is the owner's): a part that is also a common word is not
+  Limitation L-95: a part that is also a common word is not
   masked as a part, so "Will" of "Will Smith" stays readable, while for "May Jones" every "may" is
   masked (a date reading of "May" next to a digit is still kept).
 - A month name ("May") next to a digit is a date ("May 3", "3 May 2027") and is left alone. A name
@@ -24,13 +24,13 @@ ticket text and the summaries (the caller of this module decides where). The rul
   accepts). The transcript's other rules (booking references, digit runs) are NOT applied here, so
   ticket ids, dates and prices are never changed by this module.
 
-Limitations (written, the numbers are the owner's):
+Limitations:
 
-- **L-GX** A held number is also masked in its other national or international form only for UK
+- **L-90** A held number is also masked in its other national or international form only for UK
   numbers (0... and +44...). For every other country, only the form the caller gave is masked: with
   +1 555 010 1234 held, 555 010 1234 stays readable. A UK number held in the 0044 form is masked
   only in that form. The transcript's general digit rules still apply.
-- **L-GY** A repeat word ("double", "triple", "treble") is matched loosely over a run of two or
+- **L-94** A repeat word ("double", "triple", "treble") is matched loosely over a run of two or
   more equal digits, so other digits can be masked too: "double five one two three four" is masked
   for a held 5551234, and "room two double zero" for 2000000. The opposite also happens: in "five
   double five one two three four" the first "five" stays readable.
