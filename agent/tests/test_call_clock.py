@@ -286,6 +286,9 @@ class _Entry:
                 entry.sessions.append(session)
                 return session
 
+            async def start_first(self, seed: Any) -> _Session:  # the first start (P-426)
+                return await self.start(seed)
+
         class _Runtime:
             def __init__(self, *_args: Any, **_kwargs: Any) -> None:
                 self.state = "active" if started else "new"

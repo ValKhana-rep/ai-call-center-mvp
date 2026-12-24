@@ -148,6 +148,9 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             events.append("factory.start")
             return SimpleNamespace(closed=False)
 
+        async def start_first(self, seed: Any) -> Any:  # the entrypoint's first start (P-426)
+            return await self.start(seed)
+
     class FakeSupervisor:
         def __init__(self, ports: Any, **kwargs: Any) -> None:
             self.ports = ports

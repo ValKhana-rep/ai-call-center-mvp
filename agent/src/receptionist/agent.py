@@ -825,7 +825,9 @@ def pin_caller(
     return caller_identity
 
 
-server = AgentServer()
+# Connect retries (P-426): 180 tries pause 1770 s, over the 1630 s the drain must outlast.
+WORKER_MAX_RETRY: Final = 180
+server = AgentServer(max_retry=WORKER_MAX_RETRY)
 
 
 call_binder: CallBinder = GuestLedgerBinder()
@@ -1185,7 +1187,7 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     started = False
     try:
-        first = await factory.start(build_first_seed(recovery.wren_block))
+        first = await factory.start_first(build_first_seed(recovery.wren_block))
     except Exception as exc:
         logger.warning("ai session could not be started (%s)", type(exc).__name__)
         # T03 while connecting; with the caller already connected, row C15 (S1-4c F1).
