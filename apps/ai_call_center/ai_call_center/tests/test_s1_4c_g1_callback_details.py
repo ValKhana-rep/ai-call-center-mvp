@@ -11,16 +11,22 @@ HTTP response asserts status and code only.
 """
 
 import hashlib
+import io
 import json
+from contextlib import redirect_stdout
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.core.doctype.access_log.access_log import make_access_log
+from frappe.deferred_insert import save_to_db
+from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, now_datetime
 
 from ai_call_center import boundary, callback_details, journal
 from ai_call_center.api import ticket as ticket_api  # registers the ticket tools
 from ai_call_center.boundary import AI_AUTOMATION, AI_RECEPTIONIST, InvalidRequest
+from ai_call_center.patches.v0_1 import mask_callback_access_log_filters as access_log_patch
 from ai_call_center.tests.callback_details_support import (
 	CANARY_NAME,
 	CANARY_NUMBER,
@@ -1054,3 +1060,100 @@ class CallbackDetailsTestCase(CallbackDetailsFixtures, BoundaryTestCase):
 			text = json.dumps({k: str(v) for k, v in row.items()}, default=str)
 			for needle in (CANARY_NAME, "Quillfeather", "15550100777", "0100777"):
 				self.assertNotIn(needle, text)
+
+
+ACCESS_LOG = "Access Log"
+FILTER_MARKER = "[removed: a filter on the callback name or number]"
+
+
+class Unprintable:
+	def __str__(self) -> str:
+		raise RuntimeError(CANARY_NUMBER)
+
+
+class TestAccessLogCallbackFilters(FrappeTestCase):
+	"""L-68: Access Log keeps the filter of an export, past the retention job. A filter on the callback name or number
+	is replaced by a marker before the row is inserted. In test mode ``make_access_log`` uses ``db_insert``, which runs
+	no doc event, so these tests take the production path (``deferred_insert`` then ``save_to_db``) or ``insert``."""
+
+	def setUp(self) -> None:
+		frappe.set_user("Administrator")
+
+	def exported(self, filters: Any) -> str | None:
+		"""The stored ``filters`` of the row one export leaves in production."""
+		marker = unique("l68")
+		with patch.object(frappe, "in_test", False):
+			make_access_log(doctype=TICKET, file_type="CSV", report_name=marker, filters=filters)
+		save_to_db()
+		rows = frappe.get_all(ACCESS_LOG, filters={"report_name": marker}, fields=["name", "filters"])
+		self.assertEqual(len(rows), 1, "the audit row is kept")
+		return rows[0].filters
+
+	def inserted(self, filters: Any) -> str | None:
+		doc = frappe.get_doc({"doctype": ACCESS_LOG, "user": "Administrator", "filters": filters})
+		return doc.insert(ignore_permissions=True).filters
+
+	def test_an_export_filtered_on_the_name_or_number_stores_the_marker_only(self) -> None:
+		for filters in (
+			json.dumps([[TICKET, NUMBER, "=", CANARY_NUMBER_STORED]]),
+			[[TICKET, NAME, "like", f"%{CANARY_NAME}%"]],
+			{NUMBER: CANARY_NUMBER_STORED, "status": "Open"},
+			f"`tab{TICKET}`.`{NAME.upper()}` = '{CANARY_NAME}'",
+		):
+			with self.subTest(filters=type(filters).__name__):
+				self.assertEqual(self.exported(filters), FILTER_MARKER)
+
+	def test_a_list_or_dict_value_on_the_document_is_replaced_whole(self) -> None:
+		self.assertEqual(self.inserted([[TICKET, NUMBER, "=", CANARY_NUMBER_STORED]]), FILTER_MARKER)
+		self.assertEqual(self.inserted({NAME: CANARY_NAME}), FILTER_MARKER)
+
+	def test_other_filters_are_kept(self) -> None:
+		filters = json.dumps([[TICKET, "status", "=", "Open"]])
+		self.assertEqual(self.exported(filters), filters)
+		self.assertIsNone(self.exported(None))
+
+	def test_a_text_that_cannot_be_checked_is_replaced_and_nothing_is_raised_or_logged(self) -> None:
+		doc = frappe._dict(filters=Unprintable())
+		with patch.object(frappe, "log_error") as log_error, patch.object(frappe, "logger") as logger:
+			callback_details.mask_access_log(doc)
+		self.assertEqual(doc.filters, FILTER_MARKER)
+		log_error.assert_not_called()
+		logger.assert_not_called()
+
+	def old_row(self, filters: str) -> str:
+		"""A row written before this change: ``db_insert`` runs no doc event."""
+		doc = frappe.get_doc({"doctype": ACCESS_LOG, "user": "Administrator", "filters": filters})
+		doc.set_new_name()
+		doc.creation = doc.modified = add_days(now_datetime(), -3)
+		doc.owner = doc.modified_by = "Administrator"
+		doc.db_insert()
+		return str(doc.name)
+
+	def stored(self, name: str) -> Any:
+		return frappe.db.get_value(ACCESS_LOG, name, ["filters", "modified"], as_dict=True)
+
+	def run_patch(self) -> str:
+		output = io.StringIO()
+		with redirect_stdout(output):
+			access_log_patch.execute()
+		return output.getvalue().strip()
+
+	def test_the_patch_masks_old_rows_keeps_modified_and_a_second_run_changes_nothing(self) -> None:
+		by_name = self.old_row(f"{{'{NAME}': '{CANARY_NAME}'}}")
+		by_number = self.old_row(json.dumps([[TICKET, NUMBER, "=", CANARY_NUMBER_STORED]]))
+		other = self.old_row(json.dumps([[TICKET, "status", "=", "Open"]]))
+		before = {name: self.stored(name) for name in (by_name, by_number, other)}
+		total = frappe.db.count(ACCESS_LOG)
+
+		output = self.run_patch()
+		self.assertRegex(output, r"^callback filter mask: [0-9]+ Access Log row\(s\)$")
+		self.assertGreaterEqual(int(output.split()[3]), 2)
+		canary_free(output, "the patch output")
+		for name in (by_name, by_number):
+			self.assertEqual(self.stored(name).filters, FILTER_MARKER)
+		self.assertEqual(self.stored(other), before[other])
+		for name in (by_name, by_number):
+			self.assertEqual(self.stored(name).modified, before[name].modified)
+		self.assertEqual(frappe.db.count(ACCESS_LOG), total, "no row is removed")
+
+		self.assertEqual(self.run_patch(), "callback filter mask: 0 Access Log row(s)")
