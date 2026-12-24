@@ -1,4 +1,15 @@
-"""Fail when a PR removes or renames a Frappe test, or lowers a module's test count.
+"""Fail when a PR removes, renames or moves a test, or lowers a module's test count.
+
+Covers the Frappe app's test modules and the agent's test modules (``agent/tests`` and
+``agent/lane``, files named ``test_*.py``, subfolders included). Agent modules are named by their
+dotted path (``agent.tests.test_foo``). The agent's tests are mostly module-level
+``async def test_...``, which the planner's indented-only regex does not see, so agent modules use
+their own definition regex (``AGENT_TEST_DEF_RE``, column 0 or indented). The planner's regex and
+``ci_frappe_shards`` are unchanged. Agent discovery is a text scan like the planner's, not ``ast``:
+the root-checks step runs the system ``python3`` (3.12, no ``setup-python``), and the agent's
+sources use Python 3.14 syntax (PEP 758, ``except A, B:``) that 3.12 cannot parse. Known limit of
+the text scan: a ``def test...`` line inside a triple-quoted string counts as a test, at the base
+and at HEAD alike, so removing such a line needs the trailer.
 
 The shard floors (``scripts/ci_frappe_shards.py``) are counted from the test files on disk, so a
 PR that deletes a test also lowers its own floor. ``ci/frappe_min_tests.txt`` was the committed
@@ -51,6 +62,10 @@ TRAILER_RE = re.compile(r"^Test-removal:[ \t]*([^:\s]+):[ \t]*(\S.*?)[ \t]*$", r
 CLASS_HEADER_RE = re.compile(r"^[ \t]*class[ \t]+(\w+)")
 DEF_NAME_RE = re.compile(r"def[ \t]+(test\w*)")
 MODULE_DEF_RE = re.compile(r"(?:async[ \t]+)?def[ \t]")
+AGENT_TEST_DIRS = ("agent/tests", "agent/lane")
+AGENT_PREFIX = "agent."
+# A test definition at any column: agent module-level ``async def test_...`` and methods alike.
+AGENT_TEST_DEF_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+test\w*[ \t]*\(", re.MULTILINE)
 
 # (dotted module, class name or "" at module level, test method name). A static definition, not a
 # runtime ID: parametrised cases and subTest bodies do not change it.
@@ -79,10 +94,55 @@ def _extract_app(rev: str, tmp: str) -> Path:
     return Path(tmp) / APP_REL
 
 
-def counts_at(rev: str) -> dict[str, int]:
-    """Static test-method count per module at ``rev``, via the shared planner counter."""
+def _agent_module(rel: str) -> str:
+    """Dotted module name of a repo-relative agent test file: ``agent/tests/test_x.py``."""
+    return rel.removesuffix(".py").replace("/", ".")
+
+
+def _is_agent(module: str) -> bool:
+    return module.startswith(AGENT_PREFIX)
+
+
+def _agent_test_sources(rev: str) -> dict[str, str]:
+    """Agent test-module sources at ``rev``, keyed by dotted module name.
+
+    Only ``test_*.py`` files below each agent test directory (subfolders included) are test
+    modules; helpers such as ``conftest.py`` and support modules are not counted, as in the planner.
+    A directory missing at ``rev`` (a base from before the agent tests) contributes nothing: each is
+    probed with ``git ls-tree`` first, because ``git archive`` fails on a pathspec that matches no
+    file. The working tree is never read.
+    """
+    present = [
+        directory
+        for directory in AGENT_TEST_DIRS
+        if git("ls-tree", "-r", "--name-only", rev, "--", directory).strip()
+    ]
+    if not present:
+        return {}
+    archive = git("archive", "--format=tar", rev, "--", *present)
+    sources: dict[str, str] = {}
     with tempfile.TemporaryDirectory() as tmp:
-        return shards.count_all(_extract_app(rev, tmp))
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(tmp, filter="data")
+        for directory in present:
+            for path in sorted((Path(tmp) / directory).rglob("test_*.py")):
+                if path.is_file():
+                    rel = path.relative_to(tmp).as_posix()
+                    sources[_agent_module(rel)] = path.read_text(encoding="utf-8")
+    return sources
+
+
+def counts_at(rev: str) -> dict[str, int]:
+    """Static test-method count per module at ``rev``.
+
+    Frappe modules use the shared planner counter. Agent modules count the same way, with
+    ``AGENT_TEST_DEF_RE``, so a count and its identities always agree.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        counts = shards.count_all(_extract_app(rev, tmp))
+    for module, source in _agent_test_sources(rev).items():
+        counts[module] = len(AGENT_TEST_DEF_RE.findall(source))
+    return counts
 
 
 def _indent(line: str) -> int:
@@ -96,8 +156,10 @@ def _enclosing_class(lines: Sequence[str], index: int, indent: int) -> str:
     in a helper inside a class is attributed to that class. Blank and comment lines are skipped.
     Only a real module-level def ends the walk at column 0; any other column-0 line (for example a
     dedented line inside a triple-quoted string in a class body) is passed over, not taken as module
-    level.
+    level. A def at column 0 (an agent module-level test) has no enclosing class: "" at once.
     """
+    if indent == 0:
+        return ""
     threshold = indent
     for j in range(index - 1, -1, -1):
         line = lines[j]
@@ -118,19 +180,22 @@ def _enclosing_class(lines: Sequence[str], index: int, indent: int) -> str:
     return ""
 
 
-def method_identities(source: str) -> Counter[tuple[str, str]]:
+def method_identities(
+    source: str, pattern: re.Pattern[str] = shards.TEST_METHOD_RE
+) -> Counter[tuple[str, str]]:
     """(class, method) for every test method definition in one module, as a multiset.
 
-    Discovery is the planner's own regex (``shards.TEST_METHOD_RE``), so the total always equals
-    ``shards.count_test_methods(source)``. Inheritance is not resolved: a subclass has an identity
-    only for the defs it writes itself, so an inherited method is counted once, at its definition.
-    Two identical (class, method) definitions are two identities, so a removal of one still fails.
+    Discovery is the planner's own regex by default (``shards.TEST_METHOD_RE``), so the Frappe total
+    always equals ``shards.count_test_methods(source)``. Agent modules pass ``AGENT_TEST_DEF_RE``.
+    Inheritance is not resolved: a subclass has an identity only for the defs it writes itself, so
+    an inherited method is counted once, at its definition. Two identical (class, method)
+    definitions are two identities, so a removal of one still fails.
     """
     lines = source.split("\n")  # same line numbering as the count("\n") below
     found: Counter[tuple[str, str]] = Counter()
-    for match in shards.TEST_METHOD_RE.finditer(source):
+    for match in pattern.finditer(source):
         definition = DEF_NAME_RE.search(match.group(0))
-        if definition is None:  # cannot happen: TEST_METHOD_RE only matches "def test"
+        if definition is None:  # cannot happen: both patterns only match "def test"
             continue
         index = source.count("\n", 0, match.start())
         cls = _enclosing_class(lines, index, _indent(lines[index]))
@@ -139,7 +204,7 @@ def method_identities(source: str) -> Counter[tuple[str, str]]:
 
 
 def identities_at(rev: str) -> Counter[Identity]:
-    """Every test method definition at ``rev`` as a (module, class, method) multiset."""
+    """Every test method at ``rev`` as a (module, class, method) multiset, Frappe and agent."""
     found: Counter[Identity] = Counter()
     with tempfile.TemporaryDirectory() as tmp:
         app = _extract_app(rev, tmp)
@@ -147,6 +212,9 @@ def identities_at(rev: str) -> Counter[Identity]:
             source = shards.module_path(module, app).read_text(encoding="utf-8")
             for (cls, method), total in method_identities(source).items():
                 found[(module, cls, method)] += total
+    for module, source in _agent_test_sources(rev).items():
+        for (cls, method), total in method_identities(source, AGENT_TEST_DEF_RE).items():
+            found[(module, cls, method)] += total
     return found
 
 
@@ -246,9 +314,12 @@ def main(argv: list[str] | None = None) -> int:
             " the trailer for the OLD module. The reason is required."
         )
         return 1
+    agent_modules = sum(1 for module in base_counts if _is_agent(module))
+    agent_ids = sum(total for (module, _, _), total in base_ids.items() if _is_agent(module))
     print(
-        f"Test floor check passed: {len(base_counts)} modules at the base, none lowered, "
-        f"{sum(base_ids.values())} test identities kept."
+        f"Test floor check passed: {len(base_counts) - agent_modules} Frappe modules and "
+        f"{agent_modules} agent modules at the base, none lowered; "
+        f"{sum(base_ids.values()) - agent_ids} Frappe and {agent_ids} agent test identities kept."
     )
     return 0
 
