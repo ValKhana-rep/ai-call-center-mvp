@@ -9,6 +9,7 @@ from collections.abc import Callable
 import pytest
 
 from receptionist import call_contract as cc
+from receptionist.call_state import CallStateMachine
 from tests.grant_support import STAFF, Call, server, until
 from tests.livekit_socket import SocketServer
 
@@ -101,3 +102,144 @@ async def test_an_unanswered_revoke_and_removal_end_the_call_with_no_second_voic
     assert "ai.session_start" not in call.log and "ai.release_hold" not in call.log
     await press
     await call.close()
+
+
+# --- the window counts from the start of the check ----------------------------------------------
+
+
+async def test_an_unanswered_revoke_at_the_join_still_gives_staff_the_floor(
+    server: SocketServer,
+) -> None:
+    call = Call(server)
+    await call.escalated()
+    await call.sup.staff_token_request(STAFF)
+    server.plan["UpdateParticipant"] = ["stall", "ok"]
+    call.sup.arm_timers()
+    await call.sup.staff_joined(STAFF, "s1")
+    await until(lambda: call.sup.machine.ctx.floor == cc.FLOOR_STAFF or call.sup.machine.ended)
+    assert call.sup.machine.ctx.floor == cc.FLOOR_STAFF
+    await call.close()
+
+
+def _when_asked(server: SocketServer, method: str, then: Callable[[], None]) -> None:
+    """Run ``then`` once the server has the request: it applied it, and the answer is lost."""
+    server.plan[method] = ["stall", "ok"]
+
+    async def watch() -> None:
+        await until(lambda: method in server.methods()[seen:])
+        then()
+
+    seen = len(server.requests)
+    _watching.add(asyncio.ensure_future(watch()))
+
+
+_watching: set[asyncio.Task[None]] = set()
+
+
+def _unpublished(call: Call) -> None:
+    call.room.remote_participants[STAFF].track_publications.clear()
+
+
+async def _held_after_the_check(call: Call, button: str) -> None:
+    await _press(call, button)
+    await until(lambda: call.sup.machine.ctx.verify == "none" or call.sup.machine.ended, 12)
+    assert not call.sup.machine.ended, call.sup.machine.ctx.end_reason
+    assert call.state == "staff_hold"
+
+
+async def test_hold_goes_on_when_the_answer_of_an_applied_revoke_is_lost(
+    server: SocketServer,
+) -> None:
+    call = await _on_the_call(server)
+    _when_asked(server, "UpdateParticipant", lambda: _unpublished(call))
+    await _held_after_the_check(call, cc.EVENT_CAP_HOLD)
+    await call.close()
+
+
+async def test_hold_goes_on_when_the_mute_is_unanswered(server: SocketServer) -> None:
+    """The revoke is answered; the worker's list drops the track while the mute waits."""
+    call = await _on_the_call(server)
+    _when_asked(server, "MutePublishedTrack", lambda: _unpublished(call))
+    await _held_after_the_check(call, cc.EVENT_CAP_HOLD)
+    await call.close()
+
+
+async def test_return_to_ai_goes_on_when_the_answer_of_an_applied_removal_is_lost(
+    server: SocketServer,
+) -> None:
+    call = await _on_the_call(server)
+    _when_asked(server, "RemoveParticipant", call.room.remote_participants.clear)
+    await _press(call, cc.EVENT_CAP_RETURN_TO_AI)
+    await until(lambda: call.state == cc.STATE_AI_ACTIVE or call.sup.machine.ended, 12)
+    assert call.state == cc.STATE_AI_ACTIVE, call.sup.machine.ctx.end_reason
+    await call.close()
+
+
+async def test_the_mute_has_one_short_limit_for_all_tracks(server: SocketServer) -> None:
+    call = await _on_the_call(server)
+    tracks = call.room.remote_participants[STAFF].track_publications
+    tracks["TR_second"] = tracks[f"TR_{STAFF}"]
+    server.plan["MutePublishedTrack"] = ["stall"]
+    loop = asyncio.get_running_loop()
+    since = loop.time()
+    await call.ports.floor.mute(STAFF)
+    assert loop.time() - since < 0.9
+    await call.close()
+
+
+# --- what stays as it was: the moved timer is cancelled with its check --------------------------
+
+
+async def test_resume_cancels_the_moved_timer_and_the_late_result(server: SocketServer) -> None:
+    call = await _on_the_call(server)  # the track stays listed: the check is still running
+    await _press(call, cc.EVENT_CAP_HOLD)
+    assert cc.TIMER_FLOOR_VERIFY in call.sup.machine.ctx.timers
+    await _press(call, cc.EVENT_CAP_RESUME)
+    assert cc.TIMER_FLOOR_VERIFY not in call.sup.machine.ctx.timers
+    _unpublished(call)  # the cancelled check now succeeds: its result is stale
+    await asyncio.sleep(2.3)
+    assert call.state == cc.STATE_TRANSFERRED and not call.sup.machine.ended
+    await call.close()
+
+
+# --- the bounds when nothing is answered --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("button", "revoke", "at_most"),
+    [
+        (cc.EVENT_CAP_HOLD, "stall", 5.0),
+        (cc.EVENT_CAP_HOLD, 1.9, 5.0),  # answered just in time: then the mute and the check
+        (cc.EVENT_CAP_RETURN_TO_AI, "stall", 7.0),
+        (cc.EVENT_CAP_RETURN_TO_AI, 1.9, 7.0),
+    ],
+    ids=["hold", "hold_slow_revoke", "return", "return_slow_revoke"],
+)
+async def test_the_call_ends_within_the_bound_when_nothing_is_answered(
+    server: SocketServer, button: str, revoke: str | float, at_most: float
+) -> None:
+    """The caller may hear the staff member for this long (README (xv))."""
+    call = await _on_the_call(server)
+    for method in (
+        "MutePublishedTrack",
+        "RemoveParticipant",
+        "UpdateRoomMetadata",
+        "DeleteRoom",
+    ):
+        server.plan[method] = ["stall"]
+    server.plan["UpdateParticipant"] = [revoke]
+    loop = asyncio.get_running_loop()
+    since = loop.time()
+    press = _press(call, button)
+    await _ended(call)
+    took = loop.time() - since
+    print(f"bound {button} revoke={revoke}: {took:.2f}s")
+    assert took <= at_most
+    await press
+    await call.close()
+
+
+def test_a_timer_that_is_not_armed_is_not_started_by_a_restart() -> None:
+    machine = CallStateMachine()
+    machine.restart_timer(cc.TIMER_FLOOR_VERIFY, 1_000)
+    assert cc.TIMER_FLOOR_VERIFY not in machine.ctx.timers

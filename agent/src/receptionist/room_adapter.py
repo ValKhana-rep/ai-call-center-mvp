@@ -59,6 +59,8 @@ HeldSilent = Callable[[list[Any]], bool]
 #
 # Revoke and mute, under the lock: the silence check decides afterwards (fail closed).
 REVOKE_LIMIT_S: Final = 2.0
+# The advisory mute proves nothing: one short limit for all of a person's tracks together.
+MUTE_LIMIT_S: Final = 0.5
 # Grant, under the lock: staff who cannot be heard must not leave the guest in silence.
 GRANT_LIMIT_S: Final = 2.0
 GRANT_TRIES: Final = 2
@@ -202,25 +204,26 @@ class LiveKitFloorPorts:
         participant = self._room.remote_participants.get(identity)
         if participant is None:
             return
-        for pub in list(participant.track_publications.values()):
-            if pub.kind != rtc.TrackKind.KIND_AUDIO:
-                continue
-            if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
-                continue
-            try:
-                await _within(
-                    REVOKE_LIMIT_S,
-                    self._api.room.mute_published_track(
-                        MuteRoomTrackRequest(
-                            room=self._room_name,
-                            identity=identity,
-                            track_sid=pub.sid,
-                            muted=True,
+        try:
+            async with asyncio.timeout(MUTE_LIMIT_S):
+                for pub in list(participant.track_publications.values()):
+                    if pub.kind != rtc.TrackKind.KIND_AUDIO:
+                        continue
+                    if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
+                        continue
+                    try:
+                        await self._api.room.mute_published_track(
+                            MuteRoomTrackRequest(
+                                room=self._room_name,
+                                identity=identity,
+                                track_sid=pub.sid,
+                                muted=True,
+                            )
                         )
-                    ),
-                )
-            except (ServerError, TimeoutError) as exc:
-                logger.warning("advisory mute not applied (%s)", type(exc).__name__)
+                    except ServerError as exc:
+                        logger.warning("advisory mute not applied (%s)", type(exc).__name__)
+        except TimeoutError as exc:
+            logger.warning("advisory mute not applied (%s)", type(exc).__name__)
 
     def staff_silent(self, identity: str) -> bool:
         """An absent or muted participant counts as silent: no audio can reach the caller. While
