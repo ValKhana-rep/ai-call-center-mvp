@@ -13,6 +13,7 @@ from receptionist.call_events import CallEventRecorder
 from receptionist.call_wiring import CallShutdown
 from receptionist.keepalive import SilenceKeepalive
 from tests.test_call_events import FakeClock, Script, ok, uncertain
+from tests.test_delete_pauses import RoomApi, ports_over
 from tests.virtual_time import event_loop_policy  # noqa: F401
 
 pytestmark = pytest.mark.virtual_time
@@ -91,3 +92,22 @@ async def test_the_shutdown_sends_each_lifecycle_event_once_and_keeps_what_is_le
     # The first is recorded; the second is not confirmed and nothing behind it is sent.
     assert [r["seq"] for r in script.requests] == [1, 2]
     assert events.pending == 2 and events.lost == []
+
+
+async def test_every_record_is_written_before_the_first_pause_of_the_room_deletion() -> None:
+    """P-426: the room is deleted after the records; the pause before the room's second try starts
+    only after the first try failed, so no record waits for a pause."""
+    parts = Parts()
+    api = RoomApi(["fail", "ok"], log=parts.steps)
+    await parts.shutdown(ports=ports_over(api))()
+    first_delete = parts.steps.index("delete")
+    assert parts.steps[:first_delete] == [
+        "supervisor",
+        "settle",
+        "transcript",
+        "call_log",
+        "flush",
+        "end_session",
+    ]
+    assert len(api.times) == 2
+    assert api.times[1] - api.times[0] == pytest.approx(1.0)
