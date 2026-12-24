@@ -317,6 +317,21 @@ class TestEscalationNotifications(DeskNotifyTestCase):
 		self.assertEqual(row["subject"], handoff.UNANSWERED_SUBJECT["unanswered"].format(ticket=ticket))
 		self.assertFalse(row["read"])
 
+	def test_the_guest_left_subject_says_the_call_ended_before_anyone_joined(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		response = self.call(
+			"call_notify.mark_unanswered",
+			{"ticket_id": ticket, "n": 1, "reason": "guest_left"},
+			session=session,
+			keyed=True,
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(
+			self.escalation_rows(ticket)[0]["subject"],
+			f"Missed call on ticket {ticket}: the call ended before anyone joined",
+		)
+
 	def test_a_ticket_of_another_call_is_out_of_scope_for_notifications(self) -> None:
 		session = self.new_session()
 		ticket, _data = self.warm_transfer(session)
