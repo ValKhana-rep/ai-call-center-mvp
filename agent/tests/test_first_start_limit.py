@@ -40,6 +40,7 @@ class FakeStart:
         self.sessions: list[Any] = []
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        self.cancelled = False
         monkeypatch.setattr(model_session, "start_session", self.run)
         monkeypatch.setattr(model_session, "FIRST_START_LIMIT_S", LIMIT_S)
         monkeypatch.setattr(model_session, "START_CLEANUP_LIMIT_S", CLEANUP_S)
@@ -50,7 +51,11 @@ class FakeStart:
         if self.how == "raises":
             raise RuntimeError("no model")
         if self.how == "hangs":
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
         if self.how == "quick":
             await asyncio.sleep(LIMIT_S / 4)
             return
@@ -190,6 +195,7 @@ async def test_a_job_cancelled_during_the_first_start_is_cleaned_missing_and_cha
         await task
     await call.shut_down()
     (failed,) = start.sessions
+    assert start.cancelled  # the start itself was cancelled, not only reported
     assert failed.input.audio_enabled is False and failed.output.audio_enabled is False
     assert charged == [1] and len(call.guard._unfinished) == 1
     assert len(call.binder.settled) == 1 and call.binder.settled[0][1].fields == {}
