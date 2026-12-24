@@ -67,6 +67,20 @@ def grants(server: SocketServer) -> list[bool]:
     ]
 
 
+async def past_the_hold_limit(sup: CallSupervisor) -> None:
+    """The clock moves past ``initial_hold_max``: T31 or T47 run now, then the call goes on."""
+    ports: Any = sup._ports
+    now, ahead = ports.now_ms, sup.machine.settings.initial_hold_max_ms
+    ports.now_ms = lambda: now() + ahead
+    await sup.submit(None)
+
+
+@pytest.fixture
+def quick_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A release that waits is looked at every 50 ms."""
+    monkeypatch.setattr("receptionist.supervisor.RELEASE_RETRY_PAUSE_S", 0.05)
+
+
 class _Session:
     def __init__(self, log: list[str]) -> None:
         self._log = log
@@ -112,9 +126,13 @@ class Call:
     def state(self) -> str:
         return self.sup.machine.state
 
-    async def escalated(self) -> None:
+    async def connecting(self) -> None:
+        """The AI is live and says that it connects the guest."""
         await self.sup.guest_joined(GUEST, "g1")
         await self.sup.escalate(live=True, recipients=1)
+
+    async def escalated(self) -> None:
+        await self.connecting()
         await self.sup.submit(self.sup.event(cc.EVENT_AI_LINE_DONE))
 
     async def transferred(self) -> None:
@@ -124,6 +142,9 @@ class Call:
         await until(lambda: self.sup.machine.ctx.floor == cc.FLOOR_STAFF)
         await self.sup.submit(self.sup.event(cc.EVENT_ADMISSION_COMPLETED))
         assert self.state == cc.STATE_TRANSFERRED
+
+    async def past_the_hold_limit(self) -> None:
+        await past_the_hold_limit(self.sup)
 
     async def close(self) -> None:
         await self.sup.aclose()
