@@ -128,7 +128,8 @@ callback only. This is the server contract that the worker (G2) must use. G1 add
 - **L-68** (closed): the retention job of this section does not erase `Access Log`, where Frappe keeps the filter of an
   export. A `before_insert` hook (`callback_details.mask_access_log`) replaces the whole filter text by a fixed marker
   when it names `acc_callback_name` or `acc_callback_number`, and patch `mask_callback_access_log_filters` does the same
-  once for older rows. The audit row itself is kept. Tested: `TestAccessLogCallbackFilters`
+  once for older rows. The audit row itself is kept. Until Frappe's scheduled `save_to_db` inserts it (every 15
+  minutes), the raw filter still waits in Redis' deferred-insert queue. Tested: `TestAccessLogCallbackFilters`
   (`test_s1_4c_g1_callback_details.py`).
 - **Still open** (copies that neither the retention job nor the marker reaches): a list filter a user saved
   (`__UserSettings`), saved views and reports that name these fields, the printed report HTML that `Access Log` keeps in
