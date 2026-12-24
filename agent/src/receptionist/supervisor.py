@@ -73,6 +73,8 @@ AI_CLOSE_LIMIT_MS = 8_000
 ROOM_AWAY_LIMIT_MS = 60_000
 # The longest the shutdown waits for the step ahead of a noted room loss.
 ROOM_LOST_WAIT_S = 5.0
+# P-364: the pause before a failed removal of an unwanted person is asked for again.
+REMOVE_AGAIN_S = 1.0
 # The staff's part of a call: no stop of an AI session ends it (S1-4c F1, rounds 4 and 5).
 STAFF_CALL_STATES = (cc.STATE_TRANSFERRED, "staff_hold")
 # The recovery start this task is, so the session starter can ask whether it is still wanted.
@@ -312,6 +314,7 @@ class CallSupervisor:
         self._owed_wanted: Callable[[], bool] = lambda: True
         # Identities whose failed grant was never undone for certain: it may still take effect.
         self._doubtful: set[str] = set()
+        self._ejecting: dict[str, asyncio.Task[None]] = {}
         self._releaser: asyncio.Task[Any] | None = None
         # The latest hold release (T31, T61) and the one whose recovery.ready is still owed.
         self._release_seq = 0
@@ -700,6 +703,7 @@ class CallSupervisor:
         if not confirmed and (committed or not unsent):
             self._unshown.add(identity)
             self._doubtful.add(identity)
+            self._keep_removing(identity)
         if self._closed or self._machine.ended:
             return
         # Stamped with the machine's own time, not the clock's: the tries took seconds, and a
@@ -739,6 +743,7 @@ class CallSupervisor:
         be heard: no AI audio (release or recovery start) until a removal is answered."""
         if not self._closed:
             self._unshown.add(identity)
+            self._keep_removing(identity)
 
     def may_publish(self, identity: str) -> bool:
         """Whether the microphone of ``identity`` may be on: a mute can be undone at any moment."""
@@ -749,6 +754,32 @@ class CallSupervisor:
         if identity is not None:
             self._unshown.discard(identity)
             self._granted.discard(identity)
+            self._stop_removing(identity)
+
+    def _keep_removing(self, identity: str) -> None:
+        """Ask for the removal of ``identity`` until it is answered, they have left, they are
+        admitted again or the call ends (P-364). Nothing is held or silenced for it."""
+        if identity not in self._ejecting and not self._closed:
+            self._ejecting[identity] = self._spawn(self._remove_until_answered(identity))
+
+    def _stop_removing(self, identity: str) -> None:
+        task = self._ejecting.pop(identity, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()  # a removal on its way is given up: it never runs a transition
+
+    async def _remove_until_answered(self, identity: str) -> None:
+        while True:
+            await asyncio.sleep(REMOVE_AGAIN_S)
+            if self._closed or self._machine.ended:
+                return
+            remove = getattr(self._ports, "remove_again", self._ports.remove_participant)
+            try:
+                await remove(identity, self._ports.now_ms())
+            except Exception as exc:
+                logger.warning("unwanted participant not removed (%s)", type(exc).__name__)
+                continue
+            self._shown_silent(identity)
+            return
 
     def gate_release(
         self, release: Callable[[], None], wanted: Callable[[], bool] = lambda: True
@@ -1327,6 +1358,7 @@ class CallSupervisor:
         result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
         if isinstance(result, Transition) and result.row_id == "A01":
             self._admitted = (self._machine.ctx.escalations, identity)
+            self._stop_removing(identity)
             if identity in self._unshown:
                 # Admitted again: a release asked for before is void, and sends them no removal.
                 # The table holds the AI in the states that admit, and its rows release it.
@@ -1355,6 +1387,7 @@ class CallSupervisor:
             try:
                 await self.unknown_participant(identity)
             except Exception:
+                self._keep_removing(identity)
                 if identity in self._doubtful:  # a late grant may have reached them
                     self.not_shown_silent(identity)
                 raise

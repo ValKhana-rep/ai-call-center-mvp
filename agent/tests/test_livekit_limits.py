@@ -329,3 +329,16 @@ async def test_a_grant_that_fails_twice_during_admission_is_a_failed_admission(
     assert "admission.released" in audits
     await sup.aclose()
     await ports.settle_late_tries(0.1)
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_a_removal_asked_again_leaves_the_late_tries_running(server: SocketServer) -> None:
+    """P-364: the supervisor's repeated ask neither restarts nor cancels the late tries."""
+    server.plan["RemoveParticipant"] = ["stall", "fail", "fail"]
+    ports = _ports(server)
+    await _timed_out(ports.remove_participant(STAFF, 0))
+    late = ports.floor._late[STAFF]
+    server.plan["RemoveParticipant"] = ["ok"]
+    await ports.remove_again(STAFF, 0)
+    assert ports.floor._late[STAFF] is late and not late.cancelled()
+    await ports.settle_late_tries(1.0)
