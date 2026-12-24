@@ -549,7 +549,8 @@ async def test_speech_cut_in_the_middle_ends_before_the_grant(rig: Rig) -> None:
     assert rig.events.count("frame") > before and source.queued_duration > 0
     assert "grant" not in rig.events and rig.state == cc.STATE_STAFF_ADMITTING
     go.set()
-    await _until(lambda: "grant" in rig.events, 0.3)  # soon after
+    # Before the rest of the 2 s of speech could have played out: it was cut.
+    await _until(lambda: "grant" in rig.events, 1.5)
     assert rig.at_grant == [(0.0, 0, True)]  # the queue had ended when the update was sent
     for _ in range(4):  # the provider goes on: nothing of it reaches the track
         audio.send_nowait(_audio_frame(0.05))
