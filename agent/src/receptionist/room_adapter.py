@@ -72,6 +72,7 @@ UNPUBLISH_LIMIT_S: Final = 2.0
 # timeout is the last line.
 DELETE_LIMIT_S: Final = 5.0
 DELETE_TRIES: Final = 3
+DELETE_PAUSES_S: Final = (1.0, 2.0)
 # How long the shutdown waits for the tries still running outside the lock.
 LATE_TRIES_SETTLE_S: Final = 8.0
 
@@ -389,7 +390,8 @@ class LiveKitSupervisorPorts:
         self._room_deleted = True
 
     async def _delete_again(self) -> None:
-        for _ in range(DELETE_TRIES - 1):
+        for pause in DELETE_PAUSES_S:
+            await asyncio.sleep(pause)
             if self._room_deleted:
                 return
             try:
