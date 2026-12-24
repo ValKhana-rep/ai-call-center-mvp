@@ -1388,8 +1388,7 @@ class CallSupervisor:
         from its first notice; it is no table timer."""
         if not away:
             for task in list(self._away):
-                if task is not asyncio.current_task():  # the hard end itself is ending the call
-                    task.cancel()
+                task.cancel()
                 self._away.discard(task)
         elif not self._away and not self._closed and not self._machine.ended:
             task = self._spawn(self._end_when_away_too_long())
@@ -1398,6 +1397,7 @@ class CallSupervisor:
 
     async def _end_when_away_too_long(self) -> None:
         await self._ports.sleep_ms(ROOM_AWAY_LIMIT_MS)
+        self._away.clear()  # expired: nothing but the shutdown cancels the end from here
         await self.room_lost()
 
     async def late_commit(self, escalation: int) -> bool:
