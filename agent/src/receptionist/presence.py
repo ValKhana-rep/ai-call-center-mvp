@@ -19,6 +19,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Final
 
 from livekit import rtc
@@ -32,6 +33,13 @@ RETURN_AUDIO_S: Final = 2.0
 
 _UP: Final = rtc.ConnectionState.CONN_CONNECTED
 _LOSSES: Final = ("track_unpublished", "track_unsubscribed")
+_TRACK_EVENTS: Final = (
+    "track_published",
+    "track_subscribed",
+    "track_muted",
+    "track_unmuted",
+    *_LOSSES,
+)
 
 
 @dataclass
@@ -99,6 +107,8 @@ class RoomPresence:
         # Who waits for a decision: (they were reported gone, the timer that ends the wait).
         self._held: dict[str, tuple[bool, asyncio.TimerHandle | None]] = {}
         self._listening = self._listening_to_tracks = False
+        # Who is back after a reconnect and whose microphone is not yet subscribed again.
+        self._returning: set[str] = set()
 
     # -- what is read --------------------------------------------------------------------------
 
@@ -127,7 +137,11 @@ class RoomPresence:
         decision is heard by the new list once the worker is connected: absent is silent."""
         gone = self._held.get(identity, (True, None))[0]
         if not gone and self._real_state() == _UP:
-            return self._room.remote_participants.get(identity)
+            now = self._room.remote_participants.get(identity)
+            # Back after a reconnect, published and not yet subscribed: not silent.
+            returning = identity in self._returning and now is not None and _microphones(now)
+            if not (returning and _not_back_yet(self._people[identity], now)):
+                return now
         return self.remote_participants.get(identity)
 
     @property
@@ -154,12 +168,8 @@ class RoomPresence:
             room.on("connection_state_changed", self._on_connection_state_changed)
         if tracks and not self._listening_to_tracks:
             self._listening_to_tracks = True
-            room.on("track_published", self._on_track_published)
-            room.on("track_unpublished", self._on_track_unpublished)
-            room.on("track_subscribed", self._on_track_subscribed)
-            room.on("track_unsubscribed", self._on_track_unsubscribed)
-            room.on("track_muted", self._on_track_muted)
-            room.on("track_unmuted", self._on_track_unmuted)
+            for event in _TRACK_EVENTS:
+                room.on(event, partial(self._on_track, event))
         self._look()
 
     def _real_state(self) -> int:
@@ -187,6 +197,7 @@ class RoomPresence:
 
     def _drop(self, identity: str) -> None:
         _, timer = self._held.pop(identity, (False, None))
+        self._returning.discard(identity)
         if timer is not None:
             timer.cancel()
 
@@ -205,6 +216,7 @@ class RoomPresence:
             self._emit("participant_connected", now)
         elif gone and _not_back_yet(before, now):
             self._wait(identity, False, RETURN_AUDIO_S)
+            self._returning.add(identity)
         else:
             self._people[identity] = _seen(now)
             self._emit("track_subscribed", now)  # the readers look again
@@ -244,25 +256,7 @@ class RoomPresence:
             participant = before
         self._emit("participant_disconnected", participant)
 
-    def _on_track_published(self, *args: Any) -> None:
-        self._on_track("track_published", args)
-
-    def _on_track_unpublished(self, *args: Any) -> None:
-        self._on_track("track_unpublished", args)
-
-    def _on_track_subscribed(self, *args: Any) -> None:
-        self._on_track("track_subscribed", args)
-
-    def _on_track_unsubscribed(self, *args: Any) -> None:
-        self._on_track("track_unsubscribed", args)
-
-    def _on_track_muted(self, *args: Any) -> None:
-        self._on_track("track_muted", args)
-
-    def _on_track_unmuted(self, *args: Any) -> None:
-        self._on_track("track_unmuted", args)
-
-    def _on_track(self, event: str, args: tuple[Any, ...]) -> None:
+    def _on_track(self, event: str, *args: Any) -> None:
         identity = next((i for a in args if (i := getattr(a, "identity", None))), None)
         now = self._room.remote_participants.get(identity) if identity else None
         loss = event in _LOSSES
@@ -288,3 +282,12 @@ def heard_in(source: Any, identity: str) -> Any:
 
 def stands_in(source: Any, identity: str) -> bool:
     return isinstance(source, RoomPresence) and source.stands_in(identity)
+
+
+def there_for_action(source: Any, identity: str, proven: bool) -> bool:
+    """Whether a staff action of ``identity`` finds them in the room. With a presence, the
+    worker's own connection is up and their own leave does not wait: somebody else's wait
+    refuses nothing. A plain room is as ``proven`` says."""
+    if isinstance(source, RoomPresence):
+        proven = source._real_state() == _UP and not source._held.get(identity, (False, None))[0]
+    return proven and identity in source.remote_participants

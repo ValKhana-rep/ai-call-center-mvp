@@ -45,6 +45,7 @@ from livekit import api, rtc
 from livekit.protocol.agent_dispatch import JRP_NEVER, RoomAgentDispatch
 from livekit.protocol.room import RoomConfiguration
 
+from receptionist import presence
 from receptionist.booking import Clock, _timestamp, utc_now
 from receptionist.config import HandoffSettings
 from receptionist.contract import UNCERTAIN_STATUSES
@@ -755,8 +756,9 @@ class HandoffRuntime:
             return None
         # The participant list is a cache while the worker's own connection is reconnecting or down
         # (see _room_connected): a person listed then is not present for a capability.
-        connected = self._room is not None and self._room_connected()
-        present = connected and self._staff_in_room(admission.staff_user)
+        present = self._room is not None and presence.there_for_action(
+            self._room, admission.staff_user, self._room_connected()
+        )
         return CapabilityAdmission(
             session_id=session_id,
             ticket=admission.ticket_id,

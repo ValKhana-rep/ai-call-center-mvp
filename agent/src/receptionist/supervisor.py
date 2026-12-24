@@ -1408,13 +1408,14 @@ class CallSupervisor:
             if self._closed:
                 return False
             await self._advance_timers(arrived)
-            if escalation != self._machine.ctx.escalations:
-                return False
-            if self._machine.state == cc.STATE_STAFF_ADMITTING:
-                await self._dispatch(self._event(cc.EVENT_ADMISSION_REFUSED))
-            taken = self._machine.state == cc.STATE_INITIAL_HOLD
+            current = escalation == self._machine.ctx.escalations
+            # Stamped with the arrival: a timer that fell due meanwhile stays ahead of the
+            # machine's time and runs next. A later stamp would have it refused and dropped.
+            if current and self._machine.state == cc.STATE_STAFF_ADMITTING:
+                await self._dispatch(Event(cc.EVENT_ADMISSION_REFUSED, at_ms=arrived))
+            taken = current and self._machine.state == cc.STATE_INITIAL_HOLD
             if taken:
-                await self._dispatch(self._event(cc.EVENT_ADMISSION_COMPLETED))
+                await self._dispatch(Event(cc.EVENT_ADMISSION_COMPLETED, at_ms=arrived))
             self._rearm()
             return taken
 
