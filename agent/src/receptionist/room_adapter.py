@@ -232,6 +232,11 @@ class LiveKitFloorPorts:
         participant = presence.heard_in(self._room, identity)
         if participant is None or handoff.is_silent(participant):
             return True
+        return self._denied_while_away(identity)
+
+    def _denied_while_away(self, identity: str) -> bool:
+        """The list is a cache or shows them as last seen, and the server confirmed, after the
+        last grant and for this connection, that they may not publish."""
         state = getattr(self._room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
         sent = self._sent.get(identity)
         down = state != rtc.ConnectionState.CONN_CONNECTED
@@ -239,11 +244,16 @@ class LiveKitFloorPorts:
         return down and sent is not None and not sent.can_publish
 
     def microphone_gone(self, identity: str) -> bool:
-        """Absent, or with no microphone track at all."""
+        """Absent, with no microphone track at all, or denied while the list cannot show it."""
         participant = presence.heard_in(self._room, identity)
-        return participant is None or not any(
-            pub.kind == rtc.TrackKind.KIND_AUDIO and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
-            for pub in participant.track_publications.values()
+        return (
+            participant is None
+            or not any(
+                pub.kind == rtc.TrackKind.KIND_AUDIO
+                and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+                for pub in participant.track_publications.values()
+            )
+            or self._denied_while_away(identity)
         )
 
     def ai_silent(self) -> bool:

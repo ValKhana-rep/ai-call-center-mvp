@@ -7,9 +7,11 @@ import asyncio
 from collections.abc import Callable
 
 import pytest
+from livekit import rtc
 
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateMachine
+from receptionist.floor import permission_for
 from tests.grant_support import STAFF, Call, server, until
 from tests.livekit_socket import SocketServer
 
@@ -243,3 +245,76 @@ def test_a_timer_that_is_not_armed_is_not_started_by_a_restart() -> None:
     machine = CallStateMachine()
     machine.restart_timer(cc.TIMER_FLOOR_VERIFY, 1_000)
     assert cc.TIMER_FLOOR_VERIFY not in machine.ctx.timers
+
+
+# --- the worker's connection is down: its list is a cache ---------------------------------------
+
+
+@pytest.mark.parametrize("muted", [False, True], ids=["live", "muted"])
+async def test_a_late_removal_answered_while_the_worker_is_away_lets_the_ai_back(
+    server: SocketServer, muted: bool
+) -> None:
+    """Revoke and first removal fail; the adapter's next try is answered inside the check."""
+    call = await _on_the_call(server)
+    _mute(call, muted)
+    call.room.connection_state = rtc.ConnectionState.CONN_RECONNECTING  # type: ignore[attr-defined]
+    server.down(0.3)
+    await _press(call, cc.EVENT_CAP_RETURN_TO_AI)
+    await until(lambda: call.state == cc.STATE_AI_ACTIVE or call.sup.machine.ended, 12)
+    assert call.state == cc.STATE_AI_ACTIVE, call.sup.machine.ctx.end_reason
+    await call.close()
+
+
+async def test_a_cached_list_with_nothing_answered_does_not_show_them_gone(
+    server: SocketServer,
+) -> None:
+    call = await _on_the_call(server)
+    call.room.connection_state = rtc.ConnectionState.CONN_RECONNECTING  # type: ignore[attr-defined]
+    assert call.sup.may_publish(STAFF)
+    assert not call.ports.floor.microphone_gone(STAFF)
+    await call.close()
+
+
+@pytest.mark.parametrize("method", ["RemoveParticipant", "UpdateParticipant"])
+async def test_requests_sent_and_not_answered_while_the_worker_is_away_end_the_call(
+    server: SocketServer, method: str
+) -> None:
+    call = await _on_the_call(server)
+    call.room.connection_state = rtc.ConnectionState.CONN_RECONNECTING  # type: ignore[attr-defined]
+    server.plan["UpdateParticipant"] = ["stall"]
+    server.plan["RemoveParticipant"] = ["stall"]
+    press = _press(call, cc.EVENT_CAP_RETURN_TO_AI)
+    await until(lambda: method in server.methods()[-2:])  # it is on its way
+    await _ended(call)
+    assert "ai.session_start" not in call.log
+    await press
+    await call.close()
+
+
+@pytest.mark.parametrize("then", ["nothing", "grant", "new_connection"])
+async def test_only_a_confirmed_deny_of_this_connection_after_the_last_grant_counts(
+    server: SocketServer, then: str
+) -> None:
+    call = await _on_the_call(server)
+    call.room.connection_state = rtc.ConnectionState.CONN_RECONNECTING  # type: ignore[attr-defined]
+    await call.ports.floor.set_permission(STAFF, permission_for("staff", publishing=False))
+    if then == "grant":
+        await call.ports.floor.set_permission(STAFF, permission_for("staff", publishing=True))
+    elif then == "new_connection":
+        call.ports.floor.forget(STAFF)  # what the join of a new connection does
+    assert call.ports.floor.microphone_gone(STAFF) is (then == "nothing")
+    await call.close()
+
+
+async def test_a_removal_answered_after_a_new_connection_joined_does_not_count(
+    server: SocketServer,
+) -> None:
+    call = await _on_the_call(server)
+    call.room.connection_state = rtc.ConnectionState.CONN_RECONNECTING  # type: ignore[attr-defined]
+    server.plan["RemoveParticipant"] = [0.3]
+    removal = asyncio.ensure_future(call.ports.remove_participant(STAFF, 0))
+    await until(lambda: "RemoveParticipant" in server.methods())
+    call.ports.floor.forget(STAFF)
+    await removal
+    assert not call.ports.floor.microphone_gone(STAFF)
+    await call.close()
