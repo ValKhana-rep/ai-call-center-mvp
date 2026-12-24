@@ -424,7 +424,7 @@ def spawn_tracked(tasks: set[asyncio.Task[Any]], work: Awaitable[Any]) -> None:
 
 
 # S1-4c F1: the backstop of a spend stop or a provider error (call-state.md section 4, "Backstop").
-END_BACKSTOP_MS: Final = 10_000
+END_BACKSTOP_MS: Final = 20_000  # above the longest steps under the lock (P-355)
 # The states with an open AI session: the only states where a provider error ends the call (C15).
 SESSION_LOST_STATES: Final = frozenset(
     {

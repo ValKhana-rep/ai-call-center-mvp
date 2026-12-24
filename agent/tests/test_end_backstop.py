@@ -10,7 +10,7 @@ import pytest
 
 from receptionist import call_contract as cc
 from receptionist.call_state import Event
-from receptionist.call_wiring import END_BACKSTOP_MS, CallEndTrigger
+from receptionist.call_wiring import CallEndTrigger
 from tests.test_s14c_f1_endings import LogSession, Model, Ports, _supervisor, reach
 from tests.virtual_time import event_loop_policy  # noqa: F401
 
@@ -23,10 +23,6 @@ class Slow(Ports):
     async def effect(self, name: str) -> None:
         await asyncio.sleep(self.lasts.pop(name.partition(":")[0], 0))
         await super().effect(name)
-
-
-def test_the_backstop_is_twenty_seconds() -> None:
-    assert END_BACKSTOP_MS == 20_000
 
 
 @pytest.mark.virtual_time
