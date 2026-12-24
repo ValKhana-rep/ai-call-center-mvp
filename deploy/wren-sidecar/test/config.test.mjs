@@ -22,6 +22,7 @@ function baseEnv(extra = {}) {
     WREN_API_KEY_FILE: KEY_PATH,
     WREN_KNOWLEDGE_FILE: KNOWLEDGE_PATH,
     WREN_STATE_DIR: STATE_PATH,
+    WREN_ALLOWED_HOSTS: 'wren.example.test:8787',
     ...extra,
   };
 }
@@ -51,7 +52,9 @@ describe('config', () => {
     assert.equal(config.upstreamTimeoutMs, 5000);
     assert.equal(config.apiKey, TEST_KEY);
     assert.equal(config.stateDir, STATE_PATH);
+    assert.deepEqual(config.allowedHosts, ['wren.example.test:8787']);
     assert.equal(Object.isFrozen(config), true);
+    assert.equal(Object.isFrozen(config.allowedHosts), true);
   });
 
   it('defaults cap to 1.00 and limits to 30/1000', () => {
@@ -113,5 +116,76 @@ describe('config', () => {
     }
     assert.match(message, /WREN_API_KEY_FILE/);
     assert.equal(message.includes('TESTKEY'), false);
+  });
+});
+
+// WREN_ALLOWED_HOSTS (L-70): the exact Host values the sidecar accepts on its chat route.
+describe('config WREN_ALLOWED_HOSTS', () => {
+  const refused = (value) => () =>
+    loadConfig(baseEnv({ WREN_ALLOWED_HOSTS: value }), fakeFiles(baseFiles()));
+
+  it('refuses a missing variable, naming it', () => {
+    assert.throws(refused(undefined), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('refuses an empty or blank variable', () => {
+    assert.throws(refused(''), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('   '), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('refuses an empty entry: a double comma, a leading or trailing comma', () => {
+    assert.throws(refused('a.example.test,,b.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused(',a.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test,'), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('refuses a wildcard, alone or inside an entry', () => {
+    assert.throws(refused('*'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('*.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test,*:8787'), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('refuses a scheme, a path, a query, user info and whitespace', () => {
+    assert.throws(refused('https://a.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test/wren'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test?x=1'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('user@a.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test b.example.test'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test, b.example.test'), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('refuses an invalid port: zero, above 65535, not a number, or missing', () => {
+    assert.throws(refused('a.example.test:0'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test:70000'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test:abc'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('a.example.test:'), /WREN_ALLOWED_HOSTS/);
+    assert.throws(refused('[::1]:'), /WREN_ALLOWED_HOSTS/);
+  });
+
+  it('error message names the variable and never the entry value', () => {
+    let message = '';
+    try {
+      refused('secret-probe.example.test:70000')();
+    } catch (err) {
+      message = String(err.message);
+    }
+    assert.match(message, /WREN_ALLOWED_HOSTS/);
+    assert.equal(message.includes('secret-probe'), false);
+  });
+
+  it('accepts a host, a host with a port, and a bracketed IPv6 host with a port', () => {
+    const config = loadConfig(
+      baseEnv({ WREN_ALLOWED_HOSTS: 'a.example.test,b.example.test:8787,[::1]:8787' }),
+      fakeFiles(baseFiles()),
+    );
+    assert.deepEqual(config.allowedHosts, ['a.example.test', 'b.example.test:8787', '[::1]:8787']);
+  });
+
+  it('lower-cases and de-duplicates, keeping the first position', () => {
+    const config = loadConfig(
+      baseEnv({ WREN_ALLOWED_HOSTS: 'WREN.Example.Test:8787,a.example.test,wren.example.test:8787' }),
+      fakeFiles(baseFiles()),
+    );
+    assert.deepEqual(config.allowedHosts, ['wren.example.test:8787', 'a.example.test']);
   });
 });

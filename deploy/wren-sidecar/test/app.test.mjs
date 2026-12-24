@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { describe, it } from 'node:test';
 import { SAFE_ANSWER } from '../src/wren.mjs';
 import {
@@ -683,6 +684,182 @@ describe('wren route, same-host Origin on plain HTTP (Hub)', () => {
       const res = await postRaw(app.url, { Host: '', Origin: SITE_ORIGIN });
       assert.equal(res.status, 403);
       assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// Raw request with a chosen Host header (fetch picks its own). The body is JSON when one is given.
+function rawRequest(url, { method = 'POST', path = '/azure-haven/api/wren', headers = {}, body } = {}) {
+  const target = new URL(url);
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const json = payload === undefined
+    ? {}
+    : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) };
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: target.hostname, port: target.port, method, path, headers: { ...json, ...headers } },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+// A POST written by hand with no Host line, as HTTP/1.0. Returns the raw response text.
+function rawNoHostPost(url, body) {
+  const target = new URL(url);
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: target.hostname, port: Number(target.port) }, () => {
+      socket.write(
+        'POST /azure-haven/api/wren HTTP/1.0\r\n'
+          + 'Content-Type: application/json\r\n'
+          + `Content-Length: ${Buffer.byteLength(payload)}\r\n`
+          + 'Connection: close\r\n\r\n'
+          + payload,
+      );
+    });
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    socket.on('error', reject);
+  });
+}
+
+// L-70: the Host header must be one of WREN_ALLOWED_HOSTS on every chat POST, checked before the Origin rules.
+const ATTACKER_HOST = 'attacker.example.test:8787';
+const ATTACKER_ORIGIN = 'http://attacker.example.test:8787';
+
+describe('wren route, Host allow-list (L-70)', () => {
+  it('a DNS-rebinding page is refused: attacker Host, Origin and same-origin fetch metadata, no upstream call', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await rawRequest(app.url, {
+        headers: { Host: ATTACKER_HOST, Origin: ATTACKER_ORIGIN, 'Sec-Fetch-Site': 'same-origin' },
+        body: { question: 'Rebound' },
+      });
+      assert.equal(res.status, 403, res.text);
+      assert.deepEqual(JSON.parse(res.text), { error: 'host_refused' });
+      assert.equal(app.stub.requests.length, 0);
+      assert.equal(app.ledger.snapshot().requests, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a POST with no Origin and a foreign Host is refused', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await rawRequest(app.url, { headers: { Host: ATTACKER_HOST }, body: { question: 'No origin' } });
+      assert.equal(res.status, 403);
+      assert.deepEqual(JSON.parse(res.text), { error: 'host_refused' });
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the Host is checked before the Origin: a foreign Host with Origin null gets host_refused', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await rawRequest(app.url, { headers: { Host: ATTACKER_HOST, Origin: 'null' }, body: { question: 'Null' } });
+      assert.equal(res.status, 403);
+      assert.deepEqual(JSON.parse(res.text), { error: 'host_refused' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('matching is exact: the right name on another port, or without the listed port, is refused', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (const host of ['wren.example.test:9999', 'wren.example.test']) {
+        const res = await rawRequest(app.url, { headers: { Host: host }, body: { question: host } });
+        assert.equal(res.status, 403, host);
+        assert.deepEqual(JSON.parse(res.text), { error: 'host_refused' }, host);
+      }
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a request with no Host header at all is refused', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      // Node's client adds its own Host when the header is empty, and Node's HTTP/1.1 parser answers a request
+      // with no Host itself (400) before the handler runs. HTTP/1.0 with no Host reaches the handler.
+      const text = await rawNoHostPost(app.url, { question: 'No host' });
+      assert.match(text, /^HTTP\/1\.[01] 403 /);
+      assert.match(text, /"error":"host_refused"/);
+      assert.equal(app.stub.requests.length, 0);
+      assert.equal(app.ledger.snapshot().requests, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('listed hosts pass with and without a port, and the upper-case form matches', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const bare = await rawRequest(app.url, { headers: { Host: 'site.example.test' }, body: { question: 'Bare' } });
+      assert.equal(bare.status, 200, bare.text);
+      const upper = await rawRequest(app.url, { headers: { Host: 'WREN.EXAMPLE.TEST:8787' }, body: { question: 'Upper' } });
+      assert.equal(upper.status, 200, upper.text);
+      const own = await postWren(app.url, { question: 'Own loopback' });
+      assert.equal(own.status, 200);
+      assert.equal(app.stub.requests.length, 3);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refused Host posts take no rate slot', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        const res = await rawRequest(app.url, { headers: { Host: ATTACKER_HOST }, body: { question: `Refused ${i}` } });
+        assert.equal(res.status, 403, `refused ${i}`);
+      }
+      assert.equal(app.ledger.snapshot().requests, 0);
+      for (let i = 0; i < 30; i += 1) {
+        const res = await postWren(app.url, { question: `Valid ${i}` });
+        assert.equal(res.status, 200, `valid ${i}`);
+      }
+      const res = await postWren(app.url, { question: 'Valid 30' });
+      assert.equal(res.status, 429);
+      assert.deepEqual(await res.json(), { error: 'rate_limited' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused Host is not logged', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const res = await rawRequest(app.url, { headers: { Host: ATTACKER_HOST }, body: { question: 'Quiet' } });
+      assert.equal(res.status, 403);
+      assert.equal(app.logs.length, 1);
+      assert.equal(app.logs[0].outcome, 'host_refused');
+      assert.equal(JSON.stringify(app.logs).includes('attacker'), false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('healthz and usage answer on any Host (the container health check uses 127.0.0.1)', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const health = await rawRequest(app.url, { method: 'GET', path: '/healthz', headers: { Host: ATTACKER_HOST } });
+      assert.equal(health.status, 200, health.text);
+      const usage = await rawRequest(app.url, { method: 'GET', path: '/usage', headers: { Host: ATTACKER_HOST } });
+      assert.equal(usage.status, 200, usage.text);
     } finally {
       await app.close();
     }

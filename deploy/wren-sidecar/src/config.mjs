@@ -48,6 +48,37 @@ function integerWithDefault(env, name, fallback, min, max) {
   return number;
 }
 
+// Exact Host header values the chat route accepts (L-70): host or host:port, IPv6 in brackets, lower-cased,
+// de-duplicated. Each entry is checked on its own. Errors name the variable, never an entry.
+const HOST_ENTRY_RE = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([^:]*))?$/;
+const PORT_RE = /^[1-9]\d{0,4}$/;
+
+function hostEntry(entry) {
+  const name = 'WREN_ALLOWED_HOSTS';
+  if (entry === '') throw new ConfigError(name, 'has an empty entry');
+  if (/\s/.test(entry)) throw new ConfigError(name, 'has an entry with whitespace');
+  if (entry.includes('*')) throw new ConfigError(name, 'has a wildcard entry; list exact hosts');
+  if (entry.includes('://')) throw new ConfigError(name, 'has an entry with a scheme');
+  if (/[/?#]/.test(entry)) throw new ConfigError(name, 'has an entry with a path or query');
+  if (entry.includes('@')) throw new ConfigError(name, 'has an entry with user info');
+  const lower = entry.toLowerCase();
+  const match = HOST_ENTRY_RE.exec(lower);
+  if (match === null) throw new ConfigError(name, 'has an entry that is not a host or host:port');
+  const port = match[2];
+  if (port !== undefined && (!PORT_RE.test(port) || Number(port) > 65535)) {
+    throw new ConfigError(name, 'has an entry with an invalid port');
+  }
+  return lower;
+}
+
+function allowedHosts(env) {
+  const name = 'WREN_ALLOWED_HOSTS';
+  const text = typeof env[name] === 'string' ? env[name] : '';
+  if (text.trim() === '') throw new ConfigError(name, 'is missing or empty');
+  const hosts = new Set(text.split(',').map(hostEntry));
+  return Object.freeze([...hosts]);
+}
+
 function readConfigFile(name, path, readFileSync) {
   try {
     return readFileSync(path, 'utf8');
@@ -85,9 +116,11 @@ export function loadConfig(env, readFileSync) {
     readConfigFile('WREN_KNOWLEDGE_FILE', knowledgePath, readFileSync),
   );
   const stateDir = requiredString(env, 'WREN_STATE_DIR');
+  const hosts = allowedHosts(env);
 
   return Object.freeze({
     model,
+    allowedHosts: hosts,
     prices: Object.freeze({ inputPerMTok, outputPerMTok }),
     dailyCapUsd,
     capMicroUsd: Math.round(dailyCapUsd * MICRO_PER_USD),

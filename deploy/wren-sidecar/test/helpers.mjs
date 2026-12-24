@@ -104,11 +104,25 @@ export function removeDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the app on port 0.
+// Hosts the test app accepts besides its own 127.0.0.1:<port>. Synthetic names, never resolved.
+export const TEST_ALLOWED_HOSTS = 'wren.example.test:8787,site.example.test';
+
+// A port that is free right now. The Host allow-list needs the listening port before the config is built,
+// so the app listens on the port this returns.
+async function freePort() {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the app on a free port.
 // overrides.env merges into the container env; overrides.state preloads wren-spend.json;
 // overrides.upstream sets the stub handler; overrides.start sets the clock.
 export async function makeApp(overrides = {}) {
   const stub = await startStub(overrides.upstream ?? defaultUpstream);
+  const port = await freePort();
   const dir = makeTempDir();
   const stateDir = path.join(dir, 'state');
   fs.mkdirSync(stateDir);
@@ -126,6 +140,7 @@ export async function makeApp(overrides = {}) {
     WREN_API_KEY_FILE: keyPath,
     WREN_KNOWLEDGE_FILE: knowledgePath,
     WREN_STATE_DIR: stateDir,
+    WREN_ALLOWED_HOSTS: `127.0.0.1:${port},${TEST_ALLOWED_HOSTS}`,
     ...(overrides.env ?? {}),
   };
   const config = loadConfig(env, fs.readFileSync);
@@ -151,8 +166,8 @@ export async function makeApp(overrides = {}) {
     now,
     TimeoutError: Anthropic.APIConnectionTimeoutError,
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${port}`;
   return {
     url,
     stub,
