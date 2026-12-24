@@ -462,6 +462,7 @@ def test_a_mask_that_cannot_be_built_masks_every_turn(monkeypatch: pytest.Monkey
     async def scenario() -> None:
         rig = Rig()
         monkeypatch.setattr(cc_mod, "HeldValues", broken)
+        rig.call._early.remember(number="07700900777")  # there is a value to hide
         assert rig.call.mask("anything") == "[redacted:code]"
         assert rig.call.codes().patterns()[0].sub("x", "a b\nc") == "x"
         ctx = llm.ChatContext.empty()

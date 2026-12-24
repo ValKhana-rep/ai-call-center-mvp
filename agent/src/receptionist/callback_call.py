@@ -286,8 +286,9 @@ class CallbackCall:
     # --- the model tools --------------------------------------------------------------------------
 
     def bind_session(self) -> list[llm.RawFunctionTool[Any, Any]]:
-        """The three tools of a new model session; none for a verified caller. Raw schemas: the SDK does no argument check of
-        its own, so a wrong type reaches the mask and no SDK error text carries a value."""
+        """The three tools of a new model session; none for a verified caller. Raw schemas: the SDK
+        does no argument check of its own, so a wrong type reaches the mask and no SDK error text
+        carries a value."""
         self._generation += 1
         self._disarm()
         self._session_starts.append(self._clock())
@@ -405,6 +406,8 @@ class CallbackCall:
         each run of turns that overlaps the window is one marker, the held values are masked in
         the rest. Seeds pass unchanged. Function calls and results are left out (their arguments
         hold the values). A failure drops everything."""
+        if not self.window.intervals and not any(self.masking_values()):
+            return history  # no offer and no value: the call is as it was
         try:
             return self._filtered(history)
         except Exception as exc:
