@@ -4,7 +4,7 @@
 // changed. The fakes log every call, so each test can check the commands the block sent.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -678,4 +678,47 @@ test("round 5 P1: every tailscale call in the block reads stdin from /dev/null, 
   const calls = extractBlock().split("\n").filter((l) => /^\s*(\S.*\s)?tailscale (serve|version)\b/.test(l) && !l.trimStart().startsWith("#"));
   assert.ok(calls.length >= 4, `found ${calls.length} tailscale lines`);
   for (const l of calls) assert.match(l, /<\/dev\/null/, l);
+});
+
+// ---- the port of the snapshot: every later mode refuses another one --------------------------------
+const OTHER = "59999";
+// An older window's "/" mount on another port, with the same Desk target as this window's plan.
+const OLDER = {
+  TCP: { 443: { HTTPS: true }, [OTHER]: { HTTPS: true } },
+  Web: { [HUB + ":" + OTHER]: { Handlers: { "/": { Proxy: VALUES.DESK_TARGET } } } },
+};
+
+function assertPortRefused(win, mode, values) {
+  const before = readFileSync(win.cfg, "utf8");
+  const r = runWith(win, mode, { values });
+  assert.equal(r.status, 1, `${mode}: ${r.stdout}`);
+  assert.deepEqual(lines(r), ["STOP acc-port-not-snapshot"], mode);
+  assert.deepEqual(r.calls, [], `${mode}: no tailscale call`);
+  assert.equal(readFileSync(win.cfg, "utf8"), before, `${mode}: nothing is changed`);
+}
+
+test("root block: rollback with another port than the snapshot's removes no older mount with the same target", () => {
+  const win = newWindow(initialConfig(OLDER));
+  assert.deepEqual(lines(runWith(win, "snapshot")), ["PASS snapshot-saved"]);
+  assertPortRefused(win, "rollback", { ACC_PORT: OTHER });
+  assert.deepEqual(mount(JSON.parse(readFileSync(win.cfg, "utf8")), OTHER), { "/": VALUES.DESK_TARGET });
+});
+
+test("root block: apply, trial, trial-off and verify refuse another port than the snapshot's", () => {
+  const win = newWindow();
+  runWith(win, "snapshot");
+  for (const mode of ["apply", "trial", "trial-off", "verify"]) assertPortRefused(win, mode, { ACC_PORT: OTHER });
+});
+
+test("root block: the snapshot saves its port root-only, and a STATE without a readable saved port is refused", () => {
+  const win = newWindow();
+  runWith(win, "snapshot");
+  const saved = join(win.state, "acc-port");
+  assert.equal(statSync(saved).mode & 0o777, 0o600);
+  assert.equal(readFileSync(saved, "utf8"), ACC + "\n");
+  for (const content of ["", "x\n", null]) {
+    if (content === null) rmSync(saved);
+    else writeFileSync(saved, content);
+    for (const mode of ["apply", "trial", "trial-off", "verify", "rollback"]) assertPortRefused(win, mode, {});
+  }
 });

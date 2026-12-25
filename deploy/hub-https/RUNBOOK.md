@@ -9,6 +9,7 @@
   **Do not widen the handoff mount to `/acc-worker`.** The worker serves the staff routes and the website's call-token route on one listener, so a wider mount, or a worker target without its path, would open a second way to the call-token route and to every route added later. `check.sh` refuses both, so the preflight does too. The Desk's own setting stays `/acc-worker` (`ai_call_center_worker_path`): it adds `/handoff/...` itself.
 - **Does not:** change the T3 Code HTTPS handler on 443; use Funnel; add port forwarding or public DNS; close the plain-HTTP tailnet ports (they stay until acceptance); rename the machine.
 - **Port 443 is pinned.** It belongs to T3 Code. `ACC_HTTPS_PORT` may never be 443, and the owner's root block and `check.sh` both refuse it. No command in this runbook adds, changes or removes anything on 443. Rollback (section 0c, `MODE=rollback`) removes only the three planned ACC mounts.
+- **Guest calls stay off** after this runbook (`GUEST_TOKEN_ENABLED=false`, 0b(e)); switching them on is a separate owner approval.
 - **Tailnet-wide settings:** MagicDNS and HTTPS certificates apply to every device on the tailnet, not just this change.
 
 Scope: this runbook covers ONE stack, the Preview stack. The Demo stack is not covered and needs its own runbook.
@@ -152,10 +153,11 @@ The block runs no file from a checkout and reads no file the service account can
 - `STOP` with a cause, after `PASS undone`: fix the cause, then paste the same `MODE` again with the same `STATE`. The snapshot is still valid.
 - `STOP mounts-may-remain`: paste `MODE=rollback` (after a trial, `MODE=trial-off`) with the same `STATE`. Gate: its `PASS rollback-proved` (or `PASS trial-off-proved`). Only then go on.
 - `STOP config-changed-since-snapshot` or `STOP config-changed-outside-acc` (the config differs from the snapshot outside the ACC port): the same `STATE` cannot work any more. The owner decides what changed. Then take a new snapshot with a new `STATE`.
+- `STOP acc-port-not-snapshot`: nothing was read from Serve and nothing changed. `ACC_PORT` is not the port of the snapshot in `STATE`, or `STATE` holds no readable saved port. Paste the same `MODE` again with the port and the `STATE` of this window's snapshot. A `STATE` without a readable saved port cannot be used: the owner decides.
 - `STOP unexpected-acc-mount`: nothing was removed. The owner decides what the foreign entry on the ACC port is.
 - `STOP interrupted` or `STOP status-unreadable` in `MODE=rollback` or `MODE=trial-off`: nothing is wrong with the mounts that the block would remove; paste the same `MODE` again with the same `STATE`.
 - `STOP acc-port-not-empty` (something is left on the ACC port, and nothing else differs): after `FAIL off-failed`, paste the same `MODE` again first, because a removal can fail on a timeout and the proof is what counts. Only a leftover that is not one of the planned mounts is for the owner by hand, as a change record entry; the owner then runs `MODE=verify` or `MODE=rollback` again.
-- A snapshot that stops leaves no `STATE` behind, so it can be run again with the same `STATE` after the cause is fixed.
+- A snapshot that stops leaves no `STATE` behind, so it can be run again with the same `STATE` after the cause is fixed, unless it was interrupted: that can leave `STATE` behind, which later modes refuse, and a repeat gives `STOP state-exists`. If no mount was ever added in this window, take the snapshot again with a new `STATE`.
 
 Order of the modes in one window: `snapshot` (section 1), `trial` and `trial-off` (3a(a)), `apply` (section 4), `verify` (section 6), and `rollback` (section 7). `snapshot` refuses an existing `STATE`, so a new window needs a new `STATE` value. After a FAIL or STOP line, use the recovery rules above before the next step.
 
@@ -164,7 +166,7 @@ Order of the modes in one window: `snapshot` (section 1), `trial` and `trial-off
 # It runs no file from a checkout and reads no file that the service account can write. Its programs are
 # inside this block, and its one interpreter is /usr/bin/python3 -I. Its only writes are under STATE. Its output is
 # PASS, FAIL and STOP lines with a fixed short name, and nothing else: no host name, address, target or config content.
-#   MODE=snapshot  save the Serve config to STATE and check that the ACC port is free (run once per window)
+#   MODE=snapshot  save the Serve config and ACC_PORT to STATE and check that the ACC port is free (run once per window)
 #   MODE=trial     add two scratch mounts for the header trial (3a(a)); MODE=trial-off removes them again
 #   MODE=apply     add the three planned mounts, then prove the result (needs snapshot)
 #   MODE=verify    read only: the planned mounts are there and nothing else changed (needs snapshot)
@@ -204,7 +206,7 @@ finish() { # the one exit path: undo what this run tried to add, then the last l
     if [ "$UNDO_OK" = 1 ]; then pass undone; else CAUSE=mounts-may-remain; fi
   fi
   if [ "$SNAP_CREATED" = 1 ] && [ "$SNAP_DONE" != 1 ]; then
-    rm -f "$S/serve-before.json.tmp" "$S/serve-before.json.tmp.tmp" 2>/dev/null
+    rm -f "$S/serve-before.json.tmp" "$S/serve-before.json.tmp.tmp" "$S/acc-port" 2>/dev/null
     rmdir "$S" 2>/dev/null
   fi
   [ -n "$CAUSE" ] && printf 'STOP %s\n' "$CAUSE"
@@ -431,6 +433,12 @@ undo_attempted() { # removes each attempted path that the live config shows with
   if status_to "$now" 2>/dev/null && py whole "$S/serve-before.json" "$now" "$ACC_PORT" >/dev/null 2>&1; then UNDO_OK=1; fi
 }
 
+# Every later mode works only on the port that the snapshot was taken for, checked before any tailscale call.
+if [ "$MODE" != snapshot ]; then
+  [ -f "$S/serve-before.json" ] || stop no-snapshot
+  [ "$(cat "$S/acc-port" 2>/dev/null)" = "$ACC_PORT" ] || stop acc-port-not-snapshot
+fi
+
 case "$MODE" in
 snapshot)
   [ ! -e "$S" ] || stop state-exists
@@ -439,12 +447,12 @@ snapshot)
   read_status "$S/serve-before.json.tmp"
   tok="$(py free "$S/serve-before.json.tmp" "$ACC_PORT" "$HUB_NAME")" || stop "${tok:-free-failed}"
   acc_listening && stop acc-port-listening
+  printf '%s\n' "$ACC_PORT" > "$S/acc-port" || stop state-write
   mv -f "$S/serve-before.json.tmp" "$S/serve-before.json" || stop state-write
   SNAP_DONE=1
   pass snapshot-saved
   ;;
 trial|apply)
-  [ -f "$S/serve-before.json" ] || stop no-snapshot
   read_status "$S/serve-now.json"
   tok="$(py free "$S/serve-now.json" "$ACC_PORT" "$HUB_NAME")" || stop "${tok:-free-failed}"
   py same "$S/serve-before.json" "$S/serve-now.json" "$ACC_PORT" >/dev/null || stop config-changed-since-snapshot
@@ -469,7 +477,6 @@ trial|apply)
   if [ "$MODE" = trial ]; then pass trial-proved; else pass apply-proved; fi
   ;;
 trial-off|rollback)
-  [ -f "$S/serve-before.json" ] || stop no-snapshot
   read_status "$S/serve-now.json"
   if [ "$MODE" = trial-off ]; then ALLOWED="$TRIAL_JSON"; WANT_PATHS=("${TRIAL_PATHS[@]}"); else ALLOWED="$PLAN_JSON"; WANT_PATHS=("${PLANNED_PATHS[@]}"); fi
   tok="$(py subset "$S/serve-now.json" "$ACC_PORT" "$HUB_NAME" "$ALLOWED")" || stop "${tok:-unexpected-acc-mount}"
@@ -484,7 +491,6 @@ trial-off|rollback)
   pass "$MODE-proved"
   ;;
 verify)
-  [ -f "$S/serve-before.json" ] || stop no-snapshot
   read_status "$S/serve-now.json"
   tok="$(py planned "$S/serve-now.json" "$ACC_PORT" "$HUB_NAME" "$PLAN_JSON")" || stop "${tok:-acc-mounts-differ}"
   tok="$(py same "$S/serve-before.json" "$S/serve-now.json" "$ACC_PORT")" || stop "${tok:-config-changed-outside-acc}"
@@ -498,9 +504,9 @@ esac
 
 The captures of steps 2 and 3 are the baseline of the window, and the rollback compares with them. Both chains refuse to run while one of their files exists (`STOP captures-exist`), and they are never repeated in a window.
 
-**A new window** is allowed only (a) after a complete rollback of the earlier window: section 9 step 6 first if section 9 ran, then all of section 7 (`MODE=rollback`, R1, R2, R3) with that window's own `STATE` and `SNAP_DIR`, until R3 has printed `same` twice; or (b) after a window that stopped before 3a(b) ran. In case (b), also one in which step 2 or 3 stopped, fix the cause first. Only then does it take a new `STATE` and an emptied snapshot directory: move the old one aside, `mv "$SNAP_DIR" "$SNAP_DIR.$(date +%Y%m%d-%H%M%S)"`, and run section 0a again, which creates it anew. Every other window in which 3a(b) has run, an accepted one too, stays in place and goes on with its own `SNAP_DIR` (and its `STATE`, unless the recovery rules of section 0c call for a new one). Never start a new window on top of it. Both chains also refuse while the header marker or the overlay file of 3a(b) exists (`STOP earlier-window-open`).
+**A new window** is allowed only (a) after a complete rollback of the earlier window: section 9 step 6 first if section 9 ran, then all of section 7 (`MODE=rollback`, R1, R2, R3) with that window's own `STATE` and `SNAP_DIR`, until R3 has printed `same` twice; or (b) after a window that stopped before the marker or the overlay file of 3a(b) was written. After (a), do 0b(a) again before section 1 (R2 removed the loopback publish), and repeat the site settings made since the baseline (R1 put the older `site_config.json` and `common_site_config.json` back; `deploy/README.md` section 16 step 5). In case (b), also one in which step 2 or 3 stopped, fix the cause first. Only then does it take a new `STATE` and an emptied snapshot directory: move the old one aside, `mv "$SNAP_DIR" "$SNAP_DIR.$(date +%Y%m%d-%H%M%S)"`, and run section 0a again, which creates it anew. Every other window, one in which either of them was written or 3a(b) has run, an accepted one too, stays in place and goes on with its own `SNAP_DIR` (and its `STATE`, unless the recovery rules of section 0c call for a new one). Never start a new window on top of it. Both chains also refuse while the header marker or the overlay file of 3a(b) exists (`STOP earlier-window-open`).
 
-1. **Owner, root: Serve snapshot.** Paste section 0c with `MODE=snapshot` and a new `STATE`. Gate: `PASS snapshot-saved`. The block also checks that nothing is on the ACC port, that 443 is present and that Funnel is off. A snapshot that stops leaves no `STATE` behind: fix the cause the STOP name gives, and paste the block again with the same `STATE`.
+1. **Owner, root: Serve snapshot.** Paste section 0c with `MODE=snapshot` and a new `STATE`. Gate: `PASS snapshot-saved`. The block also checks that nothing is on the ACC port, that 443 is present and that Funnel is off. A snapshot that stops leaves no `STATE` behind: fix the cause the STOP name gives, and paste the block again with the same `STATE` (after an interrupted one, see the recovery rules of section 0c).
 2. **Service account: baseline.** Freeze the baseline inputs, then run the read-only check on them and keep the report. Every later comparison uses these copies, never the owner's env file, because the change edits that file. The baseline env is the env file with `NGINX_LIVE_CONF_FILE` pointing at the pre-change nginx dump:
    One chain: each step runs only if the step before it succeeded. The capture writes the dump only when `nginx -T` exits 0 with output. If it fails, no dump, no baseline env and no report are written.
    ```bash
@@ -676,7 +682,7 @@ The restart is the services list named in item 2 above. After the restart, run D
    ```bash
    diff "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-after.json"
    ```
-   Expected differences: `phase`, `generated_at`, the owner's Serve result (`owner_serve_blocks`, `pass` after apply), the certificate (days remaining, the name only), the same-origin paths and the socket.io handshake (the ACC origin is new in the after report), the nginx checks (the header overlay and the template changed), and the browser check. The Serve handlers (the ACC port and 443) are not in this report: the owner's `PASS verify-proved` and `PASS rollback-proved` prove them. Any other change, any new public listener, or any worker port on a non-loopback address is a failure. Roll back.
+   Expected differences: `phase`, `generated_at`, the owner's Serve result (`owner_serve_blocks`, `pass` after apply), the certificate (days remaining, the name only), the same-origin paths and the socket.io handshake (the ACC origin is new in the after report), the nginx checks (the header overlay and the template changed), the browser check, the listener on the ACC port (`acc_https_listening`, `true` after apply), the three owner probes (`off_tailnet_probe`, `unauthorised_tailnet_probe` and `spoofed_forwarding_probe`, `pass` in the after report), and `overall_ok` and `failed_checks` (`true` and `0` in the after report; they differ only when the before report had a failure). That list is for the normal run. In the run of section 6 that section 9 step 2 asks for, the closed tailnet port has also left the env file: the report has one `plain_http` field fewer and, if the port had an `HTTP_SERVICES` entry, one service entry fewer (the ordinal numbers after it move up). The Serve handlers (the ACC port and 443) are not in this report: the owner's `PASS verify-proved` and `PASS rollback-proved` prove them. Any other change, any new public listener, or any worker port on a non-loopback address is a failure. Roll back.
 
 **Acceptance lines.** The change is accepted only when all of these hold, recorded in the change record:
 - **Both secure-context URLs pass** (`secure_context_browser` ok, with `desk` and `website` each `route_ok`, `isSecureContext` and `getUserMedia` true).
@@ -688,7 +694,7 @@ The restart is the services list named in item 2 above. After the restart, run D
 
 **Owner, root: the rollback is `MODE=rollback` in section 0c.** It removes only the three planned ACC mounts that exist, then proves that the whole Serve config equals the snapshot (a leftover on the ACC port, or any other change, is a STOP, and the recovery rules of section 0c apply). It never resets the config, never removes by port, never touches 443, and never restores the whole config. An ACC entry that is not one of the three planned mounts makes it stop without removing anything. Gate for everything below: its line `PASS rollback-proved`.
 
-**Order when section 9 ran:** section 9 step 6 comes first, for its steps (5), (3) and (2) (they remove the trust of the header and reopen nothing). Then this `MODE=rollback`. Then block R1, R2 and R3. Never run `MODE=rollback` while a step of section 9 is half done.
+**Order when section 9 ran:** section 9 step 6 comes first, for its steps (5), (3) and (2) (they remove the trust of the header and reopen nothing). Then this `MODE=rollback`. Then block R1, R2 and R3. Never run `MODE=rollback` while a step of section 9 is half done. Step 6, its (5), (3) and (2), comes first for every `MODE=rollback` after section 9, also in a window that stays in place and only changes its mounts. Such a window runs no R block: after the rollback it runs section 4 and section 6 again, then section 9 again (step 5 only with its owner approval).
 
 Each block below is one `&&` chain. Paste a whole block at once. Run the HDR part of 0b(h) first in the shell that runs them. If 3a(b) never ran (there is no `$HOME/acc-hub-https/nginx` folder), skip R1 and go on with R2. A block that fails stops inside the chain, and you then run no later block until the cause is fixed. Run the blocks in order.
 

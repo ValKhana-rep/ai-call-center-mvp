@@ -2144,3 +2144,71 @@ test("round 7 B1: section 1 takes no baseline on top of a window that ran 3a(b),
   assert.equal(next.status, 0, next.stdout + next.stderr);
   assert.equal(readFileSync(join(w.snap, "nginx-effective.before.conf"), "utf8"), ORIGINAL_DUMP);
 });
+
+// ---- section 6 step 4: the list of expected differences, held against two real reports of check.sh ------
+const FAKE_SS_AFTER = FAKE_SS_R6 + "printf 'LISTEN 0 128 127.0.0.1:59871 0.0.0.0:*\\n'\n";
+const FAKE_CURL_AFTER = `#!/usr/bin/env bash
+case "$*" in *socket.io*) printf '0{"sid":"a","pingInterval":1}' ;; *) printf 200 ;; esac
+`;
+const FAKE_OPENSSL = `#!/usr/bin/env bash
+case "$*" in
+  *-enddate*) cat >/dev/null; echo "notAfter=Jan  1 00:00:00 2099 GMT" ;;
+  *subjectAltName*) cat >/dev/null; echo "DNS:localhost" ;;
+  *) echo CERT ;;
+esac
+`;
+
+test("section 6 step 4 names every field that a normal success changes between the before and the after report", () => {
+  const w = windowHome();
+  const bin = join(w.home, "bin");
+  const reportsEnv = (extra, dump) => {
+    const base = readFileSync(join(w.acc, "hub-https.env"), "utf8").replace(/^NGINX_LIVE_CONF_FILE=.*$/m, `NGINX_LIVE_CONF_FILE=${join(w.home, dump)}`);
+    const origin = "https://localhost:59871";
+    const more = [`SAME_ORIGIN_PATHS=/x|200`, `SECURE_CONTEXT_DESK_URL=${origin}/`, `SECURE_CONTEXT_WEBSITE_URL=${origin}/azure/`, "PLAIN_HTTP_PORTS=8103", ...extra];
+    const file = join(w.home, `${dump}.env`);
+    writeFileSync(file, base + more.join("\n") + "\n");
+    return file;
+  };
+  const report = (phase, envFile) => {
+    const r = spawnSync(BASH, [toBashPath(CHECK_SH), "--phase", phase, "--env", toBashPath(envFile)], {
+      encoding: "utf8",
+      timeout: 120000,
+      env: { ...process.env, PATH: toBashPath(bin) + delimiter + (process.env.PATH || "") },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  writeFileSync(join(bin, "openssl"), FAKE_OPENSSL, { mode: 0o755 });
+  writeFileSync(join(bin, "node"), "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+  const before = report("before", reportsEnv([], "original.conf"));
+  writeFileSync(join(bin, "ss"), FAKE_SS_AFTER, { mode: 0o755 });
+  writeFileSync(join(bin, "curl"), FAKE_CURL_AFTER, { mode: 0o755 });
+  writeFileSync(join(bin, "node"), `#!/usr/bin/env bash\necho '{"routeOk":true,"isSecureContext":true,"getUserMedia":true}'\n`, { mode: 0o755 });
+  const passed = ["OWNER_SERVE_RESULT", "OFF_TAILNET_RESULT", "UNAUTH_TAILNET_RESULT", "SPOOF_FORWARD_RESULT"].map((k) => `${k}=pass`);
+  const after = report("after", reportsEnv(passed, "patched.conf"));
+
+  const differing = (a, b, path = []) => {
+    if (JSON.stringify(a) === JSON.stringify(b)) return [];
+    if (a && b && typeof a === "object" && typeof b === "object") {
+      return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differing(a[k], b[k], [...path, k]));
+    }
+    return [path.join(".")];
+  };
+  const group = (path) => path.replace(/^checks\./, "").replace(/\.(ok|details\..*)$/, "");
+  const found = [...new Set(differing(before, after).filter((p) => p !== "generated_at").map(group))].sort();
+  assert.deepEqual(found, [
+    "certificate", "listeners", "nginx_forwarded_for", "off_tailnet_probe", "owner_serve_blocks", "phase",
+    "same_origin_paths", "secure_context_browser", "socketio_https", "spoofed_forwarding_probe", "unauthorised_tailnet_probe",
+  ]);
+  assert.deepEqual(differing(before.checks.listeners, after.checks.listeners), ["details.acc_https_listening"]);
+  const list = readFileSync(RUNBOOK, "utf8").split("\n").find((l) => l.includes("Expected differences:"));
+  for (const name of ["acc_https_listening", "off_tailnet_probe", "unauthorised_tailnet_probe", "spoofed_forwarding_probe", "owner_serve_blocks", "overall_ok", "failed_checks"]) {
+    assert.ok(list.includes(`\`${name}\``), `section 6 step 4 names ${name}`);
+  }
+});
+
+test("the runbook names the port refusal among the recovery rules, and keeps guest calls off", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  assert.match(sectionText("**Recovery, by the last line:**", "Order of the modes"), /`STOP acc-port-not-snapshot`/);
+  assert.match(text, /Guest calls stay off[^\n]*`GUEST_TOKEN_ENABLED=false`[^\n]*separate owner approval/);
+});
