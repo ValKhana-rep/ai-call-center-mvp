@@ -54,10 +54,10 @@ def test_hub_https_node_suite_passes() -> None:
         + "\noutput tail:\n"
         + _tail(output)
     )
-    # The floor is the passing count of both files: hub-https.test.mjs (134 tests) and
-    # root-block.test.mjs, the owner's root block (47 tests). 134 + 47 = 181, so one test that is
+    # The floor is the passing count of both files: hub-https.test.mjs (136 tests) and
+    # root-block.test.mjs, the owner's root block (50 tests). 136 + 50 = 186, so one test that is
     # removed without a replacement is noticed.
-    assert _summary(output, "pass") >= 181, _tail(output)
+    assert _summary(output, "pass") >= 186, _tail(output)
     assert _summary(output, "skipped") == 0, _tail(output)
 
 
