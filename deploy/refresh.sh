@@ -754,13 +754,16 @@ build_release_tree() {  # build_release_tree <FULL> <REL>: keep a verified tree,
 }
 
 release_tree_readable() {  # release_tree_readable <REL>: set u=rwX,go=rX on the tree and prove it (P-124), before any recreate
-  local rel="$1" releases bad
+  local rel="$1" releases found bad
   releases="$(dirname "$rel")"
-  if [ -n "$(find "$releases" -maxdepth 0 ! -perm -o=x)" ]; then
+  # A find that fails is a failed check, never "nothing found": its status is tested, not the empty output.
+  found="$(find "$releases" -maxdepth 0 ! -perm -o=x)" || die "cannot inspect the releases folder $releases. The running stack has not been changed."
+  if [ -n "$found" ]; then
     die "the releases folder $releases is not searchable by other users, so the container user cannot reach the release tree. Make it searchable (chmod o+x) and rerun. The running stack has not been changed."
   fi
   chmod -R u=rwX,go=rX "$rel" || die "cannot set readable modes on $rel. The running stack has not been changed."
-  bad="$(find "$rel" \( -type d ! -perm -o=rx \) -o \( ! -type d ! -perm -o=r \) -print)"
+  # Both tests are grouped, so -print applies to a directory that lacks o+rx as well as to a file that lacks o+r.
+  bad="$(find "$rel" \( \( -type d ! -perm -o=rx \) -o \( ! -type d ! -perm -o=r \) \) -print)" || die "cannot inspect the release tree $rel. The running stack has not been changed."
   if [ -n "$bad" ]; then
     die "release tree $rel has entries the container user cannot read or search (first: $(printf '%s\n' "$bad" | sed -n 1p)). The running stack has not been changed."
   fi

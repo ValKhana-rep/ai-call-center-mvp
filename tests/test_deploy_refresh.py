@@ -2000,3 +2000,91 @@ def test_a_failing_archive_tar_or_checksum_stops_the_release_build(
     assert "AFTER BUILD" not in result.stdout
     assert "built and verified" not in result.stdout
     assert not rel.exists()
+
+
+def _shim(directory: Path, name: str, body: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _readable_check_refused(result: subprocess.CompletedProcess[str]) -> bool:
+    return result.returncode != 0 and "REFUSED" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_directory_without_others_read_or_search_is_refused_even_when_chmod_does_nothing(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    # Before the fix, -o precedence kept a directory without o+rx out of the find's output.
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    sub = rel / "apps" / "ai_call_center" / "ai_call_center"
+    os.chmod(sub, 0o700)
+    shims = tmp_path / "noop-chmod"
+    _shim(shims, "chmod", "exit 0")
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_find_that_fails_on_the_tree_refuses_and_is_not_read_as_nothing_bad(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    real_find = shutil.which("find")
+    assert real_find is not None
+    shims = tmp_path / "tree-find-fails"
+    _shim(
+        shims,
+        "find",
+        f'case "$*" in *{rel.as_posix()}*) exit 1 ;; esac\nexec {real_find} "$@"',
+    )
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_find_that_fails_on_the_releases_folder_refuses_and_is_not_read_as_searchable(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    real_find = shutil.which("find")
+    assert real_find is not None
+    shims = tmp_path / "releases-find-fails"
+    _shim(shims, "find", f'case "$*" in *-maxdepth*) exit 1 ;; esac\nexec {real_find} "$@"')
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
