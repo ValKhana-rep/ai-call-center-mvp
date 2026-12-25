@@ -4,7 +4,7 @@
 // Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2100,4 +2100,47 @@ test("round 6 P1-P3: README section 12 names no removed helper or fixed report n
   assert.doesNotMatch(readme, /acc_remove_mounts|mount helper block|check-header-gate\.json/);
   assert.match(readme, /DUMP and GATE of[^.]*0b\(h\)/);
   assert.match(readFileSync(RUNBOOK, "utf8"), /Ctrl-C can be swallowed[^\n]*`PASS apply-proved`[^\n]*`STOP add-failed`/);
+});
+
+test("round 7 B1: section 1 takes no baseline on top of a window that ran 3a(b), and runs again after its complete rollback", () => {
+  const w = windowHome();
+  const overlay = join(w.acc, "compose.nginx-header.yaml");
+  const marker = join(w.acc, "header-overlay.required");
+  const block = (predicate, label) => runbookBlock(predicate, label);
+  const workingCopy = block((b) => b.includes('cp "$SNAP_DIR/nginx-template.before.conf"') && b.includes("chmod 644"), "3a(b) step 1");
+  const apply = block((b) => b.includes("header-overlay.required") && b.includes("--force-recreate frontend"), "3a(b) recreate");
+  const withoutFile = block((b) => b.includes("without_file() {"), "without_file");
+  const r1 = block((b) => b.includes("clear-cache") && b.includes("site_config.before.json"), "R1");
+  const r2 = block((b) => b.includes("header-overlay.required") && b.includes("mv "), "R2 part 1");
+
+  const first = windowRun(w, [baselineChain(), sourceChain(), workingCopy, `echo "services: {}" > ${shq(toBashPath(overlay))}`, apply]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.ok(existsSync(marker), "3a(b) ran");
+
+  const kept = `${w.snap}.kept`;
+  renameSync(w.snap, kept);
+  // The marker and the overlay together, then each one alone.
+  for (const present of [[marker, overlay], [marker], [overlay]]) {
+    for (const file of [marker, overlay]) rmSync(file, { force: true });
+    for (const file of present) writeFileSync(file, "required\n");
+    for (const chain of [baselineChain(), sourceChain()]) {
+      const again = windowRun(w, [chain]);
+      assert.notEqual(again.status, 0, again.stdout);
+      assert.match(again.stderr, /STOP earlier-window-open/);
+      assert.deepEqual(readdirSync(w.snap), [], "nothing is written");
+    }
+  }
+
+  // The complete rollback, with the window's own snapshot directory.
+  writeFileSync(marker, "required\n");
+  rmSync(w.snap, { recursive: true });
+  renameSync(kept, w.snap);
+  const back = windowRun(w, [withoutFile, r1, r2, hPart("HDR"), frontendNow(w, "original"), "echo R3-FOLLOWS", rollbackChain()]);
+  assert.equal(back.status, 0, back.stdout + back.stderr);
+  assert.equal(back.stdout.split("R3-FOLLOWS")[1].match(/^same$/gm).length, 2, back.stdout);
+
+  renameSync(w.snap, kept);
+  const next = windowRun(w, [baselineChain(), sourceChain()]);
+  assert.equal(next.status, 0, next.stdout + next.stderr);
+  assert.equal(readFileSync(join(w.snap, "nginx-effective.before.conf"), "utf8"), ORIGINAL_DUMP);
 });
