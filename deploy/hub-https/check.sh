@@ -9,17 +9,16 @@
 # never prints env values, hostnames, URLs, certificate contents or response bodies.
 #
 # --print-key prints the value of ONE allowed key, after validating it, so the runbook can read config without
-# sourcing the file. Port 443 belongs to T3 Code. It is pinned below, it is not configurable, and ACC_HTTPS_PORT
-# may never be 443.
+# sourcing the file. Port 443 belongs to T3 Code, and ACC_HTTPS_PORT may never be 443.
 #
+# check.sh never talks to tailscaled. Every Serve command, and every read of the Serve config, is in the owner's root
+# block (RUNBOOK.md section 0c); its PASS or FAIL result comes in through OWNER_SERVE_RESULT.
 # The env file is parsed strictly (KEY=VALUE, unknown keys rejected, never sourced). See hub-https.env.example.
 # Invalid numeric or port configuration exits 2 before any check runs. Failed reads fail closed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECURE_CONTEXT_JS="${SCRIPT_DIR}/secure-context.mjs"
-# The T3 Code HTTPS listener. Pinned: never read from the env file.
-T3_PORT=443
 
 usage() {
   cat <<'USAGE'
@@ -113,9 +112,9 @@ fi
 # ---- strict env reader (no sourcing, unknown keys rejected, values never echoed) -------------------
 ALLOWED_KEYS=(
   HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN PLAIN_HTTP_PORTS
-  HTTP_SERVICES SAME_ORIGIN_PATHS SECURE_CONTEXT_DESK_URL SECURE_CONTEXT_WEBSITE_URL SERVE_BEFORE_JSON
-  OFF_TAILNET_RESULT UNAUTH_TAILNET_RESULT SPOOF_FORWARD_RESULT CERT_MIN_DAYS NGINX_LIVE_CONF_FILE
-  SITE_NAME PREVIEW_DESK_TARGET AZURE_HAVEN_PATH AZURE_HAVEN_TARGET
+  HTTP_SERVICES SAME_ORIGIN_PATHS SECURE_CONTEXT_DESK_URL SECURE_CONTEXT_WEBSITE_URL
+  OWNER_SERVE_RESULT OFF_TAILNET_RESULT UNAUTH_TAILNET_RESULT SPOOF_FORWARD_RESULT CERT_MIN_DAYS NGINX_LIVE_CONF_FILE
+  SITE_NAME PREVIEW_DESK_TARGET AZURE_HAVEN_PATH
   WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET
   WORKER_TOKEN_PATH WORKER_TOKEN_TARGET
 )
@@ -208,13 +207,21 @@ target_port() {
   printf '%s' "${p##*:}"
 }
 
+# valid_hub_name <name>: a MagicDNS host name in lower case (the same form the owner's root block checks).
+valid_hub_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]]; }
+
+# valid_site_name <name>: a Frappe site name: letters, digits, dot, underscore and dash; no leading dash or dot; no "..".
+valid_site_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,126}$ ]] && [[ "$1" != *..* ]]; }
+
 # print_key_valid <key> <value>: the strict rules for --print-key. Returns 1 when the value is refused.
 print_key_valid() {
   case "$1" in
     ACC_HTTPS_PORT) is_port "$2" && (( 10#$2 != 443 )) ;;
+    HUB_TAILNET_NAME) valid_hub_name "$2" ;;
+    SITE_NAME) valid_site_name "$2" ;;
     AZURE_HAVEN_PATH|WORKER_HANDOFF_PATH|WORKER_TOKEN_PATH)
       valid_key_path "$1" "$2" ;;
-    PREVIEW_DESK_TARGET|AZURE_HAVEN_TARGET|WORKER_HANDOFF_TARGET|WORKER_TOKEN_TARGET)
+    PREVIEW_DESK_TARGET|WORKER_HANDOFF_TARGET|WORKER_TOKEN_TARGET)
       valid_target "$1" "$2" ;;
     *) return 0 ;;
   esac
@@ -236,7 +243,7 @@ HTTP_SERVICES="$(cfg HTTP_SERVICES)"
 SAME_PATHS="$(cfg SAME_ORIGIN_PATHS)"
 SC_DESK="$(cfg SECURE_CONTEXT_DESK_URL)"
 SC_WEB="$(cfg SECURE_CONTEXT_WEBSITE_URL)"
-SERVE_BEFORE="$(cfg SERVE_BEFORE_JSON)"
+OWNER_SERVE="$(cfg OWNER_SERVE_RESULT not-run)"
 OFF_TAILNET="$(cfg OFF_TAILNET_RESULT not-run)"
 UNAUTH_TAILNET="$(cfg UNAUTH_TAILNET_RESULT not-run)"
 SPOOF="$(cfg SPOOF_FORWARD_RESULT not-run)"
@@ -404,155 +411,19 @@ check_acc_plan() {
   fi
   local origin_ok=false paths_ok=true distinct_ok=true targets_ok=true t k
   if [[ -n "$HUB_NAME" && "$ACC_ORIGIN" == "https://${HUB_NAME}:${ACC_PORT}" ]]; then origin_ok=true; fi
-  local -a paths=("/" "$(cfg AZURE_HAVEN_PATH)" "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_TOKEN_PATH)")
+  # AZURE_HAVEN_PATH (the connected website's path) is not a mount any more (Serve strips it before nginx, so the "/" mount
+  # already carries it). It is checked here as a setting only, and is not one of the distinct mount paths.
+  local -a paths=("/" "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_TOKEN_PATH)")
   for k in AZURE_HAVEN_PATH WORKER_HANDOFF_PATH WORKER_TOKEN_PATH; do
     valid_key_path "$k" "$(cfg "$k")" || paths_ok=false
   done
   if [[ -n "$(printf '%s\n' "${paths[@]}" | sort | uniq -d | tr -d '\n')" ]]; then distinct_ok=false; fi
-  for k in PREVIEW_DESK_TARGET AZURE_HAVEN_TARGET WORKER_HANDOFF_TARGET WORKER_TOKEN_TARGET; do
+  for k in PREVIEW_DESK_TARGET WORKER_HANDOFF_TARGET WORKER_TOKEN_TARGET; do
     valid_target "$k" "$(cfg "$k")" || targets_ok=false
   done
   local ok=true
   for t in "$origin_ok" "$paths_ok" "$distinct_ok" "$targets_ok"; do [[ "$t" == true ]] || ok=false; done
   add_check acc_plan "$ok" "{\"origin_matches_hub\":$(b "$origin_ok"),\"mount_paths_valid\":$(b "$paths_ok"),\"mount_paths_distinct\":$(b "$distinct_ok"),\"targets_loopback\":$(b "$targets_ok")}"
-}
-
-# ---- Serve and Funnel (fail closed: unreadable status means failed checks) -------------------------
-# The node script reads the Serve status JSON on stdin. Arguments: <acc port or ""> <hub name> <expected mounts>.
-# Foreground sessions count as well as the top-level config: a foreground handler also occupies its port.
-# Port 443 is the pinned T3 Code listener. Its digest covers the top-level and foreground entries, with hostnames.
-SERVE_SUMMARY_JS='
-let s = "";
-process.stdin.on("data", (d) => (s += d)).on("end", () => {
-  const j = JSON.parse(s);
-  if (!j || typeof j !== "object" || Array.isArray(j)) throw new Error("serve status is not an object");
-  const [acc, hub, expectedText] = process.argv.slice(1);
-  const crypto = require("node:crypto");
-  const T3 = "443";
-  const portOf = (key) => key.slice(key.lastIndexOf(":") + 1);
-  const scopes = [["top", j]].concat(Object.values(j.Foreground || {}).map((c) => ["fg", c || {}]));
-  const web = [];
-  const tcp = [];
-  for (const [scope, c] of scopes) {
-    for (const [key, value] of Object.entries(c.Web || {})) web.push({ scope, key, value });
-    for (const [port, value] of Object.entries(c.TCP || {})) tcp.push({ scope, port, value });
-  }
-  const t3Web = web.filter((w) => portOf(w.key) === T3);
-  const t3Tcp = tcp.filter((t) => t.port === T3);
-  const t3Handlers = t3Web.reduce((n, w) => n + Object.keys((w.value && w.value.Handlers) || {}).length, 0);
-  const t3Digest = crypto.createHash("sha256")
-    .update(JSON.stringify({
-      tcp: t3Tcp.map((t) => JSON.stringify([t.scope, t.port, t.value])).sort(),
-      web: t3Web.map((w) => JSON.stringify([w.scope, w.key, w.value])).sort(),
-    }))
-    .digest("hex");
-  const accWeb = acc ? web.filter((w) => portOf(w.key) === acc) : [];
-  const accTcp = acc ? tcp.filter((t) => t.port === acc) : [];
-  const accHandlers = accWeb.length + accTcp.length;
-  const accForeground = accWeb.filter((w) => w.scope !== "top").length + accTcp.filter((t) => t.scope !== "top").length;
-  const httpsTransport = accTcp.length === 1 && accTcp[0].scope === "top" && Boolean(accTcp[0].value) &&
-    accTcp[0].value.HTTPS === true && !accTcp[0].value.TCPForward;
-  const topWeb = accWeb.filter((w) => w.scope === "top");
-  const exactKeys = topWeb.every((w) => Boolean(acc && hub) && w.key === hub + ":" + acc);
-  const actual = [];
-  for (const w of topWeb) {
-    for (const [p, h] of Object.entries((w.value && w.value.Handlers) || {})) actual.push(p + " " + (h && h.Proxy));
-  }
-  const expected = (expectedText || "").split("\n").filter(Boolean);
-  const sameMounts = JSON.stringify(actual.sort()) === JSON.stringify(expected.sort());
-  const af = Object.values(j.AllowFunnel || {});
-  const out = {
-    funnelOn: af.filter(Boolean).length,
-    t3Present: t3Handlers > 0 && t3Tcp.length > 0,
-    t3Digest,
-    accHandlers,
-    accForeground,
-    httpsTransport,
-    accMountsMatch: Boolean(acc) && httpsTransport && accForeground === 0 && exactKeys && sameMounts,
-  };
-  process.stdout.write(Object.entries(out).map(([k, v]) => k + "=" + v).join("\n") + "\n");
-});
-'
-
-# MSYS2_ARG_CONV_EXCL stops Git Bash from rewriting the expected "/path" arguments into Windows paths.
-serve_summary() { MSYS2_ARG_CONV_EXCL='*' node -e "$SERVE_SUMMARY_JS" "$@"; }
-field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
-
-# Expected ACC mounts as "path target" lines, from the env. Used in the after phase only.
-expected_acc_mounts() {
-  printf '/ %s\n' "$(cfg PREVIEW_DESK_TARGET)"
-  printf '%s %s\n' "$(cfg AZURE_HAVEN_PATH)" "$(cfg AZURE_HAVEN_TARGET)"
-  printf '%s %s\n' "$(cfg WORKER_HANDOFF_PATH)" "$(cfg WORKER_HANDOFF_TARGET)"
-  printf '%s %s\n' "$(cfg WORKER_TOKEN_PATH)" "$(cfg WORKER_TOKEN_TARGET)"
-}
-
-check_serve_and_funnel() {
-  local now="" summary="" serve_ok=false expected="" digest_now="" t3_present=false
-  local acc_handlers=0 acc_fg=0 acc_https=false mounts_match=false funnel_text="" funnel_rc=0 funnel_on=-1 funnel_off=false
-  local t3_ok=false t3_match="" mt="" before_summary="" before_digest="" before_present=false acc_ok=false
-  if [[ "$PHASE" == "after" ]]; then expected="$(expected_acc_mounts)"; fi
-
-  if now="$(tailscale serve status --json 2>/dev/null)" \
-     && summary="$(printf '%s' "$now" | serve_summary "${ACC_PORT:-}" "$HUB_NAME" "$expected" 2>/dev/null)"; then
-    serve_ok=true
-  fi
-  add_check serve_status "$serve_ok" "{\"parsed\":${serve_ok}}"
-  if [[ "$serve_ok" == true ]]; then
-    funnel_on="$(field "$summary" funnelOn)"
-    digest_now="$(field "$summary" t3Digest)"
-    t3_present="$(field "$summary" t3Present)"
-    acc_handlers="$(field "$summary" accHandlers)"
-    acc_fg="$(field "$summary" accForeground)"
-    acc_https="$(field "$summary" httpsTransport)"
-    mounts_match="$(field "$summary" accMountsMatch)"
-  fi
-
-  # Funnel: only a successful status read with no funnel handler and no "funnel on" text counts as off.
-  funnel_text="$(tailscale funnel status 2>/dev/null)" || funnel_rc=$?
-  if [[ "$serve_ok" == true && "$funnel_rc" == 0 && "$funnel_on" == "0" ]] && ! grep -qi 'funnel on' <<< "$funnel_text"; then
-    funnel_off=true
-  fi
-  add_check funnel_off "$funnel_off" "{\"funnel_off\":${funnel_off},\"funnel_enabled_handlers\":${funnel_on}}"
-
-  # 443 (T3 Code, pinned): the handler must EXIST now, and in both phases it must be identical to the before snapshot.
-  if [[ "$serve_ok" != true ]]; then
-    t3_ok=false
-    t3_match="serve-unreadable"
-  elif [[ "$t3_present" != true ]]; then
-    t3_ok=false
-    t3_match="handler-missing"
-  elif [[ "$PHASE" == "before" ]]; then
-    t3_ok=true
-    t3_match="n/a-before"
-  elif [[ -z "$SERVE_BEFORE" || ! -r "$SERVE_BEFORE" ]]; then
-    t3_ok=false
-    t3_match="missing-before-snapshot"
-  else
-    before_summary="$(serve_summary "" "" "" < "$SERVE_BEFORE" 2>/dev/null)" || before_summary=""
-    before_digest="$(field "$before_summary" t3Digest)"
-    before_present="$(field "$before_summary" t3Present)"
-    if [[ "$before_present" == true && -n "$before_digest" && "$before_digest" == "$digest_now" ]]; then
-      t3_ok=true
-      t3_match=true
-    else
-      t3_ok=false
-      t3_match=false
-    fi
-  fi
-  case "$t3_match" in
-    true|false) mt="$t3_match" ;;
-    *) mt="\"${t3_match}\"" ;;
-  esac
-  add_check t3_443_unchanged "$t3_ok" "{\"t3_443_present\":$(b "$t3_present"),\"matches_before_snapshot\":${mt}}"
-
-  # ACC port: before the change it must carry no handler of any kind (Web, TCP forward or foreground).
-  # After the change it must be HTTPS transport with exactly the env mount map on the Hub hostname, no foreground.
-  if [[ "$PHASE" == "before" ]]; then
-    if [[ "$serve_ok" == true && "$acc_handlers" == "0" ]]; then acc_ok=true; fi
-  else
-    if [[ "$serve_ok" == true && -n "$ACC_PORT" && "$mounts_match" == true ]]; then acc_ok=true; fi
-  fi
-  add_check acc_serve_handlers "$acc_ok" "{\"acc_port_handlers\":${acc_handlers:-0},\"foreground_on_acc_port\":${acc_fg:-0},\"https_transport\":$(b "$acc_https"),\"mounts_match_env\":$(b "$mounts_match")}"
 }
 
 # ---- certificate ------------------------------------------------------------------------------------------
@@ -689,7 +560,7 @@ check_secure_context() {
   azure_path="$(cfg AZURE_HAVEN_PATH)"
   if [[ -n "$ACC_ORIGIN" ]]; then
     desk_expected="${ACC_ORIGIN}/"
-    if valid_mount_path "$azure_path" && [[ "$azure_path" != "/" ]]; then web_expected="${ACC_ORIGIN}${azure_path}"; fi
+    if valid_mount_path "$azure_path" && [[ "$azure_path" != "/" ]]; then web_expected="${ACC_ORIGIN}${azure_path}/"; fi
   fi
   if desk_json="$(secure_probe "$SC_DESK" "$desk_expected")"; then desk_ok=true; fi
   if web_json="$(secure_probe "$SC_WEB" "$web_expected")"; then web_ok=true; fi
@@ -729,6 +600,8 @@ BEGIN { depth = 0; inloc = 0; locs = 0; failing = 0 }
 }
 END { print "proxy_locations=" locs; print "proxy_locations_failing=" failing }
 '
+
+field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; } # field <text> <key>: the value of one key=value line
 
 check_nginx_forwarded_for() {
   if [[ -z "$NGINX_CONF" ]]; then
@@ -775,7 +648,7 @@ check_owner_probe() { # check_owner_probe <name> <value>
 load_listen_addrs
 check_listeners
 check_acc_plan
-check_serve_and_funnel
+check_owner_probe owner_serve_blocks "$OWNER_SERVE"
 check_certificate
 check_services
 check_same_origin_paths
