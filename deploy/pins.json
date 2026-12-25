@@ -73,11 +73,9 @@
     "wkhtmltopdf_distro": "bookworm",
     "wkhtmltopdf_sha256_amd64": "98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d",
     "wkhtmltopdf_sha256_arm64": "b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c",
-    "_nltk_data_comment": "NLTK corpora baked into the image at /usr/share/nltk_data: exactly the three zips helpdesk.search.download_corpus checks (helpdesk pin above). Files come from nltk/nltk_data at this commit; each sha256 matches that commit's index.xml.",
+    "_nltk_data_comment": "NLTK data under /usr/share/nltk_data, built by deploy/compose/Containerfile.ai-call-center. Only the POS tagger is the real package: taggers/averaged_perceptron_tagger_eng from nltk/nltk_data at the commit below, sha256-checked against that commit's index.xml. The punkt_tab and brown zips are placeholders the build writes itself: they are not NLTK packages and are not pinned here.",
     "nltk_data_commit": "550b6625bcef1f2abff2ff770a5a0d272c9c6b2a",
     "nltk_data_sha256_averaged_perceptron_tagger_eng": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
-    "nltk_data_sha256_punkt_tab": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
-    "nltk_data_sha256_brown": "9b275f9b3b95d7bd66ccfb7cd259f445a13bbe5d1f4107aba09fd3e8364bafa6",
     "tag": "ai-call-center-frappe:v16.65.0"
   },
   "receptionist": {

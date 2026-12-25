@@ -357,12 +357,16 @@ def test_hdr_block_sets_args_or_stops_in_all_three_cases() -> None:
         assert "stop:" in result.stderr and "STILL_RUNNING" in result.stdout, result.stderr
 
 
-def test_header_gate_names_the_same_file_as_the_capture() -> None:
+def test_header_gate_is_the_runbooks_dump_and_gate() -> None:
+    # One gate, not a copy of it: the runbook's DUMP and GATE write and read the same file
+    # (NGINX_LIVE_CONF_FILE) and never read an older report.
     body = _section_16_blocks()[RECREATE_HEADING[4:]]
-    assert "`NGINX_LIVE_CONF_FILE` in the env file must name the same file as the capture" in body
-    assert '"$SNAP_DIR/nginx-effective.conf"' in body
-    assert '`"proxy_locations"` at least 1' in body
-    assert 'grep -o \'"proxy_locations":[0-9]*' in body
+    assert "DUMP and GATE of section 0b(h)" in body
+    assert "`PASS header-gate`" in body
+    assert "--capture-dump" not in body and "check-header-gate" not in body
+    runbook = _text(HUB_RUNBOOK)
+    assert '--capture-dump "$NGINX_LIVE_CONF_FILE"' in runbook
+    assert 'stat -c %Y "$NGINX_LIVE_CONF_FILE"' in runbook
 
 
 def test_mount_diff_sorts_both_sides() -> None:

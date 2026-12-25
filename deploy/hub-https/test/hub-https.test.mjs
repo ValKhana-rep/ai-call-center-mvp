@@ -1,10 +1,10 @@
 // Hermetic tests for deploy/hub-https: argument handling for secure-context.mjs (including the route gate, with an
-// injected fake browser), the mount helpers copied from RUNBOOK.md (run against a fake tailscale), and the argument,
+// injected fake browser), the runbook's own blocks and text, and the argument,
 // env-file, port, Serve, listener, nginx, service and report behaviour of check.sh. No network, no browser, no real
 // Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,31 +24,23 @@ function toBashPath(p) {
 
 const shq = (p) => `'${toBashPath(p)}'`;
 
-// Fake `tailscale` (serve/funnel status only; any other call fails, so nothing is mutated) and fake `ss`
-// (prints the fixture listing, or fails). Both live in one directory placed first on PATH.
-function makeShim({ serve = "{}", serveFail = false, funnel = "", funnelFail = false, ss = "", ssFail = false } = {}) {
+// Fake `tailscale` and fake `ss` (prints the fixture listing, or fails). Both live in one directory placed first on
+// PATH. check.sh must never call tailscale: every call is logged in tailscale.log and refused, and the tests check that
+// the log is empty. The owner's root block is the only place with Serve commands (RUNBOOK.md section 0c).
+function makeShim({ ss = "", ssFail = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hub-https-shim-"));
-  const serveFile = join(dir, "serve.json");
-  const funnelFile = join(dir, "funnel.txt");
   const ssFile = join(dir, "ss.txt");
-  writeFileSync(serveFile, serve);
-  writeFileSync(funnelFile, funnel);
   writeFileSync(ssFile, ss);
-  const body = [
-    "#!/usr/bin/env bash",
-    'if [ "$1 $2" = "serve status" ]; then',
-    serveFail ? "  exit 1" : `  cat ${shq(serveFile)}; exit 0`,
-    "fi",
-    'if [ "$1 $2" = "funnel status" ]; then',
-    funnelFail ? "  exit 1" : `  cat ${shq(funnelFile)}; exit 0`,
-    "fi",
-    "exit 1",
-    "",
-  ].join("\n");
-  writeFileSync(join(dir, "tailscale"), body, { mode: 0o755 });
+  const tailscaleBody = `#!/usr/bin/env bash\necho "$*" >> ${shq(join(dir, "tailscale.log"))}\nexit 1\n`;
+  writeFileSync(join(dir, "tailscale"), tailscaleBody, { mode: 0o755 });
   const ssBody = ssFail ? "#!/usr/bin/env bash\nexit 1\n" : `#!/usr/bin/env bash\ncat ${shq(ssFile)}\n`;
   writeFileSync(join(dir, "ss"), ssBody, { mode: 0o755 });
   return dir;
+}
+
+function tailscaleCalls(shimDir) {
+  const file = join(shimDir, "tailscale.log");
+  return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
 }
 
 function shimEnv(shimDir, extra = {}) {
@@ -102,40 +94,12 @@ function checkAfter(env, shimDir) {
   return parseReport(runBash([toBashPath(CHECK_SH), "--phase", "after", "--env", env], { shimDir }));
 }
 
-// Serve status JSON as tailscale reports it. Web keys are "host:port" with Handlers path -> { Proxy }. TCP keys are
-// ports: { HTTPS: true } for a Serve HTTPS listener, or { TCPForward } for a TCP forward. Foreground sessions sit
-// under Foreground, each with its own Web and TCP.
-function serveJson({ hub = "localhost", acc = "59871", mounts = null, accTcp, t3 = null, t3Tcp = true, fg = null } = {}) {
-  const doc = { TCP: {}, Web: {}, AllowFunnel: {} };
-  if (mounts) {
-    doc.Web[`${hub}:${acc}`] = { Handlers: Object.fromEntries(mounts.map(([p, t]) => [p, { Proxy: t }])) };
-    doc.TCP[acc] = accTcp === undefined ? { HTTPS: true } : accTcp;
-  }
-  if (accTcp !== undefined && !mounts) doc.TCP[acc] = accTcp;
-  if (t3) {
-    doc.Web[`${t3.host}:443`] = { Handlers: { "/": { Proxy: t3.target } } };
-    if (t3Tcp) doc.TCP["443"] = { HTTPS: true };
-  }
-  if (fg) doc.Foreground = { sess: fg };
-  return JSON.stringify(doc);
-}
-
-const T3 = { host: "old.example.test", target: "http://127.0.0.1:3000" };
-
-const ACC_MOUNTS = [
-  ["/", "http://127.0.0.1:8101"],
-  ["/azure", "http://127.0.0.1:8102"],
-  ["/handoff", "http://127.0.0.1:8103/handoff"],
-  ["/token", "http://127.0.0.1:8105/azure-haven/api/call-token"],
-];
-
 const ACC_ENTRIES = [
   ["HUB_TAILNET_NAME", "localhost"],
   ["ACC_HTTPS_PORT", "59871"],
   ["ACC_HTTPS_ORIGIN", "https://localhost:59871"],
   ["PREVIEW_DESK_TARGET", "http://127.0.0.1:8101"],
   ["AZURE_HAVEN_PATH", "/azure"],
-  ["AZURE_HAVEN_TARGET", "http://127.0.0.1:8102"],
   ["WORKER_HANDOFF_PATH", "/handoff"],
   ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/handoff"],
   ["WORKER_TOKEN_PATH", "/token"],
@@ -319,10 +283,15 @@ test("check.sh --print-key prints one allowed value and refuses unknown keys wit
   assert.equal(bad.stdout, "");
 });
 
-test("check.sh is read-only: no tailscale serve or funnel change, and the env file is never sourced", () => {
+test("check.sh never calls tailscale (before and after), is read-only, and never sources the env file", () => {
   const script = readFileSync(CHECK_SH, "utf8");
-  const mutations = [...script.matchAll(/tailscale\s+(serve|funnel)\s+(\S+)/g)].filter((m) => m[2] !== "status");
-  assert.deepEqual(mutations.map((m) => m[0]), []);
+  const code = script.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(code, /(?<![-\w])tailscale(?![-\w])/); // code lines only; the header names are tailscale-user-*
+  for (const phase of ["before", "after"]) {
+    const shim = makeShim();
+    runBash([toBashPath(CHECK_SH), "--phase", phase, "--env", writeEnv(envDir(), ACC_ENTRIES)], { shimDir: shim });
+    assert.deepEqual(tailscaleCalls(shim), [], `no tailscale call in the ${phase} phase`);
+  }
   assert.doesNotMatch(script, /^\s*(source|\.)\s/m);
   assert.doesNotMatch(script, /\breset\b/);
 });
@@ -365,141 +334,9 @@ test("finding 1: --print-key refuses an invalid mount path, the root for a non-d
     assert.equal(r.status, 2, `${key}=${value} must be refused`);
     assert.equal(r.stdout, "", `${key} must print nothing when refused`);
   }
-  const good = writeEnv(dir, [["AZURE_HAVEN_PATH", "/azure"], ["AZURE_HAVEN_TARGET", "http://127.0.0.1:8103/"]], "good.env");
+  const good = writeEnv(dir, [["AZURE_HAVEN_PATH", "/azure"]], "good.env");
   const ok1 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_PATH"]);
   assert.equal(ok1.stdout, "/azure\n");
-  const ok2 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_TARGET"]);
-  assert.equal(ok2.stdout, "http://127.0.0.1:8103/\n");
-});
-
-test("finding 1: the runbook preflight gates every Serve command, and the journal is only ever appended to", () => {
-  const runbook = readFileSync(RUNBOOK, "utf8");
-  const gate = runbook.indexOf("PREFLIGHT_OK=1");
-  assert.ok(gate > 0, "preflight must set PREFLIGHT_OK=1");
-  const firstCall = runbook.match(/^\s*acc_add_mount .*$/m);
-  assert.ok(firstCall, "the runbook must call acc_add_mount");
-  assert.ok(gate < firstCall.index, "the preflight must come before the first acc_add_mount call");
-  assert.doesNotMatch(runbook, /(^|[^>])>\s*"?\$(\{?SNAP_DIR\}?\/acc-mounts|ACC_JOURNAL)/m, "the journal is never truncated");
-  assert.doesNotMatch(runbook, /^\s*tailscale serve reset\b/m, "reset is named only in prose, never as a command");
-  assert.doesNotMatch(runbook, /--https="?\$ACC_HTTPS_PORT"? off\n/, "no port-wide off");
-  assert.doesNotMatch(runbook, /T3_HTTPS_PORT|WORKER_LOOPBACK_PORTS/, "port 443 and the worker list are not settings");
-});
-
-// The runbook's helper block, run for real against a fake tailscale.
-function runbookHelperBlock() {
-  const md = readFileSync(RUNBOOK, "utf8");
-  const blocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const block = blocks.find((b) => b.includes("acc_add_mount()"));
-  assert.ok(block, "helper block not found in the runbook");
-  return block;
-}
-
-// Runs `script` after the helper block, with a fake tailscale that logs its arguments.
-//   status: what `tailscale serve status --json` prints. tsFail: a path whose `off` fails.
-// badJournal: the journal sits in a directory that does not exist, so every append fails.
-function helperRun(script, { port = "59871", preflight = "1", journal = "", status = "{}", tsFail = "", noJournal = false, badJournal = false } = {}) {
-  const dir = envDir();
-  const helpers = join(dir, "helpers.sh");
-  writeFileSync(helpers, runbookHelperBlock());
-  const journalFile = badJournal ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
-  if (!noJournal && !badJournal) writeFileSync(journalFile, journal);
-  const statusFile = join(dir, "status.json");
-  writeFileSync(statusFile, status);
-  const logFile = join(dir, "ts.log");
-  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
-  writeFileSync(join(shimDir, "tailscale"), [
-    "#!/usr/bin/env bash",
-    `echo "$*" >> ${shq(logFile)}`,
-    `if [ "$1 $2" = "serve status" ]; then cat ${shq(statusFile)}; exit $?; fi`,
-    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
-    "exit 0",
-    "",
-  ].join("\n"), { mode: 0o755 });
-  const pre = `export PREFLIGHT_OK=${preflight} ACC_HTTPS_PORT=${port} ACC_JOURNAL=${shq(journalFile)}; . ${shq(helpers)}; `;
-  const r = spawnSync(BASH, ["-c", pre + script], {
-    encoding: "utf8",
-    timeout: 60000,
-    env: shimEnv(shimDir, { TS_FAIL: tsFail }),
-  });
-  return {
-    r,
-    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
-    journal: () => (existsSync(journalFile) ? readFileSync(journalFile, "utf8") : null),
-  };
-}
-
-test("finding 1: the add helper refuses port 443 and a non-numeric port before any tailscale call", () => {
-  for (const port of ["443", "0443", "abc"]) {
-    const h = helperRun("acc_add_mount / http://127.0.0.1:8101", { port });
-    assert.notEqual(h.r.status, 0, `port ${port} must be refused`);
-    assert.equal(h.log(), "", `port ${port} must never reach tailscale`);
-    assert.match(h.r.stderr, /refused/);
-  }
-});
-
-test("finding 1: the add helper refuses an invalid path or a non-loopback target before any tailscale call", () => {
-  for (const [path, target] of [
-    ["/a/../b", "http://127.0.0.1:8101"],
-    ["/x/", "http://127.0.0.1:8101"],
-    ["/ok", "http://public.example.test:8101"],
-    ["", "http://127.0.0.1:8101"],
-    ["/ok", ""],
-  ]) {
-    const h = helperRun(`acc_add_mount "${path}" "${target}"`);
-    assert.notEqual(h.r.status, 0, `${path} ${target} must be refused`);
-    assert.equal(h.log(), "", `${path} ${target} must never reach tailscale`);
-  }
-});
-
-test("finding 1: the helpers refuse everything when the preflight did not pass", () => {
-  const add = helperRun("acc_add_mount /ok http://127.0.0.1:8101", { preflight: "0" });
-  assert.notEqual(add.r.status, 0);
-  assert.equal(add.log(), "");
-  const rm = helperRun("acc_remove_mounts", { preflight: "0", journal: "/ok\n" });
-  assert.notEqual(rm.r.status, 0);
-  assert.equal(rm.log(), "");
-});
-
-test("finding 1: a successful add is journaled by appending; the earlier journal is kept", () => {
-  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { journal: "/old\n" });
-  assert.equal(h.r.status, 0, h.r.stderr);
-  assert.equal(h.journal(), "/old\n/new\n", "the journal is appended to, never truncated");
-  assert.match(h.log(), /^serve --bg --https=59871 --set-path \/new http:\/\/127\.0\.0\.1:8102$/m);
-});
-
-test("finding 1: rollback skips blank and whitespace-only lines, offs only paths Serve still has, and never resets", () => {
-  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/token": { Proxy: "http://127.0.0.1:8105" } } } } });
-  const journal = "/\n\n   \n/token\n/gone\n";
-  const h = helperRun("acc_remove_mounts", { journal, status });
-  assert.equal(h.r.status, 0, h.r.stderr);
-  const lines = h.log().split("\n").filter(Boolean);
-  assert.ok(lines.filter((l) => l.startsWith("serve status")).every((l) => l === "serve status --json"), "only status reads are logged as status");
-  assert.deepEqual(
-    lines.filter((l) => !l.startsWith("serve status")).sort(),
-    ["serve --https=59871 --set-path / off", "serve --https=59871 --set-path /token off"].sort(),
-    "blank lines are skipped, /gone is absent so it is skipped, and each present path gets its own off",
-  );
-  assert.doesNotMatch(h.log(), /reset/);
-  assert.equal(h.journal(), journal, "rollback leaves the journal as it was");
-});
-
-test("finding 1: rollback keeps going after one off fails, and then reports the failure", () => {
-  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/token": { Proxy: "http://127.0.0.1:8105" } } } } });
-  const h = helperRun("acc_remove_mounts", { journal: "/\n/token\n", status, tsFail: "/" });
-  assert.notEqual(h.r.status, 0, "a failed off must make the rollback fail");
-  assert.match(h.log(), /set-path \/token off/, "the later path is still attempted");
-});
-
-test("finding 1: rollback stops with nothing removed when Serve status cannot be read", () => {
-  const h = helperRun("acc_remove_mounts", { journal: "/\n", status: "not json at all" });
-  assert.notEqual(h.r.status, 0);
-  assert.equal(h.log().includes(" off"), false, "no off command runs on an unreadable status");
-});
-
-test("finding 1: rollback refuses when the journal is missing", () => {
-  const h = helperRun("acc_remove_mounts", { noJournal: true });
-  assert.notEqual(h.r.status, 0);
-  assert.equal(h.log(), "");
 });
 
 // ---- finding 2: the nginx source is the template, snapshotted and mounted, and verified before app mounts --
@@ -508,7 +345,7 @@ test("finding 2: the runbook snapshots and mounts the real nginx template, not t
   const runbook = readFileSync(RUNBOOK, "utf8");
   assert.match(runbook, /--capture-dump "\$SNAP_DIR\/nginx-template\.before\.conf" -- "\$\{FRAPPE_COMPOSE\[@\]\}" exec -T frontend cat \/templates\/nginx\/frappe\.conf\.template/);
   assert.match(runbook, /- \$\{HOME\}\/acc-hub-https\/nginx\/frappe\.conf\.template:\/templates\/nginx\/frappe\.conf\.template:ro/);
-  assert.match(runbook, /FRAPPE_COMPOSE\+=\(-f "\$HDR_OVERLAY"\)/);
+  assert.match(runbook, /HDR_ARGS=\(-f "\$HDR_OVERLAY"\) && HDR_OK=1/);
   assert.match(runbook, /plain restart does not add a mount/);
   // The restore goes to the same source, never to the default.conf file the earlier draft used.
   assert.doesNotMatch(runbook, /default\.conf/);
@@ -518,12 +355,12 @@ test("finding 2: the runbook snapshots and mounts the real nginx template, not t
 test("finding 2: the nginx dump is verified (header gate) before the first application mount", () => {
   const runbook = readFileSync(RUNBOOK, "utf8");
   const snapshot = runbook.indexOf("nginx-template.before.conf");
-  const dump = runbook.indexOf('--capture-dump "$SNAP_DIR/nginx-effective.conf"');
-  const recreate = runbook.indexOf('up -d --no-deps frontend');
+  const recreate = runbook.indexOf('HDR_ARGS=(-f "$HDR_OVERLAY") && HDR_OK=1');
+  const dump = runbook.indexOf('--capture-dump "$NGINX_LIVE_CONF_FILE"', recreate);
   const gate = runbook.indexOf("**(d) Header gate");
-  const firstAppMount = runbook.match(/^\s*acc_add_mount \/ "\$PREVIEW_DESK_TARGET"/m);
+  const firstAppMount = { index: runbook.indexOf("**Owner, root: apply.**") };
   assert.ok(snapshot > 0 && dump > 0 && recreate > 0 && gate > 0, "every step must exist");
-  assert.ok(firstAppMount, "the Preview Desk mount must exist");
+  assert.ok(firstAppMount.index > 0, "the owner's apply step must exist");
   assert.ok(snapshot < recreate && recreate < dump && dump < gate, "snapshot, recreate, dump and gate run in that order");
   assert.ok(gate < firstAppMount.index, "the header gate runs before any application mount");
   assert.match(runbook.slice(gate, firstAppMount.index), /proxy_locations_failing/);
@@ -539,104 +376,6 @@ test("finding 2: a location that inherits X-Forwarded-For or an identity header 
 });
 
 // ---- finding 3: Serve verification: occupied ports, the 443 handler, HTTPS transport and foreground sessions ----
-
-test("finding 3: a TCP forward on the ACC port is a port conflict in the before phase", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, SERVE_ENTRIES);
-  const shim = makeShim({ serve: serveJson({ acc: "59871", accTcp: { TCPForward: "127.0.0.1:9" } }) });
-  const report = checkBefore(env, shim);
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.ok(report.checks.acc_serve_handlers.details.acc_port_handlers > 0);
-  assert.equal(report.overall_ok, false);
-});
-
-test("finding 3: a foreground web handler on the ACC port is a port conflict in the before phase", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, SERVE_ENTRIES);
-  const fg = { Web: { "localhost:59871": { Handlers: { "/x": { Proxy: "http://127.0.0.1:9" } } } } };
-  const report = checkBefore(env, makeShim({ serve: serveJson({ fg }) }));
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.equal(report.checks.acc_serve_handlers.details.foreground_on_acc_port, 1);
-});
-
-test("finding 3: a foreground handler on the ACC port fails the exact mount map in the after phase", () => {
-  const dir = envDir();
-  const before = join(dir, "before-fg.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "fg-after.env");
-  const fg = { Web: { "localhost:59871": { Handlers: { "/x": { Proxy: "http://127.0.0.1:9" } } } } };
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, fg }) }));
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.equal(report.checks.acc_serve_handlers.details.mounts_match_env, false);
-});
-
-test("finding 3: the ACC port must use HTTPS transport: a TCP forward with the exact mounts fails", () => {
-  const dir = envDir();
-  const before = join(dir, "before-tcp.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "tcp-after.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, accTcp: { TCPForward: "127.0.0.1:9" } }) }));
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.equal(report.checks.acc_serve_handlers.details.https_transport, false);
-  assert.equal(report.checks.acc_serve_handlers.details.mounts_match_env, false);
-});
-
-test("finding 3: the ACC port must have an HTTPS listener entry at all", () => {
-  const dir = envDir();
-  const before = join(dir, "before-notls.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "notls-after.env");
-  const doc = JSON.parse(serveJson({ t3: T3, mounts: ACC_MOUNTS }));
-  delete doc.TCP["59871"];
-  const report = checkAfter(env, makeShim({ serve: JSON.stringify(doc) }));
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.equal(report.checks.acc_serve_handlers.details.https_transport, false);
-});
-
-test("finding 3: the 443 handler must EXIST in the before snapshot", () => {
-  const dir = envDir();
-  const before = join(dir, "before-no443.json");
-  writeFileSync(before, serveJson({ mounts: ACC_MOUNTS }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "no443before.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, false);
-  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, false);
-});
-
-test("finding 3: the 443 handler must EXIST now, in both phases", () => {
-  const dir = envDir();
-  const before = join(dir, "before-t3.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "no443now.env");
-  const after = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
-  assert.equal(after.checks.t3_443_unchanged.ok, false);
-  assert.equal(after.checks.t3_443_unchanged.details.matches_before_snapshot, "handler-missing");
-  const pre = checkBefore(writeEnv(dir, SERVE_ENTRIES, "no443pre.env"), makeShim({ serve: serveJson({ mounts: null }) }));
-  assert.equal(pre.checks.t3_443_unchanged.ok, false);
-});
-
-test("finding 3: a foreground handler on 443 changes the 443 digest and fails the check", () => {
-  const dir = envDir();
-  const before = join(dir, "before-fg443.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "fg443.env");
-  const fg = { Web: { "localhost:443": { Handlers: { "/y": { Proxy: "http://127.0.0.1:9" } } } } };
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, fg }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, false);
-  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, false);
-});
-
-test("finding 3: a complete correct after state passes both the 443 and the ACC checks", () => {
-  const dir = envDir();
-  const before = join(dir, "before-good.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "good-after.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, true);
-  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, true);
-  assert.equal(report.checks.acc_serve_handlers.ok, true);
-  assert.equal(report.checks.acc_serve_handlers.details.https_transport, true);
-});
 
 test("finding 3: the pinned 443 is not configurable: T3_HTTPS_PORT is an unknown key", () => {
   const dir = envDir();
@@ -709,25 +448,203 @@ test("finding 5: a Desk URL that is not the exact root route never starts the br
   const dir = envDir();
   const env = writeEnv(dir, ACC_ENTRIES.concat([
     ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871"],
-    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure/"],
   ]), "desk-route.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
+  const report = checkAfter(env, makeShim());
   assert.equal(report.checks.secure_context_browser.ok, false);
   assert.equal(report.checks.secure_context_browser.details.desk.ran, false, "the Desk URL has no trailing slash, so no browser run");
   assert.equal(report.checks.secure_context_browser.details.desk.route_matches_config, false);
   assert.equal(report.checks.secure_context_browser.details.website.ran, true, "the website URL matches its route");
 });
 
-test("finding 5: a website URL with a trailing slash does not match the planned route and never runs", () => {
+test("finding 5: a website URL without the trailing slash does not match the planned route and never runs", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, ACC_ENTRIES.concat([
+    ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871/"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure"],
+  ]), "web-route.env");
+  const report = checkAfter(env, makeShim());
+  assert.equal(report.checks.secure_context_browser.ok, false);
+  assert.equal(report.checks.secure_context_browser.details.website.ran, false);
+  assert.equal(report.checks.secure_context_browser.details.desk.ran, true);
+});
+
+test("the website route is the connected copy's mount path with a trailing slash, and nothing else", () => {
   const dir = envDir();
   const env = writeEnv(dir, ACC_ENTRIES.concat([
     ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871/"],
     ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure/"],
-  ]), "web-route.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
-  assert.equal(report.checks.secure_context_browser.ok, false);
-  assert.equal(report.checks.secure_context_browser.details.website.ran, false);
-  assert.equal(report.checks.secure_context_browser.details.desk.ran, true);
+  ]), "web-exact.env");
+  const report = checkAfter(env, makeShim());
+  assert.equal(report.checks.secure_context_browser.details.website.ran, true, "the planned website route runs");
+});
+
+test("AZURE_HAVEN_TARGET is no longer a setting: its mount is gone, so an env file that sets it is refused", () => {
+  const env = writeEnv(envDir(), [["AZURE_HAVEN_TARGET", "http://127.0.0.1:8102"]], "old-azure.env");
+  const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", env]);
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+  assert.ok(!r.stderr.includes("8102"), "the value is not echoed");
+});
+
+test("no document or template still carries an AZURE_HAVEN_TARGET mount", () => {
+  for (const file of [join(HERE, "..", "RUNBOOK.md"), join(HERE, "..", "hub-https.env.example"), CHECK_SH]) {
+    assert.doesNotMatch(readFileSync(file, "utf8"), /AZURE_HAVEN_TARGET/, file);
+  }
+});
+
+test("the runbook says it covers one stack, does not claim that every step runs with sudo, and names the worker prerequisites", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  assert.match(runbook, /covers ONE stack, the Preview stack/);
+  assert.doesNotMatch(runbook, /runs every step below with sudo/);
+  assert.doesNotMatch(runbook, /sudo tailscale set/);
+  assert.match(runbook, /\*\*`GUEST_TOKEN_ENABLED=false` for this step\*\*/);
+  assert.match(runbook, /WREN_DEMO_PORT/);
+});
+
+test("the final runbook section lists the real-address steps in their fixed order, after acceptance", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const section = runbook.slice(runbook.indexOf("\n## 9. Real visitor addresses"));
+  const marks = ["1. **Service account: HTTPS accepted.**", "2. **Service account: close the tailnet publish", "3. **Service account: only then trust the header.**", "4. **Owner, from two devices", "5. **Service account: enforce", "6. **Service account: rollback, in reverse order.**"];
+  let at = -1;
+  for (const mark of marks) {
+    const found = section.indexOf(mark);
+    assert.ok(found > at, `${mark} must follow the previous step`);
+    at = found;
+  }
+  assert.ok(runbook.indexOf("\n## 9. Real visitor addresses") > runbook.indexOf("\n## 6. After-check"));
+  assert.match(section, /ports: !override/);
+});
+
+// ---- fix round 2 (review): text checks on the runbook sections the reviewers found wrong ----------------------
+
+// The owner's root block as the runbook has it, fence included (section 0c).
+function extractRootBlock() {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const at = text.indexOf("# OWNER ROOT BLOCK.");
+  assert.ok(at >= 0, "the runbook has the owner's root block");
+  const start = text.lastIndexOf("```bash\n", at);
+  const end = text.indexOf("\n```", at) + "\n```".length;
+  return text.slice(start, end);
+}
+
+function runbookSection(text, from, to) {
+  const start = text.indexOf(from);
+  assert.ok(start >= 0, `missing heading ${from}`);
+  const end = to ? text.indexOf(to, start + from.length) : text.length;
+  assert.ok(end > start, `missing end ${to}`);
+  return text.slice(start, end);
+}
+
+test("the runbook has no sudo, no operator setting and no getfacl or setfacl, and no service account command reaches tailscaled", () => {
+  const full = readFileSync(RUNBOOK, "utf8");
+  assert.doesNotMatch(full, /\bsudo\b/);
+  assert.doesNotMatch(full, /--operator|getfacl|setfacl|OperatorUser/);
+  const block = extractRootBlock();
+  const outside = full.replace(block, "");
+  const command = /(^|[\s|;&(`$])tailscale (serve|set|funnel|version|status|up|down|debug|logout|reset)\b/m;
+  const hit = outside.match(command);
+  assert.equal(hit, null, "a tailscale command outside the owner's root block");
+  assert.ok(block.includes("tailscale serve status --json"), "the root block is the place for it");
+});
+
+test("B1: the runbook no longer claims that a refused serve status proves the right is withdrawn, or that reading is forbidden", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  assert.doesNotMatch(runbook, /refused again/);
+  assert.doesNotMatch(runbook, /no right to read/);
+});
+
+test("B2: section 1 and section 7 build FRAPPE_COMPOSE from 0b(c), not from README section 3", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const section1 = runbookSection(runbook, "## 1. Before-snapshot", "## 2. Prerequisite");
+  const section7 = runbookSection(runbook, "## 7. ROLLBACK", "## 8. Files");
+  for (const section of [section1, section7]) {
+    assert.doesNotMatch(section, /§3|section 3\b/);
+  }
+  assert.match(section1, /built as in 0b\(c\)/);
+});
+
+test("B2: block R2 runs in a new shell of the same service account, gets the variables back from 0a, and leaves section 1 out", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const section7 = runbookSection(runbook, "## 7. ROLLBACK", "## 8. Files");
+  const r2 = runbookSection(section7, "**Block R2:", "**Block R3:");
+  assert.match(r2, /new shell of the service account/);
+  assert.match(r2, /run section 0a again/);
+  assert.match(r2, /Do not repeat section 1/);
+  assert.match(r2, /ENV_FILE/);
+  assert.match(r2, /SNAP_DIR/);
+});
+
+test("section 4 reads the header marker in the service account step, and the apply is the owner's root block", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const section4 = runbookSection(runbook, "## 4. Add the Serve handlers", "## 5. Live-only");
+  assert.match(section4, /header-overlay\.required/);
+  assert.ok(section4.indexOf("**Service account: the gates.**") < section4.indexOf("**Owner, root: apply.**"));
+  assert.match(section4, /MODE=apply/);
+});
+
+test("every numbered step of sections 1, 4, 6 and 9 says whether the owner or the service account runs it", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  for (const [from, to] of [["## 1. Before-snapshot", "## 2. Prerequisite"], ["## 4. Add the Serve handlers", "## 5. Live-only"], ["## 6. After-check", "## 7. ROLLBACK"], ["## 9. Real visitor addresses", null]]) {
+    const section = runbookSection(runbook, from, to);
+    const steps = section.split("\n").filter((l) => /^\d+\. /.test(l));
+    assert.ok(steps.length >= 2, `${from} has numbered steps`);
+    for (const step of steps) {
+      assert.match(step.slice(0, 120), /Owner|Service account|service account/, `${from}: ${step.slice(0, 80)}`);
+    }
+  }
+});
+
+test("B3: the socketio_port command stands after section 4 and inside section 5, not in 0b", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const at = runbook.indexOf("set-config -p socketio_port");
+  assert.ok(at > runbook.indexOf("## 4. Add the Serve handlers"), "after section 4");
+  assert.ok(at > runbook.indexOf("## 5. Live-only Hub settings"), "inside section 5 or later");
+  assert.ok(at < runbook.indexOf("## 6. After-check"), "before section 6");
+  const b = runbookSection(runbook, "## 0b. Prerequisites", "## 1. Before-snapshot");
+  assert.doesNotMatch(b, /set-config/);
+});
+
+test("B4/B5: the loopback file is in the wrapper and the array, the render check is in 0b(a), and section 9 has a hard stop before step 3", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const a = runbookSection(runbook, "**(a) The frontend also publishes on loopback", "**(b) Who runs");
+  assert.match(a, /stack's own wrapper/);
+  assert.match(a, /config --format json/);
+  const section9 = runbookSection(runbook, "## 9. Real visitor addresses", null);
+  const hard = section9.indexOf("Hard stop before step 3");
+  const trust = section9.indexOf("3. **Service account: only then trust the header.**");
+  assert.ok(hard > 0 && trust > hard, "the hard stop is in step 2, before step 3");
+  assert.ok(section9.indexOf("config --format json") < section9.indexOf("3. **Service account: only then trust the header.**"), "render check before step 3");
+  assert.ok(section9.indexOf("port frontend 8080") < trust, "running-publish check before step 3");
+  assert.doesNotMatch(section9, /environment:\n\s+UPSTREAM/);
+});
+
+test("B4: section 9 rollback keeps the loopback file while ACC mounts exist, and section 7 removes it only after the mounts", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const section9 = runbookSection(runbook, "## 9. Real visitor addresses", null);
+  assert.match(section9, /stays in the wrapper's list and in `FRAPPE_COMPOSE`/);
+  const section7 = runbookSection(runbook, "## 7. ROLLBACK", "## 8. Files");
+  const r2 = runbookSection(section7, "**Block R2:", "**Block R3:");
+  assert.ok(r2.indexOf("Part 2, the loopback file") > r2.indexOf("Part 1"), "the loopback file is removed after the header part");
+  assert.match(section7, /Block R1[\s\S]*first/);
+});
+
+test("P7/P8: the runbook says refresh.sh is Demo-only and names no fixed environment file for section 9", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const s5 = runbookSection(runbook, "## 5. Live-only Hub settings", "## 6. After-check");
+  assert.match(s5, /`refresh.sh` acts on the Demo stack only/);
+  const s9 = runbookSection(runbook, "## 9. Real visitor addresses", null);
+  assert.doesNotMatch(s9, /deploy\/compose\/\.env/);
+  assert.doesNotMatch(s9, /ACC_FRONTEND_URL=/); // the setting is not used; the sentence that says so is allowed
+  const b = runbookSection(runbook, "## 0b. Prerequisites", "## 1. Before-snapshot");
+  assert.match(b, /environment_file/);
+});
+
+test("P5/P6: README section 12 names the default network as <project>_default and does not say frappe_default is picked", () => {
+  const readme = readFileSync(join(HERE, "..", "..", "README.md"), "utf8");
+  const section = readme.slice(readme.indexOf("\n## 12. Voice worker"), readme.indexOf("\n## 13. "));
+  assert.match(section, /as `<project>_default`/);
+  assert.doesNotMatch(section, /picks `frappe_default`/);
 });
 
 test("finding 5: the runbook names Chromium or CHROMIUM_EXECUTABLE_PATH as a prerequisite of the browser check", () => {
@@ -779,29 +696,6 @@ test("before phase skips origin-dependent checks when the ACC origin is not acti
     assert.equal(c.details.skipped, true, `${name} must report skipped`);
     assert.equal(c.details.phase, "before", `${name} must record the before phase`);
   }
-});
-
-test("after phase fails t3_443_unchanged when SERVE_BEFORE_JSON is missing", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, [["SERVE_BEFORE_JSON", toBashPath(join(dir, "no-such-serve-before.json"))]]);
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, false);
-  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, "missing-before-snapshot");
-});
-
-test("after phase fails t3_443_unchanged when SERVE_BEFORE_JSON is not set", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, [["SERVE_BEFORE_JSON", ""]]);
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, false);
-});
-
-test("before phase reports t3_443_unchanged as n/a-before and passes when the 443 handler exists", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, [["SERVE_BEFORE_JSON", ""]]);
-  const report = checkBefore(env, makeShim({ serve: serveJson({ t3: T3 }) }));
-  assert.equal(report.checks.t3_443_unchanged.ok, true);
-  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, "n/a-before");
 });
 
 test("san_has_dns accepts only an exact DNS entry", () => {
@@ -898,16 +792,6 @@ test("ACC port 443, non-numeric and out-of-range ports are refused with exit 2",
   }
 });
 
-test("a used ACC port fails the before phase (existing Serve handler)", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, SERVE_ENTRIES);
-  const shim = makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: [["/", "http://127.0.0.1:9"]] }) });
-  const report = checkBefore(env, shim);
-  assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.ok(report.checks.acc_serve_handlers.details.acc_port_handlers > 0);
-  assert.equal(report.overall_ok, false);
-});
-
 test("acc_plan requires distinct, normalised mount paths and a loopback origin matching the hub name", () => {
   const dir = envDir();
   const dup = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_PATH" ? [k, "/handoff"] : [k, v])), "dup.env"));
@@ -922,21 +806,6 @@ test("acc_plan requires distinct, normalised mount paths and a loopback origin m
 
   const publicTarget = checkBefore(writeEnv(dir, ACC_ENTRIES.map(([k, v]) => (k === "WORKER_TOKEN_TARGET" ? [k, "http://public.example.test:8105/azure-haven/api/call-token"] : [k, v])), "pub.env"));
   assert.equal(publicTarget.checks.acc_plan.details.targets_loopback, false);
-});
-
-test("a 443 handler under a different hostname fails t3_443_unchanged", () => {
-  const dir = envDir();
-  const before = join(dir, "before-443.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, [["SERVE_BEFORE_JSON", toBashPath(before)]]);
-
-  const renamed = checkAfter(env, makeShim({ serve: serveJson({ t3: { host: "new.example.test", target: T3.target } }) }));
-  assert.equal(renamed.checks.t3_443_unchanged.ok, false, "a handler identical under another hostname must fail");
-  assert.equal(renamed.checks.t3_443_unchanged.details.matches_before_snapshot, false);
-
-  const same = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
-  assert.equal(same.checks.t3_443_unchanged.ok, true);
-  assert.equal(same.checks.t3_443_unchanged.details.matches_before_snapshot, true);
 });
 
 // ---- nginx: every proxy location, identity headers, access log ---------------------
@@ -1020,72 +889,17 @@ test("an unreachable service reports a string code and reachable false, and the 
   assert.ok(!JSON.stringify(report).includes("svc_marker_name"));
 });
 
-test("unreadable Serve status fails the Serve, 443, ACC and Funnel checks (never a default pass)", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(join(dir, "missing.json"))]]), "unreadable.env");
-  const failing = makeShim({ serveFail: true });
-  const after = checkAfter(env, failing);
-  assert.equal(after.checks.serve_status.ok, false);
-  assert.equal(after.checks.funnel_off.ok, false, "funnel must not default to off");
-  assert.equal(after.checks.t3_443_unchanged.ok, false);
-  assert.equal(after.checks.acc_serve_handlers.ok, false);
-
-  const before = checkBefore(writeEnv(dir, SERVE_ENTRIES, "unreadable-before.env"), makeShim({ serve: "not json at all" }));
-  assert.equal(before.checks.serve_status.ok, false);
-  assert.equal(before.checks.funnel_off.ok, false);
-  assert.equal(before.checks.acc_serve_handlers.ok, false);
-  assert.equal(before.overall_ok, false);
-});
-
-test("a failed funnel status read fails funnel_off, and 'funnel on' text fails it too", () => {
-  const dir = envDir();
-  const env = writeEnv(dir, [["SERVE_BEFORE_JSON", ""]]);
-  const funnelFail = checkBefore(env, makeShim({ funnelFail: true }));
-  assert.equal(funnelFail.checks.serve_status.ok, true);
-  assert.equal(funnelFail.checks.funnel_off.ok, false);
-
-  const funnelOn = checkBefore(env, makeShim({ funnel: "Funnel on for https://localhost\n" }));
-  assert.equal(funnelOn.checks.funnel_off.ok, false);
-
-  const funnelOff = checkBefore(env, makeShim({ funnel: "No funnel configured\n" }));
-  assert.equal(funnelOff.checks.funnel_off.ok, true);
-});
-
 // ---- the ACC mount map: exact paths and targets, no extras, exact hostname ----------------------------
-
-test("the ACC mount map must equal the env mapping: exact paths and targets, no extras, exact hostname", () => {
-  const dir = envDir();
-  const before = join(dir, "before-map.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
-  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "map.env");
-
-  const match = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS, t3: T3 }) }));
-  assert.equal(match.checks.acc_serve_handlers.ok, true);
-  assert.equal(match.checks.acc_serve_handlers.details.mounts_match_env, true);
-
-  const wrongTarget = ACC_MOUNTS.map(([p, t]) => (p === "/token" ? [p, "http://127.0.0.1:9999"] : [p, t]));
-  const retarget = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: wrongTarget, t3: T3 }) }));
-  assert.equal(retarget.checks.acc_serve_handlers.ok, false, "a changed target must fail");
-
-  const extra = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS.concat([["/extra", "http://127.0.0.1:8199"]]), t3: T3 }) }));
-  assert.equal(extra.checks.acc_serve_handlers.ok, false, "an extra mount must fail");
-
-  const hostname = checkAfter(env, makeShim({ serve: serveJson({ hub: "other.example.test", acc: "59871", mounts: ACC_MOUNTS, t3: T3 }) }));
-  assert.equal(hostname.checks.acc_serve_handlers.ok, false, "the same mounts under another hostname must fail");
-});
 
 // ---- the secure-context URLs: both surfaces, on their planned routes ----------------------------------
 
 test("check.sh runs secure-context for BOTH the Desk URL and the connected website URL on their routes", () => {
   const dir = envDir();
-  const before = join(dir, "sc-before.json");
-  writeFileSync(before, serveJson({ t3: T3 }));
   const env = writeEnv(dir, ACC_ENTRIES.concat([
-    ["SERVE_BEFORE_JSON", toBashPath(before)],
     ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871/"],
-    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure/"],
   ]), "sc.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
+  const report = checkAfter(env, makeShim());
   const sc = report.checks.secure_context_browser;
   assert.equal(sc.ok, false, "the browser cannot run here, so the check must fail, not pass");
   assert.equal(sc.details.desk.ran, true, "the Desk URL must be run");
@@ -1187,49 +1001,7 @@ test("round 3 item 1: the documented rollback clears the marker and renames the 
   assert.match(after.stdout, /ARGS=0/, "no script discovers the overlay any more");
 });
 
-test("round 3 item 2: the preflight refuses when the journal is not writable, before any Serve change", () => {
-  const md = readFileSync(RUNBOOK, "utf8");
-  const block = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).find((b) => b.includes("envget()"));
-  assert.ok(block, "preflight block found");
-  const dir = envDir();
-  const envFile = join(dir, "hub-https.env");
-  writeFileSync(envFile, [...ACC_ENTRIES, ["SITE_NAME", "demo-clinic.localhost"]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-  const snap = join(dir, "snap");
-  mkdirSync(snap);
-  mkdirSync(join(snap, "acc-mounts-added.txt")); // the journal path is a directory, so the test-write fails
-  const script = block
-    .replace(/^export ENV_FILE=.*$/m, `export ENV_FILE=${shq(envFile)}`)
-    .replace(/^export SNAP_DIR=.*$/m, `export SNAP_DIR=${shq(snap)}`)
-    + '\necho "PREFLIGHT_OK=$PREFLIGHT_OK"\n';
-  const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", cwd: REPO_ROOT, timeout: 60000, env: shimEnv(makeShim()) });
-  assert.match(r.stdout, /PREFLIGHT_OK=0/, r.stderr);
-  assert.match(r.stdout, /journal did not take a probe write/);
-});
-
-test("round 3 item 2: a failed journal append after a Serve add undoes that exact mount and records nothing", () => {
-  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { badJournal: true });
-  assert.notEqual(h.r.status, 0);
-  const lines = h.log().trim().split("\n");
-  assert.equal(lines[0], "serve --bg --https=59871 --set-path /new http://127.0.0.1:8102");
-  assert.equal(lines[1], "serve --https=59871 --set-path /new off", "the same mount is undone at once");
-  assert.match(h.r.stderr, /undone:/);
-  assert.equal(h.journal(), null, "nothing is recorded");
-});
-
-test("round 3 item 2: when the undo also fails, the helper stops with recovery instructions and runs nothing more", () => {
-  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102 && acc_add_mount /later http://127.0.0.1:8103", {
-    badJournal: true,
-    tsFail: "/new",
-  });
-  assert.notEqual(h.r.status, 0);
-  assert.match(h.r.stderr, /STOP: the undo also failed/);
-  assert.doesNotMatch(h.log(), /\/later/, "no further mount is attempted");
-});
-
-test("round 3 item 3: a leading-zero port such as 08443 is refused by the helpers, check.sh and --print-key", () => {
-  const h = helperRun("acc_add_mount /ok http://127.0.0.1:8101", { port: "08443" });
-  assert.notEqual(h.r.status, 0);
-  assert.equal(h.log(), "", "08443 never reaches tailscale");
+test("round 3 item 3: a leading-zero port such as 08443 is refused by check.sh and --print-key", () => {
   const dir = envDir();
   const env = writeEnv(dir, [["ACC_HTTPS_PORT", "08443"]]);
   const occupied = makeShim({ ss: "LISTEN 0 128 127.0.0.1:8443 0.0.0.0:*\n" });
@@ -1242,19 +1014,6 @@ test("round 3 item 3: a leading-zero port such as 08443 is refused by the helper
   const worker = writeEnv(dir, [["WORKER_HANDOFF_TARGET", "http://127.0.0.1:08095"]], "worker.env");
   const wk = runBash([toBashPath(CHECK_SH), "--env", worker, "--print-key", "WORKER_HANDOFF_TARGET"]);
   assert.equal(wk.status, 2, "a leading-zero loopback port is refused too");
-});
-
-test("round 3 item 3: the rollback finds and removes a present mount on the canonical port 8443", () => {
-  const status = JSON.stringify({
-    TCP: { 8443: { HTTPS: true } },
-    Web: { "localhost:8443": { Handlers: { "/new": { Proxy: "http://127.0.0.1:8102" } } } },
-  });
-  const h = helperRun("acc_remove_mounts", { port: "8443", journal: "/new\n", status });
-  assert.equal(h.r.status, 0, h.r.stderr);
-  assert.match(h.log(), /^serve --https=8443 --set-path \/new off$/m);
-  const refused = helperRun("acc_remove_mounts", { port: "08443", journal: "/new\n", status });
-  assert.notEqual(refused.r.status, 0);
-  assert.equal(refused.log(), "");
 });
 
 test("round 3 item 5: check.sh --compare treats reports that differ only in generated_at as the same", () => {
@@ -1347,8 +1106,8 @@ test("round 3 item 1 (both scripts): create-site.sh and refresh.sh carry one ide
   assert.equal(overlayBlock(REFRESH_SH), overlayBlock(join(REPO_ROOT, "deploy", "flow-cutover.sh")));
 });
 
-// ---- round 4 (Sol): marker must be verified before Compose, mount batch stops at the first failure, journal probe
-// writes real bytes, and the rollback compare uses baseline inputs with a fresh nginx dump.
+// ---- round 4 (Sol): marker must be verified before Compose, and the rollback compare uses baseline inputs with a
+// fresh nginx dump.
 
 // The one runbook bash block that matches the predicate.
 function runbookBlock(predicate, label) {
@@ -1358,47 +1117,9 @@ function runbookBlock(predicate, label) {
   return found[0];
 }
 
-// The section 4 mount batch, run as pasted (lines in order) against the helper block and a fake tailscale.
-// The first add is "/" (Preview Desk). tsFail: the path whose `off` fails. journalBad: every append fails.
-function batchRun(batch, { home, journalBad = false, tsFail = "" }) {
-  const dir = envDir();
-  const helpers = join(dir, "helpers.sh");
-  writeFileSync(helpers, runbookHelperBlock());
-  const journalFile = journalBad ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
-  if (!journalBad) writeFileSync(journalFile, "");
-  const logFile = join(dir, "ts.log");
-  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
-  writeFileSync(join(shimDir, "tailscale"), [
-    "#!/usr/bin/env bash",
-    `echo "$*" >> ${shq(logFile)}`,
-    `if [ "$1 $2" = "serve status" ]; then echo '{}'; exit 0; fi`,
-    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
-    "exit 0",
-    "",
-  ].join("\n"), { mode: 0o755 });
-  const values = ACC_ENTRIES.map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
-  const script = `export PREFLIGHT_OK=1 ACC_JOURNAL=${shq(journalFile)} SNAP_DIR=${shq(toBashPath(dir))}\n${values}\n. ${shq(toBashPath(helpers))}\n${batch}\n`;
-  const r = spawnSync(BASH, ["-c", script], {
-    encoding: "utf8",
-    timeout: 60000,
-    env: shimEnv(shimDir, { TS_FAIL: tsFail, HOME: toBashPath(home) }),
-  });
-  return {
-    r,
-    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
-  };
-}
-
-function homeWithMarker(content = "required\n") {
-  const home = spacedHome();
-  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
-  writeFileSync(join(home, "acc-hub-https", "header-overlay.required"), content);
-  return home;
-}
-
 test("round 4 item 1: when the marker cannot be written, the apply block does not reach Compose", () => {
   const apply = runbookBlock(
-    (b) => b.includes("header-overlay.required") && b.includes("up -d --no-deps frontend"),
+    (b) => b.includes("header-overlay.required") && b.includes("--force-recreate frontend"),
     "apply",
   );
   const home = spacedHome();
@@ -1415,11 +1136,12 @@ test("round 4 item 1: when the marker cannot be written, the apply block does no
 
 test("round 4 item 1: with a verified marker the apply block recreates the frontend once, with the overlay", () => {
   const apply = runbookBlock(
-    (b) => b.includes("header-overlay.required") && b.includes("up -d --no-deps frontend"),
+    (b) => b.includes("header-overlay.required") && b.includes("--force-recreate frontend"),
     "apply",
   );
   const home = spacedHome();
   mkdirSync(join(home, "acc-hub-https")); // created by runbook section 3a(b) step 1
+  writeFileSync(join(home, "acc-hub-https", "compose.nginx-header.yaml"), "services: {}\n"); // written in step 3
   const dir = envDir();
   const compose = join(dir, "compose.sh");
   const log = join(dir, "compose.log");
@@ -1427,54 +1149,8 @@ test("round 4 item 1: with a verified marker the apply block recreates the front
   const script = `FRAPPE_COMPOSE=(${shq(toBashPath(compose))})\n${apply}\n`;
   const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", timeout: 30000, env: { ...process.env, HOME: toBashPath(home) } });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(readFileSync(log, "utf8"), /^COMPOSE -f .*compose\.nginx-header\.yaml up -d --no-deps frontend$/m);
+  assert.match(readFileSync(log, "utf8"), /^COMPOSE -f .*compose\.nginx-header\.yaml up -d --no-deps --force-recreate frontend$/m);
   assert.equal(readFileSync(join(home, "acc-hub-https", "header-overlay.required"), "utf8").trim(), "required");
-});
-
-test("round 4 item 1: the Serve batch makes no change when the marker is missing", () => {
-  const batch = runbookBlock((b) => b.includes('acc_add_mount / "$PREVIEW_DESK_TARGET"'), "mount batch");
-  const run = batchRun(batch, { home: spacedHome() });
-  assert.equal(run.log(), "", "no tailscale call without a verified header marker");
-});
-
-test("round 4 item 2: a journal that takes zero bytes but not a real write fails the preflight (/dev/full reproduction)", () => {
-  const preflight = runbookBlock((b) => b.includes("envget()"), "preflight");
-  const dir = envDir();
-  const envFile = join(dir, "hub-https.env");
-  writeFileSync(envFile, [...ACC_ENTRIES, ["SITE_NAME", "demo-clinic.localhost"]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-  const snap = join(dir, "snap");
-  mkdirSync(snap);
-  // /dev/full accepts an empty append and rejects any byte with "no space left". The journal path is pointed at it
-  // touch cannot set times on a device, so a stub stands in for it. Windows reports 755 for the 700 directory, so
-  // stat answers %a with 700 and passes every other query to the real stat. The test checks the append behaviour only.
-  const shim = makeShim();
-  writeFileSync(join(shim, "touch"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
-  writeFileSync(join(shim, "stat"), '#!/usr/bin/env bash\nif [[ "$*" == *"%a"* ]]; then echo 700; else exec /usr/bin/stat "$@"; fi\n', { mode: 0o755 });
-  // The stubs are called by absolute path: the PATH entry of a shim is not reliably found by Git Bash.
-  const stub = toBashPath(shim);
-  const script = preflight
-    .replace(/^export ENV_FILE=.*$/m, `export ENV_FILE=${shq(toBashPath(envFile))}`)
-    .replace(/^export SNAP_DIR=.*$/m, `export SNAP_DIR=${shq(toBashPath(snap))}`)
-    .replace(/^ACC_JOURNAL=.*$/m, "ACC_JOURNAL=/dev/full")
-    .replace('touch "$ACC_JOURNAL"', `"${stub}/touch" "$ACC_JOURNAL"`)
-    .replace("stat -c %a", `"${stub}/stat" -c %a`)
-    + '\necho "PREFLIGHT_OK=$PREFLIGHT_OK"\n';
-  const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", cwd: REPO_ROOT, timeout: 60000, env: shimEnv(shim) });
-  assert.match(r.stdout, /PREFLIGHT_OK=0/, r.stdout + r.stderr);
-});
-
-test("round 4 item 2: after a failed append and a failed undo, the pasted mount batch runs no second add", () => {
-  const batch = runbookBlock((b) => b.includes('acc_add_mount / "$PREVIEW_DESK_TARGET"'), "mount batch");
-  const run = batchRun(batch, { home: homeWithMarker(), journalBad: true, tsFail: "/" });
-  assert.doesNotMatch(run.log(), /--set-path \/azure /, "the batch stops at the first failure");
-  assert.doesNotMatch(run.log(), /--set-path \/(handoff|token) /, "no later add runs");
-});
-
-test("round 4 item 2: the recovery line prints the validated port and path, not the literal ACC_HTTPS_PORT", () => {
-  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { badJournal: true, tsFail: "/new" });
-  assert.match(h.r.stderr, /STOP: the undo also failed/);
-  assert.match(h.r.stderr, /--https=59871 --set-path \/new off/);
-  assert.doesNotMatch(h.r.stderr, /ACC_HTTPS_PORT/);
 });
 
 test("round 4: the runbook states the baseline snapshot, the marker read-back and the same-HOME requirement", () => {
@@ -1876,29 +1552,663 @@ test("the port of a worker target with a path is still read, and a bad one is re
   assert.match(r.stderr, /WORKER_TOKEN_TARGET has an invalid port/);
 });
 
-test("the add helper takes a target path only when it is the worker route of that mount", () => {
-  for (const [path, target] of [
-    ["/acc-worker/handoff", "http://127.0.0.1:8103/handoff"],
-    [TOKEN_ROUTE, `http://127.0.0.1:8103${TOKEN_ROUTE}`],
-    ["/acc-probe-1a2b", `http://127.0.0.1:8109${TOKEN_ROUTE}`], // the runbook's own path probe (3a(a))
-  ]) {
-    const h = helperRun(`acc_add_mount ${path} ${target}`);
-    assert.equal(h.r.status, 0, h.r.stderr);
-    assert.ok(h.log().includes(`--set-path ${path} ${target}\n`), h.log());
+
+// ---- round 4 ----------------------------------------------------------------------------------------
+function sectionOf(text, heading) {
+  const at = text.indexOf(heading);
+  assert.ok(at >= 0, `missing ${heading}`);
+  return text.slice(at, text.indexOf("\n## ", at + 1) > 0 ? text.indexOf("\n## ", at + 1) : text.length);
+}
+function codeBlocks(text) {
+  return [...text.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+}
+
+test("B3: section 0a, run alone with a valid env file, sets every variable that the later service-account steps use", () => {
+  const home = envDir();
+  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
+  const entries = [...ACC_ENTRIES, ["SITE_NAME", "acc.test"], ["NGINX_LIVE_CONF_FILE", "/var/tmp/nginx-effective.conf"]];
+  writeFileSync(join(home, "acc-hub-https", "hub-https.env"), entries.map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  const block = codeBlocks(sectionOf(readFileSync(RUNBOOK, "utf8"), "## 0a."))[0];
+  const check = [
+    `for v in HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN SITE_NAME PREVIEW_DESK_TARGET WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET WORKER_TOKEN_PATH WORKER_TOKEN_TARGET AZURE_HAVEN_PATH NGINX_LIVE_CONF_FILE ENV_FILE SNAP_DIR; do`,
+    `  [ -n "\${!v:-}" ] || echo "UNSET $v"`,
+    "done",
+    "echo checked",
+  ].join("\n");
+  const r = spawnSync(BASH, ["-c", `${block}\n${check}\n`], {
+    encoding: "utf8",
+    cwd: join(HERE, "..", "..", ".."),
+    env: { ...process.env, HOME: toBashPath(home) },
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes("checked"), r.stdout);
+  assert.ok(!/UNSET /.test(r.stdout), r.stdout);
+});
+
+test("B3: every upper-case variable that sections 1 to 9 use is set in section 0a, or assigned in the runbook, or a standard shell variable", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const zeroA = codeBlocks(sectionOf(text, "## 0a."))[0];
+  const later = text.slice(text.indexOf("## 1. Before-snapshot"));
+  const set = new Set(["ENV_FILE", "SNAP_DIR"]);
+  for (const m of zeroA.matchAll(/for k in ([^;]+); do/g)) for (const k of m[1].trim().split(/\s+/)) set.add(k);
+  for (const m of zeroA.matchAll(/for k in ([^;]+); do/g)) void m;
+  for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]+)=/gm)) set.add(m[1]);
+  for (const m of text.matchAll(/for k in ([^;\n]+); do/g)) for (const k of m[1].trim().split(/\s+/)) set.add(k);
+  for (const m of text.matchAll(/for ([A-Z][A-Z0-9_]+) in /g)) set.add(m[1]);
+  for (const name of ["ACC_HTTPS_ORIGIN", "AZURE_HAVEN_PATH", "NGINX_LIVE_CONF_FILE"]) set.add(name);
+  // Built by the owner in 0b(c) (FRAPPE_COMPOSE, NO_FILE from without_file) and in 0b(h) (the HDR_ variables).
+  for (const name of ["FRAPPE_COMPOSE", "NO_FILE", "HDR_OK", "HDR_ARGS", "HDR_OVERLAY", "HDR_REQUIRED"]) set.add(name);
+  const standard = new Set(["HOME", "PATH", "XDG_RUNTIME_DIR", "USER", "PWD"]);
+  const missing = new Set();
+  for (const block of codeBlocks(later)) {
+    for (const m of block.matchAll(/\$\{?([A-Z][A-Z0-9_]+)/g)) {
+      if (!set.has(m[1]) && !standard.has(m[1])) missing.add(m[1]);
+    }
   }
-  for (const [path, target] of [
-    ["/acc-worker", "http://127.0.0.1:8103/handoff"],
-    ["/acc-worker/handoff", "http://127.0.0.1:8103"],
-    ["/acc-worker/handoff", `http://127.0.0.1:8103${TOKEN_ROUTE}`],
-    ["/acc-worker/handoff", "http://127.0.0.1:8103/handoff/"],
-    ["/ok", "http://127.0.0.1:8103/other"],
-    ["/ok", "http://127.0.0.1:8103//"],
-    [TOKEN_ROUTE, `http://127.0.0.1:8103${TOKEN_ROUTE}/`],
-    [TOKEN_ROUTE, "http://127.0.0.1:8103"],
-    [TOKEN_ROUTE, `http://public.example.test:8103${TOKEN_ROUTE}`],
-  ]) {
-    const h = helperRun(`acc_add_mount ${path} ${target}`);
-    assert.notEqual(h.r.status, 0, `${path} ${target} must be refused`);
-    assert.equal(h.log(), "", `${path} ${target} must never reach tailscale`);
+  assert.deepEqual([...missing], [], "a variable is used in sections 1 to 9 and never set");
+});
+
+test("B4: every frontend recreate in a code block passes the header overlay arguments (HDR_ARGS), or follows the check that HDR_ARGS is empty", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  for (const block of codeBlocks(text)) {
+    const lines = block.split("\n");
+    lines.forEach((line, i) => {
+      if (!/--force-recreate frontend|up -d --no-deps frontend/.test(line)) return;
+      const context = `${lines[i - 1] || ""}\n${line}`;
+      assert.match(context, /HDR_ARGS/, `a frontend recreate does not pass the overlay arguments: ${line}`);
+    });
   }
+});
+
+test("B4: section 6 reads the dump taken after the last recreate (item 0b(h)) and does not read an older one", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const six = sectionOf(text, "## 6. After-check");
+  assert.match(six, /0b\(h\)/);
+  assert.match(six, /OWNER_SERVE_RESULT=pass/);
+  assert.ok(six.indexOf("0b(h)") < six.indexOf("--phase after"), "the dump and gate run before the after-check");
+});
+
+test("B4: section 9 steps that recreate the frontend name the overlay arguments of 0b(h) and the dump and gate after it", () => {
+  const nine = sectionOf(readFileSync(RUNBOOK, "utf8"), "## 9. Real visitor addresses");
+  const recreates = nine.match(/recreate[^.\n]*frontend/g) || [];
+  assert.ok(recreates.length >= 4, `expected the recreates of steps 2, 3, 5 and 6, found ${recreates.length}`);
+  // Steps 2, 3 and 5 name the overlay arguments on their own line; step 6 says so once for its sub-steps.
+  const refs = nine.match(/0b\(h\)/g) || [];
+  assert.ok(refs.length >= 5, `section 9 must refer to 0b(h) at each recreate, found ${refs.length} references`);
+  assert.match(nine, /DUMP and GATE of 0b\(h\)/);
+});
+
+test("small 5: the runbook has no stale 443 comparison by check.sh and no stale 'nothing is printed' claim about section 0a", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  assert.doesNotMatch(text, /443 comparison/);
+  assert.doesNotMatch(text, /Nothing is printed from these values/);
+  assert.match(text, /check\.sh` never reads the Serve config/);
+});
+
+test("small 6: section 7 states that section 9's step 6 comes before the owner's MODE=rollback, and the block R1 follows the rollback", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const order = text.indexOf("**Order when section 9 ran:**");
+  assert.ok(order > 0, "the order note is missing");
+  assert.ok(order < text.indexOf("**Block R1"), "the order note comes before block R1");
+  assert.match(text.slice(order, text.indexOf("**Block R1")), /section 9 step 6 comes first[\s\S]*MODE=rollback/);
+});
+
+test("small 7: block R1 runs clear-cache, as section 5 does, and it has a guard on the values it uses", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const r1 = codeBlocks(sectionOf(text, "**Block R1"))[0] || "";
+  assert.match(r1, /clear-cache/);
+  assert.match(r1, /\[ -n "\$\{SITE_NAME:-\}" \]/);
+});
+
+test("small 2: section 4 says that HTTPS must already be enabled (section 3), and that each tailscale call has the TS_TIMEOUT limit", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const four = sectionOf(text, "## 4. Add the Serve handlers");
+  assert.match(four, /section 3/);
+  assert.match(four, /HTTPS/);
+  assert.match(text, /TS_TIMEOUT/);
+});
+
+test("small 1 and 3: the runbook says which values each MODE needs, and a snapshot that stops leaves no STATE behind", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  assert.match(text, /Every mode needs ACC_PORT, HUB_NAME and STATE/);
+  assert.match(text, /A snapshot that stops leaves no `STATE` behind/);
+});
+
+test("the undo wording: PASS undone, STOP mounts-may-remain and the recovery rules are in section 0c, and no 'already undone' wording is left", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  for (const phrase of ["PASS undone", "STOP mounts-may-remain", "config-changed-since-snapshot", "acc-port-not-empty"]) {
+    assert.ok(text.includes(phrase), `missing ${phrase}`);
+  }
+  assert.doesNotMatch(text, /already undone/);
+  assert.doesNotMatch(text, /not-restored/);
+});
+
+test("small 8: --print-key refuses a hub name and a site name of the wrong form, without echoing them, and prints the valid ones", () => {
+  const dir = envDir();
+  for (const [key, value] of [
+    ["HUB_TAILNET_NAME", "Not Valid!"],
+    ["HUB_TAILNET_NAME", "-leading-dash.test"],
+    ["HUB_TAILNET_NAME", "UPPER.Case.test"],
+    ["HUB_TAILNET_NAME", "a..b.test"],
+    ["SITE_NAME", "../escape"],
+    ["SITE_NAME", "site name"],
+    ["SITE_NAME", "-dash"],
+    ["SITE_NAME", "a..b"],
+  ]) {
+    const env = writeEnv(dir, [[key, value]], `bad-${key}-${value.replace(/\W/g, "")}.env`);
+    const r = runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", key]);
+    assert.equal(r.status, 2, `${key}=${value} must exit 2`);
+    assert.equal(r.stdout, "", `${key}=${value} must print nothing`);
+    assert.ok(!r.stderr.includes(value), `${key}: the refused value is not echoed`);
+  }
+  for (const [key, value] of [["HUB_TAILNET_NAME", "acc-hub.tailnet.test"], ["HUB_TAILNET_NAME", "localhost"], ["SITE_NAME", "acc.test"], ["SITE_NAME", "site_1-b"]]) {
+    const env = writeEnv(dir, [[key, value]], `ok-${key}-${value.replace(/\W/g, "")}.env`);
+    const r = runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", key]);
+    assert.equal(r.status, 0, `${key}=${value} must be printed: ${r.stderr}`);
+    assert.equal(r.stdout, `${value}\n`);
+  }
+});
+
+// ---- round 5: the DUMP and GATE parts of 0b(h), run with the real check.sh and fakes for ss, curl and compose.
+function sectionH() {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const at = text.indexOf("**(h) The header overlay");
+  assert.ok(at > 0, "0b(h) is missing");
+  return text.slice(at, text.indexOf("\n## 0c", at));
+}
+function hPart(kind) {
+  const found = codeBlocks(sectionH()).filter((b) =>
+    kind === "HDR" ? b.includes("HDR_OVERLAY=") : kind === "DUMP" ? b.includes("--capture-dump") : b.includes("header_gate()"),
+  );
+  assert.equal(found.length, 1, `0b(h) ${kind}: expected one block, found ${found.length}`);
+  return found[0];
+}
+const PATCHED_DUMP = [
+  "http {",
+  "  server {",
+  "    location /api/ {",
+  "      proxy_pass http://backend:8000;",
+  "      proxy_set_header X-Forwarded-For $remote_addr;",
+  '      proxy_set_header Tailscale-User-Login "";',
+  '      proxy_set_header Tailscale-User-Name "";',
+  '      proxy_set_header Tailscale-User-Profile-Pic "";',
+  "    }",
+  "    location / {",
+  "      proxy_pass http://frontend:8080;",
+  "      proxy_set_header X-Forwarded-For $remote_addr;",
+  '      proxy_set_header Tailscale-User-Login "";',
+  '      proxy_set_header Tailscale-User-Name "";',
+  '      proxy_set_header Tailscale-User-Profile-Pic "";',
+  "    }",
+  "  }",
+  "}",
+  "",
+].join("\n");
+const ORIGINAL_DUMP = [
+  "http {",
+  "  server {",
+  "    location / {",
+  "      proxy_pass http://frontend:8080;",
+  "      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+  "    }",
+  "  }",
+  "}",
+  "",
+].join("\n");
+const ACC = "59871";
+const FAKE_SS_R5 = `#!/usr/bin/env bash
+case " \${FAKE_SS_PORTS:-} " in *" ${ACC} "*) echo "LISTEN 0 128 127.0.0.1:${ACC} 0.0.0.0:*" ;; esac
+exit 0
+`;
+const FAKE_CURL_R5 = "#!/usr/bin/env bash\nexit 7\n";
+// `docker inspect` of the frontend container: when it started.
+const FAKE_DOCKER_R6 = `#!/usr/bin/env bash
+echo "\${FAKE_STARTED:-2000-01-01T00:00:00.5Z}"
+`;
+const FAKE_COMPOSE_R5 = `#!/usr/bin/env bash
+case " $* " in *" ps -q "*) echo cid-frontend ;; *" nginx "*) if [ -n "\${FAKE_DUMP:-}" ] && [ -f "$FAKE_DUMP" ]; then cat "$FAKE_DUMP"; exit 0; fi; exit 1 ;; esac
+exit 0
+`;
+
+// Runs 0a, the HDR and DUMP parts, and the GATE part, in one shell with HOME set to a temp home.
+// dump: the nginx text the frontend prints (null: the frontend fails); env: overrides for the env file entries.
+function gateRun({ dump = PATCHED_DUMP, ssPorts = "", envOver = {}, snapFiles = {}, skipDump = false, gateTimes = 1 } = {}) {
+  const home = envDir();
+  const acc = join(home, "acc-hub-https");
+  mkdirSync(acc, { recursive: true });
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "ss"), FAKE_SS_R5, { mode: 0o755 });
+  writeFileSync(join(bin, "curl"), FAKE_CURL_R5, { mode: 0o755 });
+  writeFileSync(join(bin, "docker"), FAKE_DOCKER_R6, { mode: 0o755 });
+  const compose = join(bin, "compose");
+  writeFileSync(compose, FAKE_COMPOSE_R5, { mode: 0o755 });
+  const dumpSrc = join(home, "frontend-nginx-T.txt");
+  if (dump !== null) writeFileSync(dumpSrc, dump);
+  const entries = new Map([
+    ...ACC_ENTRIES,
+    ["SITE_NAME", "acc.test"],
+    ["NGINX_LIVE_CONF_FILE", join(acc, "nginx-effective.conf")],
+  ]);
+  for (const [k, v] of Object.entries(envOver)) entries.set(k, v);
+  writeFileSync(join(acc, "hub-https.env"), [...entries].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  const snap = join(acc, "snapshot");
+  if (Object.keys(snapFiles).length) {
+    mkdirSync(snap, { recursive: true });
+    for (const [name, body] of Object.entries(snapFiles)) writeFileSync(join(snap, name), body);
+  }
+  const zeroA = codeBlocks(sectionOf(readFileSync(RUNBOOK, "utf8"), "## 0a."))[0];
+  const script = [
+    zeroA,
+    `FRAPPE_COMPOSE=(${shq(toBashPath(compose))})`,
+    hPart("HDR"),
+    skipDump ? "" : hPart("DUMP"),
+    ...Array.from({ length: gateTimes }, () => hPart("GATE")),
+    'echo "RC=$?"',
+  ].join("\n");
+  const r = spawnSync(BASH, ["-c", script], {
+    encoding: "utf8",
+    cwd: join(HERE, "..", "..", ".."),
+    timeout: 120000,
+    env: {
+      ...process.env,
+      HOME: toBashPath(home),
+      PATH: toBashPath(bin) + delimiter + (process.env.PATH || ""),
+      FAKE_DUMP: toBashPath(dumpSrc),
+      FAKE_SS_PORTS: ssPorts,
+    },
+  });
+  const out = r.stdout || "";
+  const rc = Number((out.match(/^RC=(\d+)$/m) || [])[1]);
+  const gateLines = out.split("\n").filter((l) => /^(PASS|STOP) header-gate/.test(l));
+  return { out, rc, gateLines, snap, home, stderr: r.stderr };
+}
+
+test("round 5 B1: the gate passes on the patched template with the ACC port off", () => {
+  const g = gateRun();
+  assert.equal(g.rc, 0, g.out + g.stderr);
+  assert.equal(g.gateLines.length, 1, g.out);
+  assert.match(g.gateLines[0], /^PASS header-gate proxy_locations=2 proxy_locations_failing=0 identity_headers_logged=false$/);
+});
+
+test("round 5 B1: the gate passes on the patched template while the ACC port is listening, because check.sh's listener result is not the gate", () => {
+  const g = gateRun({ ssPorts: ACC });
+  assert.equal(g.rc, 0, g.out);
+  assert.match(g.gateLines[0] || "", /^PASS header-gate/);
+});
+
+test("round 5 B1: the gate STOPs on the original template, with one STOP line and a non-zero status", () => {
+  const g = gateRun({ dump: ORIGINAL_DUMP });
+  assert.notEqual(g.rc, 0, g.out);
+  assert.deepEqual(g.gateLines, ["STOP header-gate proxy_locations_failing is not 0"], g.out);
+});
+
+test("round 5 B1: the gate STOPs when the frontend prints no dump, and when the dump is empty", () => {
+  for (const dump of [null, ""]) {
+    const g = gateRun({ dump });
+    assert.notEqual(g.rc, 0, g.out);
+    assert.deepEqual(g.gateLines, ["STOP header-gate the dump is not newer than the running frontend (run DUMP again)"], g.out);
+  }
+});
+
+test("round 5 B1: the gate STOPs when identity headers are logged", () => {
+  const g = gateRun({ dump: PATCHED_DUMP + "log_format x '$http_tailscale_user_login';\n" });
+  assert.notEqual(g.rc, 0, g.out);
+  assert.deepEqual(g.gateLines, ["STOP header-gate identity headers are logged"], g.out);
+});
+
+test("round 5 B1: the gate STOPs when proxy_locations is 0", () => {
+  const g = gateRun({ dump: "http {\n  server {\n  }\n}\n" });
+  assert.notEqual(g.rc, 0, g.out);
+  assert.deepEqual(g.gateLines, ["STOP header-gate proxy_locations is 0"], g.out);
+});
+
+test("round 5 B1: a stale good report from an earlier run never satisfies the gate when this run writes no report", () => {
+  const stale = '{"checks":{"nginx_forwarded_for":{"ok":true,"details":{"readable":true,"proxy_locations":2,"proxy_locations_failing":0,"identity_headers_logged":false}}}}\n';
+  // ACC_HTTPS_PORT 443 makes check.sh refuse its configuration before it writes any report.
+  const g = gateRun({ envOver: { ACC_HTTPS_PORT: "443" }, snapFiles: { "check-header-gate.json": stale, "check-header-gate.OLD1": stale } });
+  assert.notEqual(g.rc, 0, g.out);
+  assert.deepEqual(g.gateLines, ["STOP header-gate the nginx values are missing from the report"], g.out);
+  assert.equal(readFileSync(join(g.snap, "check-header-gate.json"), "utf8"), stale, "the old report is untouched");
+});
+
+test("round 5 B1: every gate run writes a new report file, so an old report is never read", () => {
+  const home = envDir();
+  // Two gate runs in one shell: each writes its own report, and both pass on their own report.
+  const g = gateRun({ gateTimes: 2 });
+  assert.equal(g.rc, 0, g.out);
+  assert.equal(g.gateLines.length, 2, g.out);
+  const reports = readdirSync(g.snap).filter((n) => n.startsWith("check-header-gate."));
+  assert.equal(reports.length, 2, `two runs, two new reports: ${reports}`);
+  void home;
+});
+
+test("round 5 B1: the GATE part is one function that ends the subshell with a single STOP line, and never reads the old fixed report name", () => {
+  const gate = hPart("GATE");
+  assert.match(gate, /header_gate\(\) \(/);
+  assert.match(gate, /mktemp "\$SNAP_DIR\/check-header-gate\./);
+  assert.doesNotMatch(gate, /check-header-gate\.json/);
+  assert.match(gate, /exit 1/);
+});
+
+const asksGate = (s) => /DUMP and GATE|DUMP and the header gate|GATE of (section )?0b\(h\)/.test(s);
+// Which part each section asks for. DUMP is needed after every recreate or restart of the frontend. GATE is needed
+// only while the patched template with the overlay is in use.
+function sectionText(from, to) {
+  const text = readFileSync(RUNBOOK, "utf8");
+  const a = text.indexOf(from);
+  assert.ok(a >= 0, `missing ${from}`);
+  const b = to ? text.indexOf(to, a + 1) : -1;
+  return text.slice(a, b > 0 ? b : undefined);
+}
+test("round 5 parts: 0b(a) and R1 ask for DUMP only, and no GATE (the template is not patched there)", () => {
+  const a = sectionText("**(a) The frontend also publishes on loopback", "**(b) Who runs the steps");
+  assert.match(a, /DUMP/);
+  assert.equal(asksGate(a), false, "0b(a) asks for DUMP only");
+  const r1 = sectionText("**Block R1", "**Block R2");
+  assert.match(r1, /DUMP/);
+  assert.equal(asksGate(r1), false, "R1 asks for DUMP only");
+});
+test("round 5 parts: 3a(b) asks for DUMP only, and 3a(d) asks for the GATE", () => {
+  const b = sectionText("**(b) Patch the nginx template", "**(c) Identity headers");
+  assert.match(b, /DUMP/);
+  assert.equal(asksGate(b), false, "3a(b) asks for DUMP only");
+  const d = sectionText("**(d) Header gate", "**(e) Rate-limit");
+  assert.match(d, /DUMP and then GATE|header_gate/);
+});
+test("round 5 parts: section 4 step 1 asks for DUMP and GATE", () => {
+  const four = sectionText("1. **Service account: the gates.**", "2. **Owner, root: apply.**");
+  assert.match(four, /DUMP/);
+  assert.match(four, /GATE/);
+});
+test("round 5 parts: section 5 and section 6 step 1 ask for DUMP and GATE", () => {
+  const five = sectionText("The restart is the services list", "**Open:**");
+  assert.match(five, /DUMP and GATE of section 0b\(h\)/);
+  const six = sectionText("1. **Owner, root: verify.**", "2. **Service account: secure-context");
+  assert.match(six, /DUMP and GATE of section 0b\(h\)/);
+});
+test("round 5 parts: each section 9 step that recreates the frontend asks for the right part; step 6 asks for DUMP and GATE for steps 5, 3 and 2 only", () => {
+  const nine = sectionText("## 9. Real visitor addresses", null);
+  const step2 = nine.slice(nine.indexOf("2. **Service account: close"), nine.indexOf("3. **Service account: only then"));
+  assert.match(step2, /DUMP and GATE of 0b\(h\)/);
+  const step3 = nine.slice(nine.indexOf("3. **Service account: only then"), nine.indexOf("4. **Owner, from two devices"));
+  assert.match(step3, /DUMP and GATE of 0b\(h\)/);
+  const step5 = nine.slice(nine.indexOf("5. **Service account: enforce"), nine.indexOf("6. **Service account: rollback"));
+  assert.match(step5, /DUMP and GATE of 0b\(h\)/);
+  const step6 = nine.slice(nine.indexOf("6. **Service account: rollback"));
+  assert.match(step6, /steps? \(5\), \(3\) and \(2\)[^.]*GATE|\(5\), \(3\) and \(2\)[^.]*DUMP and GATE/);
+  assert.match(step6, /After \(1\), run DUMP of 0b\(h\) only/);
+});
+
+// ---- round 6: one window as the operator pastes it, with the real check.sh and fakes for ss, curl, docker and compose.
+const FAKE_CURL_OK = "#!/usr/bin/env bash\nprintf 200\n";
+const FAKE_SS_R6 = `#!/usr/bin/env bash
+printf 'LISTEN 0 128 127.0.0.1:8103 0.0.0.0:*\\nLISTEN 0 128 127.0.0.1:8105 0.0.0.0:*\\n'
+`;
+const FAKE_COMPOSE_R6 = `#!/usr/bin/env bash
+case " $* " in
+  *" ps -q "*) echo cid-frontend ;;
+  *" nginx -T "*) cat "$FAKE_DUMP" || exit 1 ;;
+  *" cat "*) cat "$FAKE_DUMP" ;;
+esac
+exit 0
+`;
+
+function windowHome() {
+  const home = envDir();
+  const acc = join(home, "acc-hub-https");
+  mkdirSync(acc, { recursive: true });
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  for (const [name, body] of [["ss", FAKE_SS_R6], ["curl", FAKE_CURL_OK], ["docker", FAKE_DOCKER_R6], ["compose", FAKE_COMPOSE_R6]]) {
+    writeFileSync(join(bin, name), body, { mode: 0o755 });
+  }
+  const entries = [
+    ...ACC_ENTRIES,
+    ["SITE_NAME", "acc.test"],
+    ["HTTP_SERVICES", "svc|http://127.0.0.1:8101/x"],
+    ["NGINX_LIVE_CONF_FILE", join(acc, "nginx-effective.conf")],
+  ];
+  writeFileSync(join(acc, "hub-https.env"), entries.map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  writeFileSync(join(home, "original.conf"), ORIGINAL_DUMP);
+  writeFileSync(join(home, "patched.conf"), PATCHED_DUMP);
+  writeFileSync(join(home, "live.conf"), ORIGINAL_DUMP);
+  return { home, snap: join(acc, "snapshot"), acc };
+}
+
+// The frontend now prints the given dump ("original" or "patched").
+const frontendNow = (w, which) => `cp ${shq(toBashPath(join(w.home, `${which}.conf`)))} ${shq(toBashPath(join(w.home, "live.conf")))}`;
+
+// 0a, the compose array and the HDR part, then the given steps, in one shell.
+function windowRun(w, steps, env = {}) {
+  const zeroA = codeBlocks(sectionOf(readFileSync(RUNBOOK, "utf8"), "## 0a."))[0];
+  const script = [zeroA, `FRAPPE_COMPOSE=(${shq(toBashPath(join(w.home, "bin", "compose")))})`, hPart("HDR"), ...steps].join("\n");
+  return spawnSync(BASH, ["-c", script], {
+    encoding: "utf8",
+    cwd: REPO_ROOT,
+    timeout: 120000,
+    env: {
+      ...process.env,
+      HOME: toBashPath(w.home),
+      PATH: toBashPath(join(w.home, "bin")) + delimiter + (process.env.PATH || ""),
+      FAKE_DUMP: toBashPath(join(w.home, "live.conf")),
+      ...env,
+    },
+  });
+}
+
+const baselineChain = () => runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+const sourceChain = () => runbookBlock((b) => b.includes("site_config.before.json") && b.includes("--capture-dump"), "source chain");
+const beforeApply = () => runbookBlock((b) => b.includes("check-before-apply.json"), "section 4 before-check");
+const rollbackChain = () => runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("hub-https.rollback.env"), "rollback chain");
+const snapshotOf = (w, names) => names.map((n) => readFileSync(join(w.snap, n), "utf8"));
+
+test("round 6 B1: section 1 step 2 run twice refuses the second time and keeps the baseline", () => {
+  const w = windowHome();
+  const names = ["nginx-effective.before.conf", "hub-https.baseline.env", "check-before.json"];
+  const once = windowRun(w, [baselineChain()]);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  const kept = snapshotOf(w, names);
+  const twice = windowRun(w, [frontendNow(w, "patched"), baselineChain()]);
+  assert.notEqual(twice.status, 0, twice.stdout);
+  assert.match(twice.stderr, /STOP captures-exist/);
+  assert.doesNotMatch(twice.stdout, /capture ok/);
+  assert.deepEqual(snapshotOf(w, names), kept, "the baseline is unchanged");
+});
+
+test("round 6 B1: section 1 step 3 run twice refuses the second time and keeps the source snapshots", () => {
+  const w = windowHome();
+  const names = ["site_config.before.json", "common_site_config.before.json", "nginx-template.before.conf", "nginx-rendered.before.conf"];
+  const once = windowRun(w, [sourceChain()]);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  const kept = snapshotOf(w, names);
+  const twice = windowRun(w, [frontendNow(w, "patched"), sourceChain()]);
+  assert.notEqual(twice.status, 0, twice.stdout);
+  assert.match(twice.stderr, /STOP captures-exist/);
+  assert.deepEqual(snapshotOf(w, names), kept);
+});
+
+test("round 6 B1: 1.2, patched template, 4.1, original template, R3 prints same twice", () => {
+  const w = windowHome();
+  const r = windowRun(w, [
+    baselineChain(),
+    'cp "$SNAP_DIR/check-before.json" "$HOME/check-before.kept"',
+    frontendNow(w, "patched"),
+    hPart("DUMP"),
+    hPart("GATE"),
+    beforeApply(),
+    'cmp "$SNAP_DIR/check-before.json" "$HOME/check-before.kept" && echo BASELINE-KEPT',
+    frontendNow(w, "original"),
+    "echo R3-FOLLOWS",
+    rollbackChain(),
+  ]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  for (const value of ['"acc_plan":{"ok":true', '"listeners":{"ok":true', '"socket_table_readable":true', '"acc_https_listening":false']) {
+    assert.ok(r.stdout.includes(`\n${value}\n`), `section 4 step 1 prints ${value}: ${r.stdout}`);
+  }
+  assert.match(r.stdout, /^BASELINE-KEPT$/m);
+  assert.equal(r.stdout.split("R3-FOLLOWS")[1].match(/^same$/gm).length, 2, r.stdout);
+});
+
+test("round 6 B1: section 4 step 1 never shows the values of an older report when this run writes none", () => {
+  const w = windowHome();
+  mkdirSync(w.snap, { recursive: true, mode: 0o700 });
+  writeFileSync(join(w.snap, "check-before-apply.json"), '{"checks":{"acc_plan":{"ok":true,"details":{}}}}\n');
+  const r = windowRun(w, ["ENV_FILE=/nonexistent", beforeApply()]);
+  assert.doesNotMatch(r.stdout, /"acc_plan"/);
+});
+
+const STALE = "STOP header-gate the dump is not newer than the running frontend (run DUMP again)";
+const gateOutput = (r) => r.stdout.split("\n").filter((l) => /^(PASS|STOP) header-gate/.test(l));
+
+test("round 6 P5: the gate refuses a dump that is older than the running frontend container", () => {
+  const w = windowHome();
+  const r = windowRun(w, [frontendNow(w, "patched"), hPart("DUMP"), hPart("GATE")], { FAKE_STARTED: "2999-01-01T00:00:00.5Z" });
+  assert.deepEqual(gateOutput(r), [STALE], r.stdout + r.stderr);
+});
+
+test("round 6 P5: a skipped DUMP leaves no older dump, and the gate needs HDR_OK=1", () => {
+  const w = windowHome();
+  const dump = join(w.acc, "nginx-effective.conf");
+  writeFileSync(dump, PATCHED_DUMP);
+  const skipped = windowRun(w, ["HDR_OK=0", hPart("DUMP"), hPart("GATE")]);
+  assert.equal(existsSync(dump), false, "DUMP removes the older dump first");
+  assert.deepEqual(gateOutput(skipped), ["STOP header-gate HDR_OK is not 1 (run the HDR part of 0b(h))"]);
+  writeFileSync(dump, PATCHED_DUMP);
+  const noDumpRun = windowRun(w, ["HDR_OK=0", hPart("GATE")]);
+  assert.deepEqual(gateOutput(noDumpRun), ["STOP header-gate HDR_OK is not 1 (run the HDR part of 0b(h))"]);
+});
+
+test("round 6 P6: a marker without the overlay file has a way out before R1, and the way out keeps an existing overlay's marker", () => {
+  const wayOut = runbookBlock((b) => b.includes("rm -f") && b.includes("header-overlay.required") && !b.includes("mv "), "way out");
+  const w = windowHome();
+  const marker = join(w.acc, "header-overlay.required");
+  writeFileSync(marker, "required\n");
+  const r = windowRun(w, ['echo "BEFORE=$HDR_OK"', wayOut, hPart("HDR"), 'echo "AFTER=$HDR_OK"']);
+  assert.match(r.stdout, /^BEFORE=0$/m);
+  assert.match(r.stdout, /^AFTER=1$/m);
+  assert.equal(existsSync(marker), false);
+  writeFileSync(marker, "required\n");
+  writeFileSync(join(w.acc, "compose.nginx-header.yaml"), "services: {}\n");
+  windowRun(w, [wayOut]);
+  assert.equal(existsSync(marker), true, "with the overlay file present the marker stays");
+});
+
+test("round 6 P1-P3: README section 12 names no removed helper or fixed report name, and 0c says what Ctrl-C can do", () => {
+  const readme = readFileSync(join(HERE, "..", "..", "README.md"), "utf8");
+  assert.doesNotMatch(readme, /acc_remove_mounts|mount helper block|check-header-gate\.json/);
+  assert.match(readme, /DUMP and GATE of[^.]*0b\(h\)/);
+  assert.match(readFileSync(RUNBOOK, "utf8"), /Ctrl-C can be swallowed[^\n]*`PASS apply-proved`[^\n]*`STOP add-failed`/);
+});
+
+test("round 7 B1: section 1 takes no baseline on top of a window that ran 3a(b), and runs again after its complete rollback", () => {
+  const w = windowHome();
+  const overlay = join(w.acc, "compose.nginx-header.yaml");
+  const marker = join(w.acc, "header-overlay.required");
+  const block = (predicate, label) => runbookBlock(predicate, label);
+  const workingCopy = block((b) => b.includes('cp "$SNAP_DIR/nginx-template.before.conf"') && b.includes("chmod 644"), "3a(b) step 1");
+  const apply = block((b) => b.includes("header-overlay.required") && b.includes("--force-recreate frontend"), "3a(b) recreate");
+  const withoutFile = block((b) => b.includes("without_file() {"), "without_file");
+  const r1 = block((b) => b.includes("clear-cache") && b.includes("site_config.before.json"), "R1");
+  const r2 = block((b) => b.includes("header-overlay.required") && b.includes("mv "), "R2 part 1");
+
+  const first = windowRun(w, [baselineChain(), sourceChain(), workingCopy, `echo "services: {}" > ${shq(toBashPath(overlay))}`, apply]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.ok(existsSync(marker), "3a(b) ran");
+
+  const kept = `${w.snap}.kept`;
+  renameSync(w.snap, kept);
+  // The marker and the overlay together, then each one alone.
+  for (const present of [[marker, overlay], [marker], [overlay]]) {
+    for (const file of [marker, overlay]) rmSync(file, { force: true });
+    for (const file of present) writeFileSync(file, "required\n");
+    for (const chain of [baselineChain(), sourceChain()]) {
+      const again = windowRun(w, [chain]);
+      assert.notEqual(again.status, 0, again.stdout);
+      assert.match(again.stderr, /STOP earlier-window-open/);
+      assert.deepEqual(readdirSync(w.snap), [], "nothing is written");
+    }
+  }
+
+  // The complete rollback, with the window's own snapshot directory.
+  writeFileSync(marker, "required\n");
+  rmSync(w.snap, { recursive: true });
+  renameSync(kept, w.snap);
+  const back = windowRun(w, [withoutFile, r1, r2, hPart("HDR"), frontendNow(w, "original"), "echo R3-FOLLOWS", rollbackChain()]);
+  assert.equal(back.status, 0, back.stdout + back.stderr);
+  assert.equal(back.stdout.split("R3-FOLLOWS")[1].match(/^same$/gm).length, 2, back.stdout);
+
+  renameSync(w.snap, kept);
+  const next = windowRun(w, [baselineChain(), sourceChain()]);
+  assert.equal(next.status, 0, next.stdout + next.stderr);
+  assert.equal(readFileSync(join(w.snap, "nginx-effective.before.conf"), "utf8"), ORIGINAL_DUMP);
+});
+
+// ---- section 6 step 4: the list of expected differences, held against two real reports of check.sh ------
+const FAKE_SS_AFTER = FAKE_SS_R6 + "printf 'LISTEN 0 128 127.0.0.1:59871 0.0.0.0:*\\n'\n";
+const FAKE_CURL_AFTER = `#!/usr/bin/env bash
+case "$*" in *socket.io*) printf '0{"sid":"a","pingInterval":1}' ;; *) printf 200 ;; esac
+`;
+const FAKE_OPENSSL = `#!/usr/bin/env bash
+case "$*" in
+  *-enddate*) cat >/dev/null; echo "notAfter=Jan  1 00:00:00 2099 GMT" ;;
+  *subjectAltName*) cat >/dev/null; echo "DNS:localhost" ;;
+  *) echo CERT ;;
+esac
+`;
+
+test("section 6 step 4 names every field that a normal success changes between the before and the after report", () => {
+  const w = windowHome();
+  const bin = join(w.home, "bin");
+  const reportsEnv = (extra, dump) => {
+    const base = readFileSync(join(w.acc, "hub-https.env"), "utf8").replace(/^NGINX_LIVE_CONF_FILE=.*$/m, `NGINX_LIVE_CONF_FILE=${join(w.home, dump)}`);
+    const origin = "https://localhost:59871";
+    const more = [`SAME_ORIGIN_PATHS=/x|200`, `SECURE_CONTEXT_DESK_URL=${origin}/`, `SECURE_CONTEXT_WEBSITE_URL=${origin}/azure/`, "PLAIN_HTTP_PORTS=8103", ...extra];
+    const file = join(w.home, `${dump}.env`);
+    writeFileSync(file, base + more.join("\n") + "\n");
+    return file;
+  };
+  const report = (phase, envFile) => {
+    const r = spawnSync(BASH, [toBashPath(CHECK_SH), "--phase", phase, "--env", toBashPath(envFile)], {
+      encoding: "utf8",
+      timeout: 120000,
+      env: { ...process.env, PATH: toBashPath(bin) + delimiter + (process.env.PATH || "") },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  writeFileSync(join(bin, "openssl"), FAKE_OPENSSL, { mode: 0o755 });
+  writeFileSync(join(bin, "node"), "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+  const before = report("before", reportsEnv([], "original.conf"));
+  writeFileSync(join(bin, "ss"), FAKE_SS_AFTER, { mode: 0o755 });
+  writeFileSync(join(bin, "curl"), FAKE_CURL_AFTER, { mode: 0o755 });
+  writeFileSync(join(bin, "node"), `#!/usr/bin/env bash\necho '{"routeOk":true,"isSecureContext":true,"getUserMedia":true}'\n`, { mode: 0o755 });
+  const passed = ["OWNER_SERVE_RESULT", "OFF_TAILNET_RESULT", "UNAUTH_TAILNET_RESULT", "SPOOF_FORWARD_RESULT"].map((k) => `${k}=pass`);
+  const after = report("after", reportsEnv(passed, "patched.conf"));
+
+  const differing = (a, b, path = []) => {
+    if (JSON.stringify(a) === JSON.stringify(b)) return [];
+    if (a && b && typeof a === "object" && typeof b === "object") {
+      return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differing(a[k], b[k], [...path, k]));
+    }
+    return [path.join(".")];
+  };
+  const group = (path) => path.replace(/^checks\./, "").replace(/\.(ok|details\..*)$/, "");
+  const found = [...new Set(differing(before, after).filter((p) => p !== "generated_at").map(group))].sort();
+  assert.deepEqual(found, [
+    "certificate", "listeners", "nginx_forwarded_for", "off_tailnet_probe", "owner_serve_blocks", "phase",
+    "same_origin_paths", "secure_context_browser", "socketio_https", "spoofed_forwarding_probe", "unauthorised_tailnet_probe",
+  ]);
+  assert.deepEqual(differing(before.checks.listeners, after.checks.listeners), ["details.acc_https_listening"]);
+  const list = readFileSync(RUNBOOK, "utf8").split("\n").find((l) => l.includes("Expected differences:"));
+  for (const name of ["acc_https_listening", "off_tailnet_probe", "unauthorised_tailnet_probe", "spoofed_forwarding_probe", "owner_serve_blocks", "overall_ok", "failed_checks"]) {
+    assert.ok(list.includes(`\`${name}\``), `section 6 step 4 names ${name}`);
+  }
+});
+
+test("the runbook names the port refusal among the recovery rules, and keeps guest calls off", () => {
+  const text = readFileSync(RUNBOOK, "utf8");
+  assert.match(sectionText("**Recovery, by the last line:**", "Order of the modes"), /`STOP acc-port-not-snapshot`/);
+  assert.match(text, /Guest calls stay off[^\n]*`GUEST_TOKEN_ENABLED=false`[^\n]*separate owner approval/);
 });

@@ -350,36 +350,36 @@ def test_head_mismatch_after_successful_fetch_is_not_retried(
 
 
 NLTK_COMMIT = "550b6625bcef1f2abff2ff770a5a0d272c9c6b2a"
-NLTK_SHA256 = {
-    "NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG": (
-        "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b"
-    ),
-    "NLTK_SHA256_PUNKT_TAB": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
-    "NLTK_SHA256_BROWN": "9b275f9b3b95d7bd66ccfb7cd259f445a13bbe5d1f4107aba09fd3e8364bafa6",
-}
+NLTK_TAGGER_SHA256 = "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b"
 
 
 def test_image_bakes_nltk_data_and_procps_for_helpdesk_offline() -> None:
-    # P-104 / P-121 / P-131: helpdesk.search.download_corpus (frappe/helpdesk at the pinned commit)
-    # looks for these three nltk zips and downloads them when one is missing. The image bakes them
-    # at pinned, checksum-verified versions, and bakes procps so that `ps` exists for flow-server.
+    # P-104 / P-121 / P-131: helpdesk.search.download_corpus (frappe/helpdesk at the pinned
+    # commit) looks for three nltk zips and downloads any that is missing. The image holds the POS
+    # tagger for real (pinned, checksum-verified). Its tokenizer and corpus zips are placeholders
+    # the build writes, so nothing is downloaded and Helpdesk loses noun phrases. procps gives ps.
     data = pins.load()
     assert pins.get_value(data, "image.nltk_data_commit") == NLTK_COMMIT
-    for name in ("brown", "punkt_tab", "averaged_perceptron_tagger_eng"):
-        expected = NLTK_SHA256[f"NLTK_SHA256_{name.upper()}"]
-        assert pins.get_value(data, f"image.nltk_data_sha256_{name}") == expected
+    assert (
+        pins.get_value(data, "image.nltk_data_sha256_averaged_perceptron_tagger_eng")
+        == NLTK_TAGGER_SHA256
+    )
 
     containerfile = CONTAINERFILE.read_text(encoding="utf-8")
     assert re.search(r"\bprocps\b", containerfile)
     assert "/usr/share/nltk_data" in containerfile
     assert "sha256sum -c -" in containerfile
     assert "/home/frappe/nltk_data" not in containerfile
-    for arg in ("NLTK_DATA_COMMIT", *NLTK_SHA256):
-        assert f"ARG {arg}\n" in containerfile
+    assert "ARG NLTK_DATA_COMMIT\n" in containerfile
+    assert "ARG NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG\n" in containerfile
 
     build = (REPO_ROOT / "deploy" / "build-image.sh").read_text(encoding="utf-8")
     assert "check-image-offline.sh" in build
     assert "--build-arg=NLTK_DATA_COMMIT=$(pin image.nltk_data_commit)" in build
+    assert (
+        "--build-arg=NLTK_SHA256_AVERAGED_PERCEPTRON_TAGGER_ENG="
+        "$(pin image.nltk_data_sha256_averaged_perceptron_tagger_eng)"
+    ) in build
 
     proof = (REPO_ROOT / "deploy" / "check-image-offline.sh").read_text(encoding="utf-8")
     assert "--network none" in proof
@@ -390,6 +390,67 @@ def test_image_bakes_nltk_data_and_procps_for_helpdesk_offline() -> None:
         "corpora/brown.zip",
     ):
         assert resource in proof
+    # The offline proof checks the tagger (pos_tags) and the noun phrase loss (MissingCorpusError).
+    assert "pos_tags" in proof
+    assert "MissingCorpusError" in proof
+
+
+def test_nltk_tagger_download_retries_with_bounded_limits() -> None:
+    # The tagger download is the only NLTK download left in the image. A transient 5xx or a stalled
+    # connection must not fail the build, but the retry is bounded in attempts, total time and per
+    # attempt, and the checksum line still follows the download.
+    lines = CONTAINERFILE.read_text(encoding="utf-8").splitlines()
+    starts = [i for i, line in enumerate(lines) if "curl -fsSL" in line and "--retry" in line]
+    assert len(starts) == 1
+    # The command continues on the next line (-o and the URL).
+    command = " ".join(line.strip() for line in lines[starts[0] : starts[0] + 2])
+    for option in (
+        "curl -fsSL",
+        "--retry 5",
+        "--retry-max-time 300",
+        "--connect-timeout 15",
+        "--max-time 120",
+    ):
+        assert option in command, option
+    assert "--retry-delay" not in command
+    assert "--retry-all-errors" not in command
+    assert '"${base}/$1/$2.zip"' in command
+    assert any("sha256sum -c -" in lines[j] for j in range(starts[0] + 2, starts[0] + 4))
+
+
+def test_no_real_brown_or_punkt_tab_is_fetched_or_pinned() -> None:
+    # The image does not fetch, pin or verify the real NLTK brown and punkt_tab packages. Their
+    # zips are placeholders the build writes itself, and the offline proof checks that they stay so.
+    data = pins.load()
+    assert all("brown" not in key and "punkt" not in key for key in data["image"])
+
+    containerfile = CONTAINERFILE.read_text(encoding="utf-8")
+    assert "NLTK_SHA256_BROWN" not in containerfile
+    assert "NLTK_SHA256_PUNKT_TAB" not in containerfile
+    assert "fetch corpora brown" not in containerfile
+    assert "fetch tokenizers punkt_tab" not in containerfile
+    # Each placeholder zip is written by its own zip command from the one README text file, and the
+    # four punkt files are created empty.
+    assert (
+        'python3 -m zipfile -c "${root}/corpora/brown.zip" "${stage}/README.txt"' in containerfile
+    )
+    assert (
+        'python3 -m zipfile -c "${root}/tokenizers/punkt_tab.zip" "${stage}/README.txt"'
+        in containerfile
+    )
+    assert ': > "${root}/tokenizers/punkt_tab/english/${f}"' in containerfile
+    assert (
+        "for f in collocations.tab sent_starters.txt abbrev_types.txt ortho_context.tab"
+        in containerfile
+    )
+
+    build = (REPO_ROOT / "deploy" / "build-image.sh").read_text(encoding="utf-8")
+    assert "NLTK_SHA256_BROWN" not in build
+    assert "NLTK_SHA256_PUNKT_TAB" not in build
+
+    pins_py = (REPO_ROOT / "deploy" / "lib" / "pins.py").read_text(encoding="utf-8")
+    assert "brown" not in pins_py
+    assert "punkt" not in pins_py
 
 
 def test_validate_rejects_malformed_nltk_pins() -> None:
@@ -398,6 +459,6 @@ def test_validate_rejects_malformed_nltk_pins() -> None:
     with pytest.raises(pins.PinError, match="nltk_data_commit"):
         pins.validate(data)
     data = copy.deepcopy(pins.load())
-    data["image"]["nltk_data_sha256_brown"] = "ABC"
-    with pytest.raises(pins.PinError, match="nltk_data_sha256_brown"):
+    data["image"]["nltk_data_sha256_averaged_perceptron_tagger_eng"] = "ABC"
+    with pytest.raises(pins.PinError, match="nltk_data_sha256_averaged_perceptron_tagger_eng"):
         pins.validate(data)
