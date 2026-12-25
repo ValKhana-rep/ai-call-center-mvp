@@ -1974,3 +1974,29 @@ def test_readability_is_proven_in_step_b_before_the_backup_and_recreate() -> Non
     proof = TEXT.index('release_tree_readable "$REL"')
     assert proof < TEXT.index("# ---- c) NEW pre-refresh backup")
     assert proof < TEXT.index("# ---- d) repoint the overlay")
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("tool", ["git", "tar", "sha256sum"])
+def test_a_failing_archive_tar_or_checksum_stops_the_release_build(
+    sandbox: Sandbox, tmp_path: Path, tool: str
+) -> None:
+    # Regression guard: each tool of the build is a shim that exits 1. The build must stop there,
+    # print nothing after it and leave no release folder behind.
+    repo, sha = _git_release_repo(tmp_path)
+    shims = tmp_path / "failing-bin"
+    shims.mkdir()
+    shim = shims / tool
+    shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    shim.chmod(0o755)
+    rel = sandbox.acc / "releases" / sha
+    result = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\nprintf "AFTER BUILD\\n"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "AFTER BUILD" not in result.stdout
+    assert "built and verified" not in result.stdout
+    assert not rel.exists()
