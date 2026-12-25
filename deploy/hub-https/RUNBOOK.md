@@ -54,7 +54,7 @@ The file must be in two lists, both outside the repository: the stack's own wrap
 
 Compose applies `ports` lists in `-f` order, and a file with `ports: !override` replaces the list built from the files before it. So the rule is: no file after the loopback file may set a `ports` entry for the frontend (the header overlay of 3a(b) sets none, so the scripts may add it after the wrapper's list).
 
-Add the file to the wrapper and to `FRAPPE_COMPOSE`, then recreate only the frontend through the wrapper with the overlay arguments of item (h), `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate frontend`, and run DUMP of item (h); there is no GATE at this step, because the template is not patched yet. The recreate interrupts the site for a short time. Then check, in this order:
+Add the file to the wrapper and to `FRAPPE_COMPOSE`, then recreate only the frontend through the wrapper with the overlay arguments of item (h) (build `FRAPPE_COMPOSE` as in (c) first), `<dc.sh> "${HDR_ARGS[@]}" up -d --no-deps --force-recreate frontend`, and run DUMP of item (h); there is no GATE at this step, because the template is not patched yet. The recreate interrupts the site for a short time. Then check, in this order:
 
 1. The rendered config through the wrapper has the loopback entry and nothing else for the frontend: `<dc.sh> config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["frontend"]["ports"])'`. Before section 9 the tailnet publish is also listed, so expect two entries.
 2. The running container publishes the loopback address: `<dc.sh> port frontend 8080` prints a line that starts with `127.0.0.1:`.
@@ -105,17 +105,22 @@ elif [ -e "$HDR_REQUIRED" ]; then echo "STOP: $HDR_OVERLAY is required but missi
 else HDR_OK=1; fi
 ```
 
-*DUMP part.* Needed after **every** recreate or restart of the frontend, whatever the template: it takes a fresh nginx dump into the file that `NGINX_LIVE_CONF_FILE` names (section 0a). Section 6 and the section 9 steps read that dump, so they never see an older one.
+*DUMP part.* Needed after **every** recreate or restart of the frontend, whatever the template: it takes a fresh nginx dump into the file that `NGINX_LIVE_CONF_FILE` names (section 0a). Section 6 and the section 9 steps read that dump. The first line removes the dump of an earlier run, so a skipped or failed capture leaves none.
 
 ```bash
-[ "$HDR_OK" = 1 ] &&
+rm -f "$NGINX_LIVE_CONF_FILE" &&
+  [ "$HDR_OK" = 1 ] &&
   bash deploy/hub-https/check.sh --capture-dump "$NGINX_LIVE_CONF_FILE" -- "${FRAPPE_COMPOSE[@]}" "${HDR_ARGS[@]}" exec -T frontend nginx -T
 ```
 
-*GATE part.* Needed only while the **patched** template with the overlay is in use: section 3a(d), section 4 step 1, section 5, section 6 step 1, section 9 steps 2, 3 and 5, and section 9 step 6 for its steps (5), (3) and (2). It is **not** needed at 0b(a), in R1 or in R2: there the image's own template is in place, and the gate must fail by design. GATE runs after DUMP. It reads only the `nginx_forwarded_for` values of a new report that this run writes, and ignores the exit code of `check.sh`, because other checks (listeners, for one) may fail without affecting it. It ends with one `STOP header-gate` line when a value is missing, when `proxy_locations` is 0, when `proxy_locations_failing` is not 0, or when identity headers are logged. Paste the whole GATE part; it runs `header_gate` at its end.
+*GATE part.* Needed only while the **patched** template with the overlay is in use: section 3a(d), section 4 step 1, section 5, section 6 step 1, section 9 steps 2, 3 and 5, and section 9 step 6 for its steps (5), (3) and (2). It is **not** needed at 0b(a), in R1 or in R2: there the image's own template is in place, and the gate must fail by design. GATE runs after DUMP. It reads only the `nginx_forwarded_for` values of a new report that this run writes, and ignores the exit code of `check.sh`, because other checks (listeners, for one) may fail without affecting it. It ends with one `STOP header-gate` line when `HDR_OK` is not 1, when the dump is missing or older than the start of the running frontend container, when a value is missing, when `proxy_locations` is 0, when `proxy_locations_failing` is not 0, or when identity headers are logged. Paste the whole GATE part; it runs `header_gate` at its end.
 
 ```bash
 header_gate() (
+  [ "${HDR_OK:-0}" = 1 ] || { echo "STOP header-gate HDR_OK is not 1 (run the HDR part of 0b(h))"; exit 1; }
+  cid="$("${FRAPPE_COMPOSE[@]}" ps -q frontend 2>/dev/null)"
+  started="$(docker inspect --format '{{.State.StartedAt}}' "$cid" 2>/dev/null)" && since="$(date -d "$started" +%s 2>/dev/null)" && [ -n "$started" ] || { echo "STOP header-gate the frontend start time cannot be read"; exit 1; }
+  dumped="$(stat -c %Y "$NGINX_LIVE_CONF_FILE" 2>/dev/null)" && [ "$dumped" -ge "$since" ] || { echo "STOP header-gate the dump is not newer than the running frontend (run DUMP again)"; exit 1; }
   report="$(mktemp "$SNAP_DIR/check-header-gate.XXXXXX")" || { echo "STOP header-gate no new report file"; exit 1; }
   bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$report" >/dev/null 2>&1
   nginx="$(grep -o '"nginx_forwarded_for":{[^}]*}' "$report" 2>/dev/null)"
@@ -137,7 +142,7 @@ The gate passes only with `PASS header-gate` as its last line. Record that line,
 
 The service account needs no access to tailscaled; every command that talks to it is in the owner's root blocks. The owner pastes this one block into a root shell, once per MODE, and copies back only its PASS, FAIL and STOP lines. Each step of this runbook is marked **owner, root** or **service account**.
 
-The block runs no file from a checkout and reads no file the service account can write. It keeps its state in the root-only directory `STATE`, one directory per window. Each tailscale call has the limit `TS_TIMEOUT` (60 seconds); a call that does not finish counts as failed. Do not interrupt the block: Ctrl-C (or Ctrl-\) does not stop the call that is running. The block undoes what it tried after that call ends and prints its last line, so wait for the last line; each call ends after `TS_TIMEOUT` at the latest.
+The block runs no file from a checkout and reads no file the service account can write. It keeps its state in the root-only directory `STATE`, one directory per window. Each tailscale call has the limit `TS_TIMEOUT` (60 seconds); a call that does not finish counts as failed. Do not interrupt the block. On a terminal, Ctrl-C can be swallowed while a call runs: the run may then go on to its end (also to `PASS apply-proved`), or end with `STOP add-failed`. Only the last line counts, so wait for it. Ctrl-\ does not stop the running call either: the block undoes what it tried after that call ends and prints its last line. Each call ends after `TS_TIMEOUT` at the latest.
 
 **Undo.** Before each add, the block records the path and its target. When a run stops after its first add, it removes each recorded path that the live config shows with its own target (or, when the status cannot be read, tries to remove each recorded path), then compares the whole Serve config with the snapshot. Nothing else is removed: not 443, not a path the block did not add, not a mount with another target. The last line of the output is then one of:
 - `PASS undone` and then the cause, for example `STOP add-failed`. The whole config equals the snapshot again.
@@ -491,20 +496,26 @@ esac
 
 ## 1. Before-snapshot (no change yet)
 
+The captures of steps 2 and 3 are the baseline of the window, and the rollback compares with them. Both chains refuse to run while one of their files exists (`STOP captures-exist`), and they are never repeated in a window.
+
+**A new window** follows a rollback, an acceptance, or a window that stopped before 3a(b) (also one in which step 2 or 3 stopped: fix the cause first). It takes a new `STATE` and an emptied snapshot directory: move the old one aside, `mv "$SNAP_DIR" "$SNAP_DIR.$(date +%Y%m%d-%H%M%S)"`, and run section 0a again, which creates it anew. A window in which 3a(b) has run, and which is neither rolled back nor accepted, is not over: it goes on with its own `SNAP_DIR` (and its `STATE`, unless the recovery rules of section 0c call for a new one). Never start a new window on top of it.
+
 1. **Owner, root: Serve snapshot.** Paste section 0c with `MODE=snapshot` and a new `STATE`. Gate: `PASS snapshot-saved`. The block also checks that nothing is on the ACC port, that 443 is present and that Funnel is off. A snapshot that stops leaves no `STATE` behind: fix the cause the STOP name gives, and paste the block again with the same `STATE`.
 2. **Service account: baseline.** Freeze the baseline inputs, then run the read-only check on them and keep the report. Every later comparison uses these copies, never the owner's env file, because the change edits that file. The baseline env is the env file with `NGINX_LIVE_CONF_FILE` pointing at the pre-change nginx dump:
    One chain: each step runs only if the step before it succeeded. The capture writes the dump only when `nginx -T` exits 0 with output. If it fails, no dump, no baseline env and no report are written.
    ```bash
-   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.before.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
+   { { [ ! -e "$SNAP_DIR/nginx-effective.before.conf" ] && [ ! -e "$SNAP_DIR/hub-https.baseline.env" ] && [ ! -e "$SNAP_DIR/check-before.json" ]; } || ! echo "STOP captures-exist: section 1 step 2 ran before; nothing was changed" >&2; } &&
+     bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.before.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
      { grep -v '^NGINX_LIVE_CONF_FILE=' "$ENV_FILE"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.before.conf"; } > "$SNAP_DIR/hub-https.baseline.env" &&
      chmod 600 "$SNAP_DIR/hub-https.baseline.env" &&
      bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.baseline.env" --out "$SNAP_DIR/check-before.json"
    ```
-   **Gate.** Continue only if step 1 printed `PASS snapshot-saved` and the report shows: `acc_plan` ok; `listeners` ok (`socket_table_readable` true); `acc_https_listening` false; 443 is checked by the owner's snapshot in step 1, not by this report. Stop on any other failure you did not expect. Sections 3a and later may not start until this gate passes.
+   **Gate.** Continue only if step 1 printed `PASS snapshot-saved`, this chain printed no `STOP captures-exist` (the report would be an older one) and the report shows: `acc_plan` ok; `listeners` ok (`socket_table_readable` true); `acc_https_listening` false; 443 is checked by the owner's snapshot in step 1, not by this report. Stop on any other failure you did not expect. Sections 3a and later may not start until this gate passes.
 3. **Service account: site and nginx source snapshot.** Snapshot the live-only Hub settings and the frontend's nginx **source**. The frontend's entrypoint renders its nginx config from a template at every start, so the template is the source to snapshot and to change. The rendered file is only a result. Confirm the paths first, then snapshot:
    One chain. Every capture is written only on success (exit 0 and nonempty), so a failed read can never leave an empty snapshot for the rollback to restore.
    ```bash
-   [ -n "${SITE_NAME:-}" ] && [ -n "${NGINX_LIVE_CONF_FILE:-}" ] &&
+   { { [ ! -e "$SNAP_DIR/site_config.before.json" ] && [ ! -e "$SNAP_DIR/common_site_config.before.json" ] && [ ! -e "$SNAP_DIR/nginx-template.before.conf" ] && [ ! -e "$SNAP_DIR/nginx-rendered.before.conf" ]; } || ! echo "STOP captures-exist: section 1 step 3 ran before; nothing was changed" >&2; } &&
+     [ -n "${SITE_NAME:-}" ] && [ -n "${NGINX_LIVE_CONF_FILE:-}" ] &&
      "${FRAPPE_COMPOSE[@]}" exec -T frontend ls /templates/nginx /etc/nginx/conf.d &&
      bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/site_config.before.json" -- "${FRAPPE_COMPOSE[@]}" exec -T backend cat "sites/${SITE_NAME}/site_config.json" &&
      bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/common_site_config.before.json" -- "${FRAPPE_COMPOSE[@]}" exec -T backend cat sites/common_site_config.json &&
@@ -514,7 +525,7 @@ esac
    ```
    `FRAPPE_COMPOSE` is built as in 0b(c). Only a path may differ from these examples. Do not print these files.
 
-Stop here if the before-report shows failures you did not expect, or if step 1 printed no PASS.
+Stop here if the before-report shows failures you did not expect, if step 1 printed no PASS, or if a chain of step 2 or 3 printed a STOP line.
 
 ## 2. Prerequisite: the Hub already has a neutral hostname
 
@@ -606,7 +617,13 @@ Continue only if the last line is `PASS header-gate`, with `proxy_locations` at 
 
 ## 4. Add the Serve handlers on the ACC port only
 
-1. **Service account: the gates.** HTTPS must already be enabled for the tailnet: section 3 is the gate for that. The block's `free` check does not test it; if HTTPS is off, the first add fails after its `TS_TIMEOUT` and is undone. Re-run the before-check and require the section 1 gate again, plus the GATE of 3a(d), which runs DUMP and GATE of item (h) of section 0b on a fresh dump. The header marker must read back as `required` (section 3a(b)): `[ "$(cat "$HOME/acc-hub-https/header-overlay.required" 2>/dev/null)" = required ]`. Continue only if all hold, and the trial of 3a(a) ended with `PASS trial-off-proved`.
+1. **Service account: the gates.** HTTPS must already be enabled for the tailnet: section 3 is the gate for that. The block's `free` check does not test it; if HTTPS is off, the first add fails after its `TS_TIMEOUT` and is undone. Run DUMP and GATE of item (h) of section 0b (the GATE of 3a(d), on a fresh dump). Then run the before-check again, into its own report. Do not use a section 1 block for it: section 1's captures are never repeated in a window.
+   ```bash
+   rm -f "$SNAP_DIR/check-before-apply.json" &&
+     bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-before-apply.json"
+   grep -o '"acc_plan":{"ok":[a-z]*\|"listeners":{"ok":[a-z]*\|"socket_table_readable":[a-z]*\|"acc_https_listening":[a-z]*' "$SNAP_DIR/check-before-apply.json"
+   ```
+   The four lines must read `"acc_plan":{"ok":true`, `"listeners":{"ok":true`, `"socket_table_readable":true` and `"acc_https_listening":false`. Stop on any other failure in the report that you did not expect. The header marker must read back as `required` (section 3a(b)): `[ "$(cat "$HOME/acc-hub-https/header-overlay.required" 2>/dev/null)" = required ]`. Continue only if all hold, and the trial of 3a(a) ended with `PASS trial-off-proved`.
 2. **Owner, root: apply.** Paste section 0c with `MODE=apply`, the same `STATE` as the snapshot, and the values of section 0a. The block first checks that the Serve config still equals the snapshot outside the ACC port, then adds the three planned mounts (`/` to the Desk, the handoff path to the handoff target, the token path to the token target), then proves the result. Gate: `PASS add-1`, `PASS add-2`, `PASS add-3` and `PASS apply-proved`. On a FAIL or STOP line, read the recovery rules of section 0c: the block has undone what it added (`PASS undone`) or says `STOP mounts-may-remain`. Do not paste `MODE=apply` again until those rules say so.
 3. **Service account:** do not start section 5 or section 6 before step 2 has printed `PASS apply-proved`.
 
@@ -673,6 +690,15 @@ The restart is the services list named in item 2 above. After the restart, run D
 
 Each block below is one `&&` chain. Paste a whole block at once. Run the HDR part of 0b(h) first in the shell that runs them. If 3a(b) never ran (there is no `$HOME/acc-hub-https/nginx` folder), skip R1 and go on with R2. A block that fails stops inside the chain, and you then run no later block until the cause is fixed. Run the blocks in order.
 
+**If the HDR part says that the overlay is required but missing** (`HDR_OK` stays 0), the marker was written and the overlay file is not there, for example because 3a(b) stopped before the file was saved. The rollback removes the overlay anyway, so clear the marker, then run the HDR part again and go on with R1. This line keeps the marker while the file exists:
+
+```bash
+[ ! -e "$HOME/acc-hub-https/compose.nginx-header.yaml" ] &&
+  rm -f "$HOME/acc-hub-https/header-overlay.required"
+```
+
+If `FRAPPE_COMPOSE` lists the missing file, take it out as in 0b(c).
+
 **Block R1: restore the nginx source and the Hub settings, restart (service account).** Gate: the owner's `MODE=rollback` printed `PASS rollback-proved`. R1 must not start before that line. If section 9 ran, do its rollback (9.6) first.
 
 ```bash
@@ -686,7 +712,7 @@ Each block below is one `&&` chain. Paste a whole block at once. Run the HDR par
 
 The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted during R1, so the restore goes through the same source. The copies in R1 overwrite the current file with the snapshot even when the two are identical; that is harmless. The `clear-cache` is the one section 5 runs when it sets `socketio_port`, so the cached site config follows the restored file. If the owner's rollback printed STOP, R1 does not run: the STOP name says what the owner decides next. After R1, run DUMP of section 0b(h) only. There is no GATE: the image's own template is back, so the gate must fail here by design.
 
-**Block R2: remove the header overlay, then the loopback file (new shell of the service account).** The owner's rollback has removed every ACC mount, so no Serve target depends on the loopback publish any more. Open a new shell of the same service account, prepared as in 0b(b): rootless Docker reachable. Do not repeat section 1 in that shell: its captures overwrite the snapshots that R1 and R3 use. To get back the variables, run section 0a again with `ENV_FILE` and `SNAP_DIR` exported. Re-running 0a harms nothing: it only prints values and creates `SNAP_DIR` if it is missing. Then rebuild `FRAPPE_COMPOSE` as in 0b(c) from the labels of the running frontend.
+**Block R2: remove the header overlay, then the loopback file (new shell of the service account).** The owner's rollback has removed every ACC mount, so no Serve target depends on the loopback publish any more. Open a new shell of the same service account, prepared as in 0b(b): rootless Docker reachable. Do not repeat section 1 in that shell: its captures are the snapshots that R1 and R3 use, and they are never repeated in a window. To get back the variables, run section 0a again with `ENV_FILE` and `SNAP_DIR` exported. Re-running 0a harms nothing: it only prints values and creates `SNAP_DIR` if it is missing. Then rebuild `FRAPPE_COMPOSE` as in 0b(c) from the labels of the running frontend.
 
 Part 1, the header overlay. Clear the marker first, then rename the overlay so no script discovers it, then take the overlay out of the array (the labels list it), then re-evaluate item (h) of section 0b, which now sets no `HDR_ARGS`, and recreate the frontend with those arguments. This rollback removes the header overlay on purpose, so GATE of 0b(h) does not apply to it; DUMP of 0b(h) follows the recreate, and block R3 takes its own fresh dump and compares it with the baseline.
 

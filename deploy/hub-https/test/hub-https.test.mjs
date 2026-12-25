@@ -1,5 +1,5 @@
 // Hermetic tests for deploy/hub-https: argument handling for secure-context.mjs (including the route gate, with an
-// injected fake browser), the mount helpers copied from RUNBOOK.md (run against a fake tailscale), and the argument,
+// injected fake browser), the runbook's own blocks and text, and the argument,
 // env-file, port, Serve, listener, nginx, service and report behaviour of check.sh. No network, no browser, no real
 // Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
@@ -338,49 +338,6 @@ test("finding 1: --print-key refuses an invalid mount path, the root for a non-d
   const ok1 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_PATH"]);
   assert.equal(ok1.stdout, "/azure\n");
 });
-
-// The runbook's helper block, run for real against a fake tailscale.
-function runbookHelperBlock() {
-  const md = readFileSync(RUNBOOK, "utf8");
-  const blocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const block = blocks.find((b) => b.includes("acc_add_mount()"));
-  assert.ok(block, "helper block not found in the runbook");
-  return block;
-}
-
-// Runs `script` after the helper block, with a fake tailscale that logs its arguments.
-//   status: what `tailscale serve status --json` prints. tsFail: a path whose `off` fails.
-// badJournal: the journal sits in a directory that does not exist, so every append fails.
-function helperRun(script, { port = "59871", preflight = "1", journal = "", status = "{}", tsFail = "", noJournal = false, badJournal = false } = {}) {
-  const dir = envDir();
-  const helpers = join(dir, "helpers.sh");
-  writeFileSync(helpers, runbookHelperBlock());
-  const journalFile = badJournal ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
-  if (!noJournal && !badJournal) writeFileSync(journalFile, journal);
-  const statusFile = join(dir, "status.json");
-  writeFileSync(statusFile, status);
-  const logFile = join(dir, "ts.log");
-  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
-  writeFileSync(join(shimDir, "tailscale"), [
-    "#!/usr/bin/env bash",
-    `echo "$*" >> ${shq(logFile)}`,
-    `if [ "$1 $2" = "serve status" ]; then cat ${shq(statusFile)}; exit $?; fi`,
-    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
-    "exit 0",
-    "",
-  ].join("\n"), { mode: 0o755 });
-  const pre = `export PREFLIGHT_OK=${preflight} ACC_HTTPS_PORT=${port} ACC_JOURNAL=${shq(journalFile)}; . ${shq(helpers)}; `;
-  const r = spawnSync(BASH, ["-c", pre + script], {
-    encoding: "utf8",
-    timeout: 60000,
-    env: shimEnv(shimDir, { TS_FAIL: tsFail }),
-  });
-  return {
-    r,
-    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
-    journal: () => (existsSync(journalFile) ? readFileSync(journalFile, "utf8") : null),
-  };
-}
 
 // ---- finding 2: the nginx source is the template, snapshotted and mounted, and verified before app mounts --
 
@@ -1149,8 +1106,8 @@ test("round 3 item 1 (both scripts): create-site.sh and refresh.sh carry one ide
   assert.equal(overlayBlock(REFRESH_SH), overlayBlock(join(REPO_ROOT, "deploy", "flow-cutover.sh")));
 });
 
-// ---- round 4 (Sol): marker must be verified before Compose, mount batch stops at the first failure, journal probe
-// writes real bytes, and the rollback compare uses baseline inputs with a fresh nginx dump.
+// ---- round 4 (Sol): marker must be verified before Compose, and the rollback compare uses baseline inputs with a
+// fresh nginx dump.
 
 // The one runbook bash block that matches the predicate.
 function runbookBlock(predicate, label) {
@@ -1158,44 +1115,6 @@ function runbookBlock(predicate, label) {
   const found = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).filter(predicate);
   assert.equal(found.length, 1, `${label}: expected one runbook block, found ${found.length}`);
   return found[0];
-}
-
-// The section 4 mount batch, run as pasted (lines in order) against the helper block and a fake tailscale.
-// The first add is "/" (Preview Desk). tsFail: the path whose `off` fails. journalBad: every append fails.
-function batchRun(batch, { home, journalBad = false, tsFail = "" }) {
-  const dir = envDir();
-  const helpers = join(dir, "helpers.sh");
-  writeFileSync(helpers, runbookHelperBlock());
-  const journalFile = journalBad ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
-  if (!journalBad) writeFileSync(journalFile, "");
-  const logFile = join(dir, "ts.log");
-  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
-  writeFileSync(join(shimDir, "tailscale"), [
-    "#!/usr/bin/env bash",
-    `echo "$*" >> ${shq(logFile)}`,
-    `if [ "$1 $2" = "serve status" ]; then echo '{}'; exit 0; fi`,
-    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
-    "exit 0",
-    "",
-  ].join("\n"), { mode: 0o755 });
-  const values = ACC_ENTRIES.map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
-  const script = `export PREFLIGHT_OK=1 ACC_JOURNAL=${shq(journalFile)} SNAP_DIR=${shq(toBashPath(dir))}\n${values}\n. ${shq(toBashPath(helpers))}\n${batch}\n`;
-  const r = spawnSync(BASH, ["-c", script], {
-    encoding: "utf8",
-    timeout: 60000,
-    env: shimEnv(shimDir, { TS_FAIL: tsFail, HOME: toBashPath(home) }),
-  });
-  return {
-    r,
-    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
-  };
-}
-
-function homeWithMarker(content = "required\n") {
-  const home = spacedHome();
-  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
-  writeFileSync(join(home, "acc-hub-https", "header-overlay.required"), content);
-  return home;
 }
 
 test("round 4 item 1: when the marker cannot be written, the apply block does not reach Compose", () => {
@@ -1843,8 +1762,12 @@ case " \${FAKE_SS_PORTS:-} " in *" ${ACC} "*) echo "LISTEN 0 128 127.0.0.1:${ACC
 exit 0
 `;
 const FAKE_CURL_R5 = "#!/usr/bin/env bash\nexit 7\n";
+// `docker inspect` of the frontend container: when it started.
+const FAKE_DOCKER_R6 = `#!/usr/bin/env bash
+echo "\${FAKE_STARTED:-2000-01-01T00:00:00.5Z}"
+`;
 const FAKE_COMPOSE_R5 = `#!/usr/bin/env bash
-case " $* " in *" nginx "*) if [ -n "\${FAKE_DUMP:-}" ] && [ -f "$FAKE_DUMP" ]; then cat "$FAKE_DUMP"; exit 0; fi; exit 1 ;; esac
+case " $* " in *" ps -q "*) echo cid-frontend ;; *" nginx "*) if [ -n "\${FAKE_DUMP:-}" ] && [ -f "$FAKE_DUMP" ]; then cat "$FAKE_DUMP"; exit 0; fi; exit 1 ;; esac
 exit 0
 `;
 
@@ -1858,6 +1781,7 @@ function gateRun({ dump = PATCHED_DUMP, ssPorts = "", envOver = {}, snapFiles = 
   mkdirSync(bin);
   writeFileSync(join(bin, "ss"), FAKE_SS_R5, { mode: 0o755 });
   writeFileSync(join(bin, "curl"), FAKE_CURL_R5, { mode: 0o755 });
+  writeFileSync(join(bin, "docker"), FAKE_DOCKER_R6, { mode: 0o755 });
   const compose = join(bin, "compose");
   writeFileSync(compose, FAKE_COMPOSE_R5, { mode: 0o755 });
   const dumpSrc = join(home, "frontend-nginx-T.txt");
@@ -1924,7 +1848,7 @@ test("round 5 B1: the gate STOPs when the frontend prints no dump, and when the 
   for (const dump of [null, ""]) {
     const g = gateRun({ dump });
     assert.notEqual(g.rc, 0, g.out);
-    assert.deepEqual(g.gateLines, ["STOP header-gate proxy_locations is 0"], g.out);
+    assert.deepEqual(g.gateLines, ["STOP header-gate the dump is not newer than the running frontend (run DUMP again)"], g.out);
   }
 });
 
@@ -2015,4 +1939,165 @@ test("round 5 parts: each section 9 step that recreates the frontend asks for th
   const step6 = nine.slice(nine.indexOf("6. **Service account: rollback"));
   assert.match(step6, /steps? \(5\), \(3\) and \(2\)[^.]*GATE|\(5\), \(3\) and \(2\)[^.]*DUMP and GATE/);
   assert.match(step6, /After \(1\), run DUMP of 0b\(h\) only/);
+});
+
+// ---- round 6: one window as the operator pastes it, with the real check.sh and fakes for ss, curl, docker and compose.
+const FAKE_CURL_OK = "#!/usr/bin/env bash\nprintf 200\n";
+const FAKE_SS_R6 = `#!/usr/bin/env bash
+printf 'LISTEN 0 128 127.0.0.1:8103 0.0.0.0:*\\nLISTEN 0 128 127.0.0.1:8105 0.0.0.0:*\\n'
+`;
+const FAKE_COMPOSE_R6 = `#!/usr/bin/env bash
+case " $* " in
+  *" ps -q "*) echo cid-frontend ;;
+  *" nginx -T "*) cat "$FAKE_DUMP" || exit 1 ;;
+  *" cat "*) cat "$FAKE_DUMP" ;;
+esac
+exit 0
+`;
+
+function windowHome() {
+  const home = envDir();
+  const acc = join(home, "acc-hub-https");
+  mkdirSync(acc, { recursive: true });
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  for (const [name, body] of [["ss", FAKE_SS_R6], ["curl", FAKE_CURL_OK], ["docker", FAKE_DOCKER_R6], ["compose", FAKE_COMPOSE_R6]]) {
+    writeFileSync(join(bin, name), body, { mode: 0o755 });
+  }
+  const entries = [
+    ...ACC_ENTRIES,
+    ["SITE_NAME", "acc.test"],
+    ["HTTP_SERVICES", "svc|http://127.0.0.1:8101/x"],
+    ["NGINX_LIVE_CONF_FILE", join(acc, "nginx-effective.conf")],
+  ];
+  writeFileSync(join(acc, "hub-https.env"), entries.map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  writeFileSync(join(home, "original.conf"), ORIGINAL_DUMP);
+  writeFileSync(join(home, "patched.conf"), PATCHED_DUMP);
+  writeFileSync(join(home, "live.conf"), ORIGINAL_DUMP);
+  return { home, snap: join(acc, "snapshot"), acc };
+}
+
+// The frontend now prints the given dump ("original" or "patched").
+const frontendNow = (w, which) => `cp ${shq(toBashPath(join(w.home, `${which}.conf`)))} ${shq(toBashPath(join(w.home, "live.conf")))}`;
+
+// 0a, the compose array and the HDR part, then the given steps, in one shell.
+function windowRun(w, steps, env = {}) {
+  const zeroA = codeBlocks(sectionOf(readFileSync(RUNBOOK, "utf8"), "## 0a."))[0];
+  const script = [zeroA, `FRAPPE_COMPOSE=(${shq(toBashPath(join(w.home, "bin", "compose")))})`, hPart("HDR"), ...steps].join("\n");
+  return spawnSync(BASH, ["-c", script], {
+    encoding: "utf8",
+    cwd: REPO_ROOT,
+    timeout: 120000,
+    env: {
+      ...process.env,
+      HOME: toBashPath(w.home),
+      PATH: toBashPath(join(w.home, "bin")) + delimiter + (process.env.PATH || ""),
+      FAKE_DUMP: toBashPath(join(w.home, "live.conf")),
+      ...env,
+    },
+  });
+}
+
+const baselineChain = () => runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+const sourceChain = () => runbookBlock((b) => b.includes("site_config.before.json") && b.includes("--capture-dump"), "source chain");
+const beforeApply = () => runbookBlock((b) => b.includes("check-before-apply.json"), "section 4 before-check");
+const rollbackChain = () => runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("hub-https.rollback.env"), "rollback chain");
+const snapshotOf = (w, names) => names.map((n) => readFileSync(join(w.snap, n), "utf8"));
+
+test("round 6 B1: section 1 step 2 run twice refuses the second time and keeps the baseline", () => {
+  const w = windowHome();
+  const names = ["nginx-effective.before.conf", "hub-https.baseline.env", "check-before.json"];
+  const once = windowRun(w, [baselineChain()]);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  const kept = snapshotOf(w, names);
+  const twice = windowRun(w, [frontendNow(w, "patched"), baselineChain()]);
+  assert.notEqual(twice.status, 0, twice.stdout);
+  assert.match(twice.stderr, /STOP captures-exist/);
+  assert.doesNotMatch(twice.stdout, /capture ok/);
+  assert.deepEqual(snapshotOf(w, names), kept, "the baseline is unchanged");
+});
+
+test("round 6 B1: section 1 step 3 run twice refuses the second time and keeps the source snapshots", () => {
+  const w = windowHome();
+  const names = ["site_config.before.json", "common_site_config.before.json", "nginx-template.before.conf", "nginx-rendered.before.conf"];
+  const once = windowRun(w, [sourceChain()]);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  const kept = snapshotOf(w, names);
+  const twice = windowRun(w, [frontendNow(w, "patched"), sourceChain()]);
+  assert.notEqual(twice.status, 0, twice.stdout);
+  assert.match(twice.stderr, /STOP captures-exist/);
+  assert.deepEqual(snapshotOf(w, names), kept);
+});
+
+test("round 6 B1: 1.2, patched template, 4.1, original template, R3 prints same twice", () => {
+  const w = windowHome();
+  const r = windowRun(w, [
+    baselineChain(),
+    'cp "$SNAP_DIR/check-before.json" "$HOME/check-before.kept"',
+    frontendNow(w, "patched"),
+    hPart("DUMP"),
+    hPart("GATE"),
+    beforeApply(),
+    'cmp "$SNAP_DIR/check-before.json" "$HOME/check-before.kept" && echo BASELINE-KEPT',
+    frontendNow(w, "original"),
+    "echo R3-FOLLOWS",
+    rollbackChain(),
+  ]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  for (const value of ['"acc_plan":{"ok":true', '"listeners":{"ok":true', '"socket_table_readable":true', '"acc_https_listening":false']) {
+    assert.ok(r.stdout.includes(`\n${value}\n`), `section 4 step 1 prints ${value}: ${r.stdout}`);
+  }
+  assert.match(r.stdout, /^BASELINE-KEPT$/m);
+  assert.equal(r.stdout.split("R3-FOLLOWS")[1].match(/^same$/gm).length, 2, r.stdout);
+});
+
+test("round 6 B1: section 4 step 1 never shows the values of an older report when this run writes none", () => {
+  const w = windowHome();
+  mkdirSync(w.snap, { recursive: true, mode: 0o700 });
+  writeFileSync(join(w.snap, "check-before-apply.json"), '{"checks":{"acc_plan":{"ok":true,"details":{}}}}\n');
+  const r = windowRun(w, ["ENV_FILE=/nonexistent", beforeApply()]);
+  assert.doesNotMatch(r.stdout, /"acc_plan"/);
+});
+
+const STALE = "STOP header-gate the dump is not newer than the running frontend (run DUMP again)";
+const gateOutput = (r) => r.stdout.split("\n").filter((l) => /^(PASS|STOP) header-gate/.test(l));
+
+test("round 6 P5: the gate refuses a dump that is older than the running frontend container", () => {
+  const w = windowHome();
+  const r = windowRun(w, [frontendNow(w, "patched"), hPart("DUMP"), hPart("GATE")], { FAKE_STARTED: "2999-01-01T00:00:00.5Z" });
+  assert.deepEqual(gateOutput(r), [STALE], r.stdout + r.stderr);
+});
+
+test("round 6 P5: a skipped DUMP leaves no older dump, and the gate needs HDR_OK=1", () => {
+  const w = windowHome();
+  const dump = join(w.acc, "nginx-effective.conf");
+  writeFileSync(dump, PATCHED_DUMP);
+  const skipped = windowRun(w, ["HDR_OK=0", hPart("DUMP"), hPart("GATE")]);
+  assert.equal(existsSync(dump), false, "DUMP removes the older dump first");
+  assert.deepEqual(gateOutput(skipped), ["STOP header-gate HDR_OK is not 1 (run the HDR part of 0b(h))"]);
+  writeFileSync(dump, PATCHED_DUMP);
+  const noDumpRun = windowRun(w, ["HDR_OK=0", hPart("GATE")]);
+  assert.deepEqual(gateOutput(noDumpRun), ["STOP header-gate HDR_OK is not 1 (run the HDR part of 0b(h))"]);
+});
+
+test("round 6 P6: a marker without the overlay file has a way out before R1, and the way out keeps an existing overlay's marker", () => {
+  const wayOut = runbookBlock((b) => b.includes("rm -f") && b.includes("header-overlay.required") && !b.includes("mv "), "way out");
+  const w = windowHome();
+  const marker = join(w.acc, "header-overlay.required");
+  writeFileSync(marker, "required\n");
+  const r = windowRun(w, ['echo "BEFORE=$HDR_OK"', wayOut, hPart("HDR"), 'echo "AFTER=$HDR_OK"']);
+  assert.match(r.stdout, /^BEFORE=0$/m);
+  assert.match(r.stdout, /^AFTER=1$/m);
+  assert.equal(existsSync(marker), false);
+  writeFileSync(marker, "required\n");
+  writeFileSync(join(w.acc, "compose.nginx-header.yaml"), "services: {}\n");
+  windowRun(w, [wayOut]);
+  assert.equal(existsSync(marker), true, "with the overlay file present the marker stays");
+});
+
+test("round 6 P1-P3: README section 12 names no removed helper or fixed report name, and 0c says what Ctrl-C can do", () => {
+  const readme = readFileSync(join(HERE, "..", "..", "README.md"), "utf8");
+  assert.doesNotMatch(readme, /acc_remove_mounts|mount helper block|check-header-gate\.json/);
+  assert.match(readme, /DUMP and GATE of[^.]*0b\(h\)/);
+  assert.match(readFileSync(RUNBOOK, "utf8"), /Ctrl-C can be swallowed[^\n]*`PASS apply-proved`[^\n]*`STOP add-failed`/);
 });
