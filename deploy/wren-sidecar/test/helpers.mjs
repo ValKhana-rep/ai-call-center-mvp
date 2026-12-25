@@ -104,9 +104,15 @@ export function removeDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the app on port 0.
-// overrides.env merges into the container env; overrides.state preloads wren-spend.json;
-// overrides.upstream sets the stub handler; overrides.start sets the clock.
+// Hosts the test app accepts besides its own 127.0.0.1:<port>. Synthetic names, never resolved.
+export const TEST_ALLOWED_HOSTS = 'wren.example.test:8787,site.example.test';
+
+// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the real createServer from
+// src/app.mjs. The server reads config.allowedHosts per request. That list is a plain array in a copy of the
+// config, and the port the server really bound is appended to it before makeApp returns, so no request can
+// see a list without it. overrides.env merges into the container env; a WREN_ALLOWED_HOSTS given there is used
+// as it is (no bound port is added); overrides.state preloads wren-spend.json; overrides.upstream sets the
+// stub handler; overrides.start sets the clock.
 export async function makeApp(overrides = {}) {
   const stub = await startStub(overrides.upstream ?? defaultUpstream);
   const dir = makeTempDir();
@@ -126,9 +132,12 @@ export async function makeApp(overrides = {}) {
     WREN_API_KEY_FILE: keyPath,
     WREN_KNOWLEDGE_FILE: knowledgePath,
     WREN_STATE_DIR: stateDir,
+    WREN_ALLOWED_HOSTS: TEST_ALLOWED_HOSTS,
     ...(overrides.env ?? {}),
   };
-  const config = loadConfig(env, fs.readFileSync);
+  const ownBoundHost = overrides.env?.WREN_ALLOWED_HOSTS === undefined;
+  const loaded = loadConfig(env, fs.readFileSync);
+  const config = { ...loaded, allowedHosts: [...loaded.allowedHosts] };
   const logs = [];
   const log = (entry) => logs.push(entry);
   const clock = { t: overrides.start ?? START_MS };
@@ -151,14 +160,20 @@ export async function makeApp(overrides = {}) {
     now,
     TimeoutError: Anthropic.APIConnectionTimeoutError,
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  if (ownBoundHost) config.allowedHosts.push(`127.0.0.1:${port}`);
+  const url = `http://127.0.0.1:${port}`;
   return {
     url,
     stub,
     logs,
     ledger,
     config,
+    server,
     stateDir,
     advance: (ms) => {
       clock.t += ms;

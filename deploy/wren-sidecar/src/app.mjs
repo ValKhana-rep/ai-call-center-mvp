@@ -75,6 +75,12 @@ function originIsOwnHost(origin, hostHeader) {
   return url.host.toLowerCase() === hostHeader.toLowerCase();
 }
 
+// The Host header must be one of WREN_ALLOWED_HOSTS (L-70), compared lower-cased. A missing Host never matches.
+// This runs first, so a DNS-rebinding page (attacker name in Host, Origin and Sec-Fetch-Site) is refused too.
+function hostAllowed(hostHeader, allowedHosts) {
+  return typeof hostHeader === 'string' && allowedHosts.includes(hostHeader.toLowerCase());
+}
+
 // Browser fetch metadata. A request that declares Sec-Fetch-Site other than same-origin is refused, and so
 // is Origin 'null'. Browsers send Sec-Fetch-Site only to trustworthy origins (HTTPS or localhost), so a Hub
 // page on plain HTTP sends an Origin and no Sec-Fetch-Site. Its own POST is accepted when the Origin's host
@@ -119,6 +125,10 @@ export function createHandler({ config, ledger, limiter, client, log, now, Timeo
         latency_ms: Math.round(performance.now() - started),
       });
     };
+
+    if (!hostAllowed(req.headers.host, config.allowedHosts)) {
+      return finish(403, 'host_refused', { error: 'host_refused' }, { Connection: 'close' });
+    }
 
     if (originRefused(req.headers)) {
       return finish(403, 'origin_refused', { error: 'origin_refused' }, { Connection: 'close' });

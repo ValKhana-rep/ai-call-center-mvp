@@ -160,6 +160,21 @@ def test_nginx_location_is_post_only_and_small() -> None:
     assert "log_format" not in text
 
 
+def test_nginx_location_sets_forwarded_for_and_empties_the_identity_headers() -> None:
+    # deploy/hub-https/RUNBOOK.md 3a(b): every proxy_pass location sets these exact lines, because
+    # nginx replaces an inherited proxy_set_header instead of merging it. This location is one.
+    text = _without_comments(_text(NGINX))
+    for line in (
+        "proxy_set_header X-Forwarded-For $remote_addr;",
+        'proxy_set_header Tailscale-User-Login "";',
+        'proxy_set_header Tailscale-User-Name "";',
+        'proxy_set_header Tailscale-User-Profile-Pic "";',
+    ):
+        assert line in text, line
+    assert "$proxy_add_x_forwarded_for" not in text
+    assert "http_tailscale" not in text, "3a(c): identity headers must not reach the logs"
+
+
 def test_no_key_shaped_or_host_values() -> None:
     for path in _new_files():
         text = _text(path)
@@ -271,3 +286,16 @@ def test_wren_edge_network_name_has_no_default() -> None:
         assert "WREN_DEMO_EDGE_NETWORK:-" not in text, path.name
         assert "acc_wren_demo_edge" not in text, path.name
     assert "WREN_DEMO_EDGE_NETWORK=CHANGE_ME_UNIQUE_NETWORK_NAME" in _text(ENV_EXAMPLE)
+
+
+def test_compose_requires_the_allowed_hosts_without_a_default() -> None:
+    # L-70: the sidecar refuses to start without its Host allow-list; compose gives no default.
+    text = _text(COMPOSE)
+    assert "WREN_ALLOWED_HOSTS=${WREN_DEMO_ALLOWED_HOSTS:?" in text
+    assert "WREN_DEMO_ALLOWED_HOSTS:-" not in text
+
+
+def test_env_example_has_an_allowed_hosts_placeholder() -> None:
+    text = _text(ENV_EXAMPLE)
+    assert "WREN_DEMO_ALLOWED_HOSTS=CHANGE_ME" in text
+    assert "WREN_DEMO_ALLOWED_HOSTS=wren" not in text

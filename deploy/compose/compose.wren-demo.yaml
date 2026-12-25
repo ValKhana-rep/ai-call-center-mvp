@@ -36,6 +36,7 @@ services:
       - WREN_API_KEY_FILE=/run/secrets/wren_demo_anthropic_api_key
       - WREN_KNOWLEDGE_FILE=/srv/wren/wren-knowledge.json
       - WREN_STATE_DIR=/var/lib/wren
+      - WREN_ALLOWED_HOSTS=${WREN_DEMO_ALLOWED_HOSTS:?WREN_DEMO_ALLOWED_HOSTS must be set}
     secrets:
       - wren_demo_anthropic_api_key
     volumes:

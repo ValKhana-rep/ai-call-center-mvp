@@ -2212,3 +2212,9 @@ test("the runbook names the port refusal among the recovery rules, and keeps gue
   assert.match(sectionText("**Recovery, by the last line:**", "Order of the modes"), /`STOP acc-port-not-snapshot`/);
   assert.match(text, /Guest calls stay off[^\n]*`GUEST_TOKEN_ENABLED=false`[^\n]*separate owner approval/);
 });
+
+test("section 7 orders a rollback after section 9: trust off, then the plain publish, then the mounts", () => {
+  const seven = sectionText("**Order when section 9 ran:**", "**Block R1");
+  assert.match(seven, /trust in the forwarded address goes off first \(3\), then the plain publish opens again \(2\), and only then are the mounts removed/);
+  assert.doesNotMatch(seven, /reopen nothing/);
+});

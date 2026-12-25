@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -157,7 +158,7 @@ def test_frontend_health_is_bounded_and_exits_non_zero_on_failure() -> None:
     assert bounded in TEXT, "port discovery is bounded"
     recreate = _function("recreate_app_services")
     assert "frontend_health_gate ||" in recreate and "fail_changed" in recreate
-    assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-6\}\"", TEXT, re.M)
+    assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-30\}\"", TEXT, re.M)
 
 
 def test_overlay_rewrite_accepts_legacy_and_release_layouts() -> None:
@@ -704,15 +705,15 @@ def test_configurator_timeout_is_reported_as_not_finished(sandbox: Sandbox) -> N
 def test_frontend_health_gate_gives_up_after_bounded_attempts(sandbox: Sandbox) -> None:
     result = sandbox.run("frontend_health_gate\n", FAKE_LOGIN="502", FAKE_PING="502")
     assert result.returncode != 0
-    assert "after 6 attempts" in result.stderr
-    assert len(sandbox.curls()) == 12  # 6 attempts x (/login and /api/method/ping)
+    assert "after 30 attempts" in result.stderr
+    assert len(sandbox.curls()) == 60  # 30 attempts x (/login and /api/method/ping)
 
 
 @needs_bash
 def test_frontend_health_gate_passes_on_first_good_answer(sandbox: Sandbox) -> None:
     result = sandbox.run("frontend_health_gate\n")
     assert result.returncode == 0, result.stderr
-    assert "attempt 1 of 6" in result.stdout
+    assert "attempt 1 of 30" in result.stdout
     assert len(sandbox.curls()) == 2
 
 
@@ -723,8 +724,8 @@ def test_curl_exit_28_with_http_200_fails_the_gate(sandbox: Sandbox, which: str)
     result = sandbox.run("frontend_health_gate\n", **{which: "28"})
     assert result.returncode != 0
     assert "curl exit 28" in result.stderr
-    assert "after 6 attempts" in result.stderr
-    assert len(sandbox.curls()) == 12
+    assert "after 30 attempts" in result.stderr
+    assert len(sandbox.curls()) == 60
 
 
 @needs_bash
@@ -1021,7 +1022,7 @@ def test_a_failed_frontend_address_lookup_is_retried_on_the_next_attempt(
     # Opus L1: one failed lookup must not fail the gate; the next attempt looks it up again.
     result = sandbox.run("frontend_health_gate\n", ACC_FRONTEND_URL="", FAKE_PORT_FAILS="1")
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "attempt 2 of 6" in result.stdout
+    assert "attempt 2 of 30" in result.stdout
     assert len(sandbox.curls()) == 2
 
 
@@ -1862,3 +1863,228 @@ def test_create_site_adds_the_wren_overlay_on_opt_in(tmp_path: Path) -> None:
     assert lines[-1].endswith("deploy/compose/compose.wren-frontend.yaml"), lines
     # The compose args carry the full path by design; the log lines before them must not.
     assert tmp_path.as_posix() not in "\n".join(lines[: lines.index("docker")])
+
+
+# ---- P-124: the release tree is readable by the container user, also when an old tree is reused --
+
+
+def _git_release_repo(root: Path) -> tuple[Path, str]:
+    """A throwaway repository with an apps/ai_call_center tree, and the sha of its only commit."""
+    repo = root / "repo"
+    app = repo / "apps" / "ai_call_center" / "ai_call_center"
+    app.mkdir(parents=True)
+    (app / "__init__.py").write_text("__version__ = '0'\n", encoding="utf-8")
+    (app / "hooks.py").write_text("def on_install():\n    return None\n", encoding="utf-8")
+    git = ["git", "-C", repo.as_posix()]
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.test"]
+    subprocess.run([*git, "init", "-q"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [*git, *identity, "commit", "-q", "-m", "fixture"], check=True, capture_output=True
+    )
+    head = subprocess.run(  # noqa: S603
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    )
+    return repo, head.stdout.strip()
+
+
+def _container_unreadable(rel: Path) -> list[str]:
+    """Paths under the release tree that other users cannot read (files) or search (directories)."""
+    bad: list[str] = []
+    for path in [rel, *rel.rglob("*")]:
+        need = (stat.S_IROTH | stat.S_IXOTH) if path.is_dir() else stat.S_IROTH
+        if path.stat().st_mode & need != need:
+            bad.append(path.relative_to(rel).as_posix() or ".")
+    return bad
+
+
+def _simulate_old_build_modes(rel: Path) -> None:
+    """Owner-only modes, as a tree built under umask 077 is left."""
+    for path in [rel, *rel.rglob("*")]:
+        os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+
+@needs_bash
+@needs_git
+def test_release_tree_built_under_umask_077_is_container_readable(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    result = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n'
+        'printf "caller umask %s\\n" "$(umask)"\n'
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "caller umask 0077" in result.stdout, "the build must not change the caller's umask"
+    assert _container_unreadable(rel) == []
+    revision = (rel / "apps" / "ai_call_center" / "REVISION").read_text(encoding="utf-8")
+    assert revision.strip() == sha
+
+
+@needs_bash
+@needs_git
+def test_a_reused_tree_with_owner_only_modes_is_made_readable_and_still_verifies(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    _simulate_old_build_modes(rel)
+    assert _container_unreadable(rel), "precondition: the old tree is not readable"
+    reused = sandbox.run(
+        f'build_release_tree "{sha}" "{rel.as_posix()}"\n'
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+    )
+    assert reused.returncode == 0, reused.stderr
+    assert "already built and verified" in reused.stdout
+    assert _container_unreadable(rel) == []
+
+
+@needs_bash
+@needs_git
+def test_releases_folder_others_cannot_search_is_refused_before_any_change(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    _simulate_old_build_modes(rel)
+    releases = sandbox.acc / "releases"
+    os.chmod(releases, 0o700)
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert result.returncode != 0
+    assert "REFUSED" in result.stderr
+    assert "releases" in result.stderr
+    assert _container_unreadable(rel), "refusing must not change the tree"
+
+
+def test_readability_is_proven_in_step_b_before_the_backup_and_recreate() -> None:
+    proof = TEXT.index('release_tree_readable "$REL"')
+    assert proof < TEXT.index("# ---- c) NEW pre-refresh backup")
+    assert proof < TEXT.index("# ---- d) repoint the overlay")
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("tool", ["git", "tar", "sha256sum"])
+def test_a_failing_archive_tar_or_checksum_stops_the_release_build(
+    sandbox: Sandbox, tmp_path: Path, tool: str
+) -> None:
+    # Regression guard: each tool of the build is a shim that exits 1. The build must stop there,
+    # print nothing after it and leave no release folder behind.
+    repo, sha = _git_release_repo(tmp_path)
+    shims = tmp_path / "failing-bin"
+    shims.mkdir()
+    shim = shims / tool
+    shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    shim.chmod(0o755)
+    rel = sandbox.acc / "releases" / sha
+    result = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\nprintf "AFTER BUILD\\n"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "AFTER BUILD" not in result.stdout
+    assert "built and verified" not in result.stdout
+    assert not rel.exists()
+
+
+def _shim(directory: Path, name: str, body: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _readable_check_refused(result: subprocess.CompletedProcess[str]) -> bool:
+    return result.returncode != 0 and "REFUSED" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_directory_without_others_read_or_search_is_refused_even_when_chmod_does_nothing(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    # Before the fix, -o precedence kept a directory without o+rx out of the find's output.
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    sub = rel / "apps" / "ai_call_center" / "ai_call_center"
+    os.chmod(sub, 0o700)
+    shims = tmp_path / "noop-chmod"
+    _shim(shims, "chmod", "exit 0")
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_find_that_fails_on_the_tree_refuses_and_is_not_read_as_nothing_bad(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    real_find = shutil.which("find")
+    assert real_find is not None
+    shims = tmp_path / "tree-find-fails"
+    _shim(
+        shims,
+        "find",
+        f'case "$*" in *{rel.as_posix()}*) exit 1 ;; esac\nexec {real_find} "$@"',
+    )
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
+
+
+@needs_bash
+@needs_git
+def test_a_find_that_fails_on_the_releases_folder_refuses_and_is_not_read_as_searchable(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    repo, sha = _git_release_repo(tmp_path)
+    rel = sandbox.acc / "releases" / sha
+    built = sandbox.run(
+        f'umask 077\nbuild_release_tree "{sha}" "{rel.as_posix()}"\n', ACC_REPO_DIR=repo.as_posix()
+    )
+    assert built.returncode == 0, built.stderr
+    real_find = shutil.which("find")
+    assert real_find is not None
+    shims = tmp_path / "releases-find-fails"
+    _shim(shims, "find", f'case "$*" in *-maxdepth*) exit 1 ;; esac\nexec {real_find} "$@"')
+    result = sandbox.run(
+        f'release_tree_readable "{rel.as_posix()}"\n',
+        ACC_REPO_DIR=repo.as_posix(),
+        PATH=f"{shims.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+    assert _readable_check_refused(result), result.stdout + result.stderr
+    assert "running stack has not been changed" in result.stderr
