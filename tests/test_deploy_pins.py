@@ -395,6 +395,29 @@ def test_image_bakes_nltk_data_and_procps_for_helpdesk_offline() -> None:
     assert "MissingCorpusError" in proof
 
 
+def test_nltk_tagger_download_retries_with_bounded_limits() -> None:
+    # The tagger download is the only NLTK download left in the image. A transient 5xx or a stalled
+    # connection must not fail the build, but the retry is bounded in attempts, total time and per
+    # attempt, and the checksum line still follows the download.
+    lines = CONTAINERFILE.read_text(encoding="utf-8").splitlines()
+    starts = [i for i, line in enumerate(lines) if "curl -fsSL" in line and "--retry" in line]
+    assert len(starts) == 1
+    # The command continues on the next line (-o and the URL).
+    command = " ".join(line.strip() for line in lines[starts[0] : starts[0] + 2])
+    for option in (
+        "curl -fsSL",
+        "--retry 5",
+        "--retry-max-time 300",
+        "--connect-timeout 15",
+        "--max-time 120",
+    ):
+        assert option in command, option
+    assert "--retry-delay" not in command
+    assert "--retry-all-errors" not in command
+    assert '"${base}/$1/$2.zip"' in command
+    assert any("sha256sum -c -" in lines[j] for j in range(starts[0] + 2, starts[0] + 4))
+
+
 def test_no_real_brown_or_punkt_tab_is_fetched_or_pinned() -> None:
     # The image does not fetch, pin or verify the real NLTK brown and punkt_tab packages. Their
     # zips are placeholders the build writes itself, and the offline proof checks that they stay so.

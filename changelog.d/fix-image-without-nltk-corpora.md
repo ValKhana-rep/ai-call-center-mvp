@@ -4,3 +4,4 @@
 - Helpdesk search therefore has no noun phrases and falls back to single nouns.
 - [deploy/check-image-offline.sh](../deploy/check-image-offline.sh) runs in the image build with `--network none`. It proves the placeholders are as the build writes them, that the tagger gives nouns, and that noun phrases raise `MissingCorpusError`.
 - The third-party notices, the licence register and the licence lists now match this build.
+- The download of the POS tagger retries transient server errors a bounded number of times, and a 404 or a repeated failure still stops the build.

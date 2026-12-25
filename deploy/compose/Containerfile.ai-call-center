@@ -171,9 +171,12 @@ RUN set -eux; \
     done; \
     root=/usr/share/nltk_data; \
     base="https://raw.githubusercontent.com/nltk/nltk_data/${NLTK_DATA_COMMIT}/packages"; \
+    # The tagger download retries transient errors (curl retries 5xx, 408, 429 and timeouts) with
+    # curl's own backoff, bounded in attempts, total time and per attempt; a 404 still fails at once.
     fetch() { \
       mkdir -p "${root}/$1"; \
-      curl -fsSLo "${root}/$1/$2.zip" "${base}/$1/$2.zip"; \
+      curl -fsSL --retry 5 --retry-max-time 300 --connect-timeout 15 --max-time 120 \
+        -o "${root}/$1/$2.zip" "${base}/$1/$2.zip"; \
       echo "$3  ${root}/$1/$2.zip" | sha256sum -c -; \
       python3 -m zipfile -e "${root}/$1/$2.zip" "${root}/$1"; \
       test -d "${root}/$1/$2"; \
