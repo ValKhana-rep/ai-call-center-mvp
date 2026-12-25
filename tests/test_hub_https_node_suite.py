@@ -17,7 +17,7 @@ import pytest
 from tests.test_harness_node_suite import _failures, _tail
 
 HUB_HTTPS = Path(__file__).resolve().parents[1] / "deploy" / "hub-https"
-SUITE = "test/hub-https.test.mjs"
+SUITES = ("test/hub-https.test.mjs", "test/root-block.test.mjs")
 TIMEOUT_S = 900
 
 
@@ -28,7 +28,8 @@ def _summary(output: str, name: str) -> int:
 
 
 def test_hub_https_node_suite_passes() -> None:
-    assert (HUB_HTTPS / SUITE).is_file(), f"{SUITE} missing under {HUB_HTTPS}"
+    for suite in SUITES:
+        assert (HUB_HTTPS / suite).is_file(), f"{suite} missing under {HUB_HTTPS}"
     node = shutil.which("node")
     if node is None or shutil.which("bash") is None:
         pytest.fail(
@@ -37,7 +38,7 @@ def test_hub_https_node_suite_passes() -> None:
         )
     try:
         result = subprocess.run(  # noqa: S603 - fixed argv with a resolved executable, no shell
-            [node, "--test", "--test-reporter=tap", SUITE],
+            [node, "--test", "--test-reporter=tap", *SUITES],
             cwd=HUB_HTTPS,
             capture_output=True,
             text=True,
@@ -53,7 +54,10 @@ def test_hub_https_node_suite_passes() -> None:
         + "\noutput tail:\n"
         + _tail(output)
     )
-    assert _summary(output, "pass") > 100, _tail(output)
+    # The floor counts the passing tests of both files: hub-https.test.mjs (125 tests) and
+    # root-block.test.mjs, the owner's root block (47 tests). 125 + 47 = 172 now; the floor is
+    # two below that, so one test that is removed without a replacement is noticed.
+    assert _summary(output, "pass") > 170, _tail(output)
     assert _summary(output, "skipped") == 0, _tail(output)
 
 
