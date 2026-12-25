@@ -60,7 +60,8 @@ MOUNT_SERVICES=(configurator backend queue-short queue-long scheduler)
 # Every app-image service; each container's image ID must equal the ID of its configured image reference.
 IMAGE_SERVICES=(configurator backend queue-short queue-long scheduler websocket frontend)
 # Frontend health: at most FRONT_HEALTH_ATTEMPTS tries, each two requests of at most FRONT_HEALTH_MAX_TIME seconds,
-# FRONT_HEALTH_INTERVAL seconds apart: 30 x (4 + 4 + 2) = about 300 s at most (the default was 6 tries, about 60 s).
+# FRONT_HEALTH_INTERVAL seconds apart: 30 x (4 + 4 + 2) = about 300 s of probes at most. With ACC_FRONTEND_URL
+# unset, each attempt also spends up to FRONT_DISCOVERY_MAX_TIME (30 s) on the address lookup. (The default was 6 tries.)
 FRONT_HEALTH_ATTEMPTS="${FRONT_HEALTH_ATTEMPTS:-30}"
 FRONT_HEALTH_INTERVAL="${FRONT_HEALTH_INTERVAL:-2}"
 FRONT_HEALTH_MAX_TIME="${FRONT_HEALTH_MAX_TIME:-4}"
@@ -756,12 +757,12 @@ release_tree_readable() {  # release_tree_readable <REL>: set u=rwX,go=rX on the
   local rel="$1" releases bad
   releases="$(dirname "$rel")"
   if [ -n "$(find "$releases" -maxdepth 0 ! -perm -o=x)" ]; then
-    die "the releases folder $releases is not searchable by other users, so the container user cannot reach the release tree. Make it searchable (chmod o+x) and rerun. Nothing has been changed yet."
+    die "the releases folder $releases is not searchable by other users, so the container user cannot reach the release tree. Make it searchable (chmod o+x) and rerun. The running stack has not been changed."
   fi
-  chmod -R u=rwX,go=rX "$rel" || die "cannot set readable modes on $rel. Nothing has been changed yet."
+  chmod -R u=rwX,go=rX "$rel" || die "cannot set readable modes on $rel. The running stack has not been changed."
   bad="$(find "$rel" \( -type d ! -perm -o=rx \) -o \( ! -type d ! -perm -o=r \) -print)"
   if [ -n "$bad" ]; then
-    die "release tree $rel has entries the container user cannot read or search (first: $(printf '%s\n' "$bad" | sed -n 1p)). Nothing has been changed yet."
+    die "release tree $rel has entries the container user cannot read or search (first: $(printf '%s\n' "$bad" | sed -n 1p)). The running stack has not been changed."
   fi
 }
 
