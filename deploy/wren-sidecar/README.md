@@ -10,7 +10,8 @@ Small Node 24 service that answers the connected website's Wren chat from the pu
 - Host allow-list (`403 host_refused`, no slot taken, the host is not logged) (L-70):
   - `WREN_ALLOWED_HOSTS` is required: a comma list of exact `Host` header values, `host` or `host:port` (IPv6 in brackets), compared case-insensitively.
   - It is checked first on every chat POST, also with no `Origin` and with `Sec-Fetch-Site: same-origin`. A DNS-rebinding page sends its own name in `Host`, so it is refused.
-  - Startup refuses a missing or empty value, an empty entry, a wildcard, a scheme, a path, a query, user info, whitespace and a port outside 1 to 65535. Errors name the variable only.
+  - Startup refuses a missing or empty value, an empty entry, a wildcard, a scheme, a path, a query, user info, whitespace, a port outside 1 to 65535, a name that is not dot-separated letters, digits and inner hyphens, and a bracketed entry that is not a valid IPv6 address. Errors name the variable only.
+  - Browsers leave out the default port, so an entry like `host:443` or `host:80` never matches a browser; list the host alone.
   - `/healthz` and `/usage` do not check it, so the container health check on `127.0.0.1` is unaffected.
 - Origin check (`403 origin_refused`, no slot taken):
   - A request whose `Sec-Fetch-Site` is present and not `same-origin` is refused.

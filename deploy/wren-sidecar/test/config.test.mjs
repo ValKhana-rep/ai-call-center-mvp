@@ -188,4 +188,34 @@ describe('config WREN_ALLOWED_HOSTS', () => {
     );
     assert.deepEqual(config.allowedHosts, ['wren.example.test:8787', 'a.example.test']);
   });
+
+  it('refuses a name that is not letters, digits and inner hyphens joined by single dots', () => {
+    for (const value of ['.', '-', 'a..b', '.example.test', 'example.test.', 'a-.example.test', '-a.example.test', 'a_b.example.test']) {
+      assert.throws(refused(value), /WREN_ALLOWED_HOSTS/, value);
+    }
+  });
+
+  it('refuses a bracketed entry that is not a valid IPv6 address', () => {
+    for (const value of ['[:::]', '[1:2:3]', '[]', '[::1]x', '[gggg::1]:8787']) {
+      assert.throws(refused(value), /WREN_ALLOWED_HOSTS/, value);
+    }
+  });
+
+  it('accepts names and addresses a real Host header can carry', () => {
+    const config = loadConfig(
+      baseEnv({
+        WREN_ALLOWED_HOSTS: 'localhost,wren,127.0.0.1:8787,[::1]:8787,[::ffff:127.0.0.1]:8787,WREN.Example.Test:8787,a1-b2.example.test',
+      }),
+      fakeFiles(baseFiles()),
+    );
+    assert.deepEqual(config.allowedHosts, [
+      'localhost',
+      'wren',
+      '127.0.0.1:8787',
+      '[::1]:8787',
+      '[::ffff:127.0.0.1]:8787',
+      'wren.example.test:8787',
+      'a1-b2.example.test',
+    ]);
+  });
 });
