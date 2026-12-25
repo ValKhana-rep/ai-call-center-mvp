@@ -97,8 +97,10 @@ networks:
     ipam:
       config:
         - subnet: ${RECEPTIONIST_SUBNET:?a private subnet of /29 or larger, from the uncommitted env}
-  # The Frappe stack (deploy/compose, project `frappe`) must be up first: the worker reaches Frappe by
-  # its service name on this network.
+  # The Frappe stack must be up first: the worker reaches Frappe by its service name on this network.
+  # RECEPTIONIST_FRAPPE_NETWORK is that stack's own network, `<project>_default` (deploy/README.md
+  # section 12). It has no default: a wrong name would make the worker look healthy while it never
+  # reaches Frappe.
   frappe:
-    name: frappe_default
+    name: ${RECEPTIONIST_FRAPPE_NETWORK:?the Frappe stack's own network, <project>_default}
     external: true

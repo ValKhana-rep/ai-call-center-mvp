@@ -120,3 +120,18 @@ def test_a_copied_env_example_starts_with_the_default_provider() -> None:
             copied[name] = value
     copied.update(FULL_ENV)
     assert load_settings(copied).llm.provider == "livekit-inference"
+
+
+def test_env_example_names_the_guest_origin_setting_the_code_reads() -> None:
+    text = ENV_EXAMPLE.read_text()
+    names = {m.group(1) for m in re.finditer(r"^([A-Z][A-Z0-9_]*)=", text, re.MULTILINE)}
+    assert "ACC_CALL_ALLOWED_ORIGINS" in names
+    assert "GUEST_TOKEN_ORIGIN" not in text, "the code does not read GUEST_TOKEN_ORIGIN"
+
+
+def test_env_example_explains_the_gateway_address_for_trusted_proxies() -> None:
+    lines = ENV_EXAMPLE.read_text().splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("# GUEST_TRUSTED_PROXIES:")]
+    assert len(starts) == 1
+    block = " ".join(lines[starts[0] : starts[0] + 3])
+    assert "gateway" in block and "/32" in block
