@@ -866,6 +866,49 @@ describe('wren route, Host allow-list (L-70)', () => {
   });
 });
 
+// The server main.mjs runs: createServer sets the header-size and timeout limits. Losing them must be noticed.
+describe('createServer limits (the settings main.mjs runs with)', () => {
+  it('sets the request, headers and keep-alive timeouts', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      assert.equal(app.server.requestTimeout, 10000);
+      assert.equal(app.server.headersTimeout, 5000);
+      assert.equal(app.server.keepAliveTimeout, 5000);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('answers 431 to a header block over 8192 bytes, before the route runs', async () => {
+    const app = await makeApp({ upstream: answerUpstream('Yes.') });
+    try {
+      const target = new URL(app.url);
+      const text = await new Promise((resolve) => {
+        const socket = net.connect({ host: target.hostname, port: Number(target.port) }, () => {
+          socket.write(
+            `GET /healthz HTTP/1.1\r\nHost: ${target.host}\r\nX-Big: ${'a'.repeat(9000)}\r\nConnection: close\r\n\r\n`,
+          );
+        });
+        let received = '';
+        const finish = () => resolve(received);
+        socket.on('data', (chunk) => {
+          received += chunk.toString('utf8');
+          if (received.startsWith('HTTP/1.1 431')) {
+            socket.destroy();
+            finish();
+          }
+        });
+        socket.on('error', finish);
+        socket.on('close', finish);
+      });
+      assert.match(text, /^HTTP\/1\.1 431 /);
+      assert.equal(app.stub.requests.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('wren route, health and ledger lock', () => {
   it('healthz is 503 when the ledger is locked', async () => {
     const app = await makeApp({ state: { v: 9 } });

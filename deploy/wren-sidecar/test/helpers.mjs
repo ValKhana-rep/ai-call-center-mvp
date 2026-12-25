@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { loadConfig } from '../src/config.mjs';
-import { createHandler } from '../src/app.mjs';
+import { createServer } from '../src/app.mjs';
 import { createLedger } from '../src/ledger.mjs';
 import { createRateLimiter } from '../src/limits.mjs';
 
@@ -107,20 +107,14 @@ export function removeDir(dir) {
 // Hosts the test app accepts besides its own 127.0.0.1:<port>. Synthetic names, never resolved.
 export const TEST_ALLOWED_HOSTS = 'wren.example.test:8787,site.example.test';
 
-// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the app.
-// The listener is bound first, on port 0, so the Host allow-list is built from the port really bound.
-// Its handler is attached once the config exists; no request can arrive before that.
-// overrides.env merges into the container env; overrides.state preloads wren-spend.json;
-// overrides.upstream sets the stub handler; overrides.start sets the clock.
+// Builds config, ledger, limiter, SDK client (pointed at the stub) and starts the real createServer from
+// src/app.mjs. The server reads config.allowedHosts per request. That list is a plain array in a copy of the
+// config, and the port the server really bound is appended to it before makeApp returns, so no request can
+// see a list without it. overrides.env merges into the container env; a WREN_ALLOWED_HOSTS given there is used
+// as it is (no bound port is added); overrides.state preloads wren-spend.json; overrides.upstream sets the
+// stub handler; overrides.start sets the clock.
 export async function makeApp(overrides = {}) {
   const stub = await startStub(overrides.upstream ?? defaultUpstream);
-  let handle = null;
-  const front = http.createServer((req, res) => handle(req, res));
-  await new Promise((resolve, reject) => {
-    front.once('error', reject);
-    front.listen(0, '127.0.0.1', resolve);
-  });
-  const { port } = front.address();
   const dir = makeTempDir();
   const stateDir = path.join(dir, 'state');
   fs.mkdirSync(stateDir);
@@ -138,10 +132,12 @@ export async function makeApp(overrides = {}) {
     WREN_API_KEY_FILE: keyPath,
     WREN_KNOWLEDGE_FILE: knowledgePath,
     WREN_STATE_DIR: stateDir,
-    WREN_ALLOWED_HOSTS: `127.0.0.1:${port},${TEST_ALLOWED_HOSTS}`,
+    WREN_ALLOWED_HOSTS: TEST_ALLOWED_HOSTS,
     ...(overrides.env ?? {}),
   };
-  const config = loadConfig(env, fs.readFileSync);
+  const ownBoundHost = overrides.env?.WREN_ALLOWED_HOSTS === undefined;
+  const loaded = loadConfig(env, fs.readFileSync);
+  const config = { ...loaded, allowedHosts: [...loaded.allowedHosts] };
   const logs = [];
   const log = (entry) => logs.push(entry);
   const clock = { t: overrides.start ?? START_MS };
@@ -155,7 +151,7 @@ export async function makeApp(overrides = {}) {
     maxRetries: 0,
     timeout: config.upstreamTimeoutMs,
   });
-  handle = createHandler({
+  const server = createServer({
     config,
     ledger,
     limiter,
@@ -164,6 +160,12 @@ export async function makeApp(overrides = {}) {
     now,
     TimeoutError: Anthropic.APIConnectionTimeoutError,
   });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  if (ownBoundHost) config.allowedHosts.push(`127.0.0.1:${port}`);
   const url = `http://127.0.0.1:${port}`;
   return {
     url,
@@ -171,13 +173,14 @@ export async function makeApp(overrides = {}) {
     logs,
     ledger,
     config,
+    server,
     stateDir,
     advance: (ms) => {
       clock.t += ms;
     },
     close: async () => {
-      front.closeAllConnections();
-      await new Promise((resolve) => front.close(() => resolve()));
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(() => resolve()));
       await stub.close();
       removeDir(dir);
     },
